@@ -408,5 +408,120 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(self.reconcile(), 'PENDING worker')
         self.assertFalse(self.receipts())
 
+    def test_event_wait_register_and_reconcile_bidirectional_sync(self):
+        proc = subprocess.Popen(['python3', '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc.terminate() if proc.poll() is None else None, proc.wait()))
+        ew_mod = base.TEMPLATES / 'event-wait.py'
+        done_path = self.p / 'experiments' / 'arm-sync-1' / 'ARM_DONE.json'
+        reg = subprocess.run(
+            [sys.executable, str(ew_mod), 'register', '--root', str(self.p),
+             '--pid', str(proc.pid), '--job-id', 'arm-sync-1', '--done', str(done_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        reg_doc = json.loads(reg.stdout)
+        self.assertEqual(reg_doc['job_id'], 'arm-sync-1')
+        lj = self.p / '.lemvo-jobs.json'
+        self.assertTrue(lj.is_file())
+        lj_rows = json.loads(lj.read_text(encoding='utf-8'))
+        self.assertEqual(lj_rows[0]['run_id'], 'arm-sync-1')
+        self.assertEqual(lj_rows[0]['pid'], proc.pid)
+
+        # Simulate split-brain: remove .lemvo-jobs.json while .runtime-events/jobs.json stays.
+        lj.unlink()
+        self.assertEqual(self.reconcile(), 'PENDING arm-sync-1')
+        self.assertTrue(lj.is_file())
+
+        done_path.parent.mkdir(parents=True, exist_ok=True)
+        events.atomic(done_path, {'run_id': 'arm-sync-1', 'status': 'succeeded', 'metrics': {'acc': 0.87}})
+        proc.terminate()
+        proc.wait(timeout=5)
+        self.assertEqual(self.reconcile(), 'DONE')
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0][1]['run_id'], 'arm-sync-1')
+        self.assertEqual(recs[0][1]['metrics'], {'acc': 0.87})
+
+        # After archive/unlink of .lemvo-jobs.json, already-receipted job is NOT resurrected.
+        lj.unlink()
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        self.assertFalse(lj.exists())
+
+    def test_multi_done_and_multi_failed_parity_with_event_wait(self):
+        spec_ew = importlib.util.spec_from_file_location('ew_multi', str(base.TEMPLATES / 'event-wait.py'))
+        ew_mod = importlib.util.module_from_spec(spec_ew)
+        spec_ew.loader.exec_module(ew_mod)
+
+        # 1. Partial done_files stays PENDING; all done_files triggers succeeded
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc.terminate() if proc.poll() is None else None, proc.wait()))
+        rt = ew_mod.Runtime(self.p)
+        job = rt.register(proc.pid, job_id='multi-done', done=['ONE', 'TWO'], failed=['F1', 'F2'])
+        (self.p / 'ONE').write_text('done\n', encoding='utf-8')
+        self.assertIsNone(rt.event(job))
+        self.assertEqual(self.reconcile(), 'PENDING multi-done')
+        self.assertFalse(self.receipts())
+        (self.p / 'TWO').write_text('done\n', encoding='utf-8')
+        self.assertEqual(rt.event(job)['state'], 'completed')
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        self.assertEqual([r[1]['status'] for r in self.receipts()], ['succeeded'])
+
+        # 2. Second failed_files marker triggers failed even while producer is alive
+        p_fail = self.p / 'sub_fail'
+        p_fail.mkdir()
+        proc2 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc2.terminate() if proc2.poll() is None else None, proc2.wait()))
+        rt2 = ew_mod.Runtime(p_fail)
+        job2 = rt2.register(proc2.pid, job_id='multi-fail', done=['ONE', 'TWO'], failed=['F1', 'F2'])
+        (p_fail / 'F2').write_text('failed\n', encoding='utf-8')
+        self.assertEqual(rt2.event(job2)['state'], 'failed')
+        tag2 = events.reconcile(p_fail / '.lemvo-jobs.json', p_fail / 'states.json', p_fail / '.lemvo-receipts')
+        self.assertEqual(tag2, 'EVENTS')
+        recs2 = [json.loads(x.read_text(encoding='utf-8')) for x in (p_fail / '.lemvo-receipts').glob('*.json')]
+        self.assertEqual(len(recs2), 1)
+        self.assertEqual(recs2[0]['status'], 'failed')
+        self.assertEqual(recs2[0]['failed_file'], str((p_fail / 'F2').resolve()))
+
+        # 3. Dead producer with only ONE of TWO done_files is ended (incomplete group), never succeeded
+        p_inc = self.p / 'sub_inc'
+        p_inc.mkdir()
+        proc3 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc3.terminate() if proc3.poll() is None else None, proc3.wait()))
+        rt3 = ew_mod.Runtime(p_inc)
+        rt3.register(proc3.pid, job_id='partial-dead', done=['ONE', 'TWO'])
+        (p_inc / 'ONE').write_text('done\n', encoding='utf-8')
+        proc3.terminate()
+        proc3.wait(timeout=5)
+        tag3 = events.reconcile(p_inc / '.lemvo-jobs.json', p_inc / 'states.json', p_inc / '.lemvo-receipts')
+        self.assertEqual(tag3, 'ENDED')
+        recs3 = [json.loads(x.read_text(encoding='utf-8')) for x in (p_inc / '.lemvo-receipts').glob('*.json')]
+        self.assertEqual(len(recs3), 1)
+        self.assertEqual(recs3[0]['status'], 'ended')
+        self.assertEqual((recs3[0].get('result') or {}).get('reason'), 'incomplete_done_files_group')
+
+    def test_crash_before_mirror_dead_markerless_producer_emits_ended_once(self):
+        spec_ew = importlib.util.spec_from_file_location('ew_crash', str(base.TEMPLATES / 'event-wait.py'))
+        ew_mod = importlib.util.module_from_spec(spec_ew)
+        spec_ew.loader.exec_module(ew_mod)
+        rt = ew_mod.Runtime(self.p)
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc.terminate() if proc.poll() is None else None, proc.wait()))
+        def _boom(_job):
+            raise RuntimeError('interrupted before mirror')
+        rt._sync_to_lemvo_jobs = _boom
+        with self.assertRaises(RuntimeError):
+            rt.register(proc.pid, job_id='crash-job', done=['DONE'])
+        self.assertFalse((self.p / '.lemvo-jobs.json').exists())
+        proc.terminate()
+        proc.wait(timeout=5)
+        self.assertEqual(self.reconcile(), 'ENDED')
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0][1]['status'], 'ended')
+        self.consume()
+        (self.p / '.lemvo-jobs.json').unlink()
+        self.assertEqual(self.reconcile(), 'DONE')
+        self.assertFalse((self.p / '.lemvo-jobs.json').exists())
+        self.assertEqual(len(self.receipts()), 1)
+
 if __name__=='__main__':
     unittest.main(verbosity=2)

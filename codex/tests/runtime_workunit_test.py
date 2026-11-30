@@ -539,6 +539,32 @@ class WorkUnits(unittest.TestCase):
         self.assertIn('STRATEGY EXTRACTION WARNING', prompt)
         self.assertIn('weird_arm', prompt)
 
+    def test_cache_ttl_expired_rotates_stale_session_and_is_configurable(self):
+        self.previous(successful_turns=2, ended_epoch=time.time() - 60)
+        self.assertEqual(self.prepare()['session_action'], 'resume')
+        self.previous(successful_turns=3, ended_epoch=time.time() - 7200)
+        plan = self.prepare(Path('turns/t2'))
+        self.assertEqual(plan['session_action'], 'fresh')
+        self.assertEqual(plan['reason'], 'cache-ttl-expired')
+        self.previous(successful_turns=2, ended_epoch=time.time() - 1860,
+                      last_request_context={'scope': 'per_request', 'input_tokens': 30000})
+        plan_31m_big = self.prepare(Path('turns/t3'))
+        self.assertEqual(plan_31m_big['session_action'], 'fresh')
+        self.assertEqual(plan_31m_big['reason'], 'cache-ttl-expired')
+        self.previous(successful_turns=2, ended_epoch=time.time() - 1860,
+                      last_request_context={'scope': 'per_request', 'input_tokens': 10000})
+        plan_31m_small = self.prepare(Path('turns/t4'))
+        self.assertEqual(plan_31m_small['session_action'], 'resume')
+        self.assertEqual(plan_31m_small['reason'], 'same-working-unit')
+        self.previous(successful_turns=2, ended_epoch=time.time() - 600,
+                      last_request_context={'scope': 'per_request', 'input_tokens': 30000})
+        plan_10m = self.prepare(Path('turns/t5'))
+        self.assertEqual(plan_10m['session_action'], 'resume')
+        self.assertEqual(plan_10m['reason'], 'same-working-unit')
+        self.write('.lemvo-context-policy.json', {'cache_ttl_sec': 0})
+        self.previous(successful_turns=3, ended_epoch=time.time() - 7200)
+        self.assertEqual(self.prepare(Path('turns/t6'))['session_action'], 'resume')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -27,9 +27,7 @@ TERMINAL_REGISTRY_STATUSES = (
     'succeeded', 'success', 'ok', 'complete', 'completed',
     'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale',
 )
-_NON_TERMINAL_JSON_STATUSES = (
-    'running', 'pending', 'queued', 'active', 'in_progress', 'loading', 'training',
-)
+_NON_TERMINAL_JSON_STATUSES = _lc.NON_TERMINAL_MARKER_STATES
 _GENERIC_DIR_NAMES = frozenset((
     'tmp', 'temp', 'work', 'workspace', 'sub', 'logs', 'log', 'outputs', 'output',
     'data', 'home', 'root', 'runs', 'run', 'test', 'tests', 'agents',
@@ -122,6 +120,14 @@ def _corroborated_unbound_resume(pid, job):
             pname = Path(v.strip()).parent.name
             if len(pname) >= 4 and pname.lower() not in _GENERIC_DIR_NAMES:
                 tokens.append(pname)
+    for k in ('done_files', 'failed_files'):
+        vals = job.get(k)
+        if isinstance(vals, (list, tuple)):
+            for v in vals:
+                if isinstance(v, str) and v.strip():
+                    pname = Path(v.strip()).parent.name
+                    if len(pname) >= 4 and pname.lower() not in _GENERIC_DIR_NAMES:
+                        tokens.append(pname)
 
     if not tokens:
         return None
@@ -254,6 +260,24 @@ def _extract_metrics_payload(obj):
     return extra if extra else None
 
 
+def _collect_paths(job, list_key, scalar_keys):
+    out = []
+    raw_list = job.get(list_key)
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip():
+                s = item.strip()
+                if s not in out:
+                    out.append(s)
+    for k in scalar_keys:
+        v = job.get(k)
+        if isinstance(v, str) and v.strip():
+            s = v.strip()
+            if s not in out:
+                out.append(s)
+    return out
+
+
 def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=False,
            attempt=None, default_succeeded_without_status=False):
     """Return an owned, complete producer result or an explicit observation."""
@@ -262,28 +286,44 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     if attempt is None:
         attempt = active_attempt(job)
     p = Path(path)
+    done_fmt = str(job.get('done_format') or 'auto').lower() if (allow_plain_text_sentinel or is_failed_marker) else 'auto'
+    expect_json = (not allow_plain_text_sentinel) or done_fmt == 'json' or (done_fmt != 'file' and p.suffix.lower() == '.json')
     try:
         stat = p.stat()
-        if not p.is_file() or stat.st_size == 0:
+        if not p.is_file():
             return None
         started = producer_started(job, attempt)
         if started is not None and not job.get('accept_cached_markers'):
             tol = 0.0 if attempt.get('resumed') else 1.0
             if stat.st_mtime < started - tol:
                 return {'state': 'old-marker'}
-        with p.open(encoding='utf-8', errors='replace') as stream:
-            raw = stream.read(262145)
+        if stat.st_size > 0:
+            with p.open(encoding='utf-8', errors='replace') as stream:
+                raw = stream.read(262145)
+        else:
+            raw = ''
     except OSError:
         return None
-    if not raw.strip():
-        return None
+    if stat.st_size == 0 or not raw.strip():
+        if expect_json:
+            return None
+        if is_failed_marker and attempt.get('resumed') and running:
+            return {'state': 'old-marker'}
+        return {
+            'state': 'failed' if is_failed_marker else 'succeeded',
+            'result': {'sentinel': 'non-json'},
+            'attributed': False,
+            'fingerprint': hashlib.sha256(('empty:' + str(stat.st_size)).encode()).hexdigest(),
+        }
     if len(raw) > 262144:
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p),
                                                  'reason': 'result-size-bound'}}
     try:
         obj = json.loads(raw)
     except ValueError:
-        if raw.lstrip()[:1] in ('{', '['):
+        if done_fmt != 'file' and raw.lstrip()[:1] in ('{', '['):
+            return {'state': 'incomplete', 'result': {'corrupt_result': str(p)}}
+        if done_fmt == 'json':
             return {'state': 'incomplete', 'result': {'corrupt_result': str(p)}}
         if is_failed_marker and attempt.get('resumed') and running:
             pid_s = str(attempt.get('pid') or '')
@@ -293,9 +333,14 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         if not allow_plain_text_sentinel:
             return {'state': 'non-terminal',
                     'result': {'non_terminal_result': str(p), 'reason': 'non_json_result_path'}}
-        return {'state': 'succeeded', 'result': {'sentinel': 'non-json'}, 'attributed': False,
+        return {'state': 'failed' if is_failed_marker else 'succeeded',
+                'result': {'sentinel': 'non-json'}, 'attributed': False,
                 'fingerprint': hashlib.sha256(raw.encode()).hexdigest()}
     if not isinstance(obj, dict):
+        if done_fmt == 'file' and allow_plain_text_sentinel:
+            return {'state': 'failed' if is_failed_marker else 'succeeded',
+                    'result': {'sentinel': 'non-json'}, 'attributed': False,
+                    'fingerprint': hashlib.sha256(raw.encode()).hexdigest()}
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p)}}
 
     rid = job.get('run_id')
@@ -316,17 +361,25 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     if is_failed_marker and attempt.get('resumed') and running and not _matches_resumed_attempt(obj, attempt):
         return {'state': 'old-marker'}
 
-    status = str(obj.get('status', '')).lower()
+    status = str(obj.get('status', '')).strip().lower()
+    alt_state = str(obj.get('state', '')).strip().lower()
+    norm_status = status.replace('-', '_')
+    norm_alt = alt_state.replace('-', '_')
     code = obj.get('exit_code')
     is_int_code = isinstance(code, int) and not isinstance(code, bool)
+    metrics_payload = _extract_metrics_payload(obj)
     state = 'unknown'
-    if status in ('succeeded', 'success', 'ok', 'complete', 'completed') and (code is None or (is_int_code and code == 0)):
-        state = 'succeeded'
+    if norm_status in _NON_TERMINAL_JSON_STATUSES or (not status and norm_alt in _NON_TERMINAL_JSON_STATUSES):
+        state = 'non-terminal'
     elif status in ('failed', 'error', 'oom', 'crashed') or (is_int_code and code != 0):
         state = 'failed'
-    elif status in _NON_TERMINAL_JSON_STATUSES:
-        state = 'non-terminal'
-    elif default_succeeded_without_status and not status and (code is None or (is_int_code and code == 0)):
+    elif status in ('succeeded', 'success', 'ok', 'complete', 'completed') and (code is None or (is_int_code and code == 0)):
+        state = 'succeeded'
+    elif is_failed_marker:
+        state = 'failed'
+    elif not status and (code is None or (is_int_code and code == 0)) and (
+        default_succeeded_without_status or bool(metrics_payload)
+    ):
         state = 'succeeded'
 
     result = {k: obj[k] for k in ('run_id', 'status', 'exit_code', 'settings',
@@ -335,7 +388,7 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         'state': state,
         'exit_code': code if is_int_code else None,
         'result': result,
-        'metrics': _extract_metrics_payload(obj),
+        'metrics': metrics_payload,
         'attributed': _explicit_attempt_match(obj, attempt),
         'fingerprint': hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
     }
@@ -368,15 +421,20 @@ def classify(job, now=None):
     attempt = active_attempt(job)
     running = bool(not external and attempt.get('alive'))
 
-    sentinel_path = _select_path(job, SENTINEL_KEYS)
+    if isinstance(job.get('done_files'), (list, tuple)):
+        sentinel_paths = _collect_paths(job, 'done_files', ())
+    else:
+        sp = _select_path(job, SENTINEL_KEYS)
+        sentinel_paths = [sp] if sp is not None else []
     result_path = _select_path(job, RESULT_KEYS)
-    if sentinel_path is not None:
-        done_path = sentinel_path
-        allow_plain_sentinel = True
+    if sentinel_paths:
+        done_path = sentinel_paths[0]
+        allow_plain_sentinel = (str(job.get('done_format') or 'auto').lower() != 'json')
     else:
         done_path = result_path
         allow_plain_sentinel = False
-    failed_path = _select_path(job, FAILED_KEYS)
+    failed_paths = _collect_paths(job, 'failed_files', FAILED_KEYS)
+    default_done_ok = job.get('source') in ('event-wait', 'runtime-events-sync')
 
     raw_status = str(job.get('status', '')).lower()
     row = {
@@ -392,22 +450,87 @@ def classify(job, now=None):
     if attempt.get('unbound_resume_pid'):
         row['unbound_resume_pid'] = True
     row.update(done_file=done_path, result_file=result_path, external=external, producer_alive=running)
+    if len(sentinel_paths) > 1:
+        row['done_files'] = sentinel_paths
 
     failed_obs = None
-    if failed_path:
+    matched_failed_path = None
+    for fp in failed_paths:
         cand = marker(
-            failed_path, job, running,
+            fp, job, running,
             allow_plain_text_sentinel=True, is_failed_marker=True, attempt=attempt,
         )
         if cand and cand['state'] not in ('old-marker', 'incomplete', 'stale', 'unknown', 'non-terminal'):
-            cand['state'] = 'failed'
-            failed_obs = cand
+            cand = dict(cand, state='failed')
+            if failed_obs is None or (cand.get('attributed') and not failed_obs.get('attributed')):
+                failed_obs = cand
+                matched_failed_path = fp
 
     done_obs = None
-    if done_path:
+    if len(sentinel_paths) == 1:
         done_obs = marker(
             done_path, job, running,
-            allow_plain_text_sentinel=allow_plain_sentinel, is_failed_marker=False, attempt=attempt,
+            allow_plain_text_sentinel=allow_plain_sentinel, is_failed_marker=False,
+            attempt=attempt, default_succeeded_without_status=default_done_ok,
+        )
+    elif len(sentinel_paths) > 1:
+        evals = [
+            (dp, marker(
+                dp, job, running,
+                allow_plain_text_sentinel=allow_plain_sentinel, is_failed_marker=False,
+                attempt=attempt, default_succeeded_without_status=default_done_ok,
+            ))
+            for dp in sentinel_paths
+        ]
+        failed_in_done = next((obs for _, obs in evals if obs and obs.get('state') == 'failed'), None)
+        if failed_in_done is not None:
+            done_obs = failed_in_done
+        elif all(obs is not None and obs.get('state') == 'succeeded' for _, obs in evals):
+            merged_result = {}
+            merged_metrics = None
+            for _, obs in evals:
+                if isinstance(obs.get('result'), dict):
+                    merged_result.update(obs['result'])
+                m = obs.get('metrics')
+                if m is not None:
+                    if merged_metrics is None:
+                        merged_metrics = dict(m) if isinstance(m, dict) else (list(m) if isinstance(m, list) else m)
+                    elif isinstance(merged_metrics, dict) and isinstance(m, dict):
+                        merged_metrics.update(m)
+                    elif isinstance(merged_metrics, list) and isinstance(m, list):
+                        merged_metrics.extend(m)
+            done_obs = {
+                'state': 'succeeded',
+                'exit_code': next((obs.get('exit_code') for _, obs in evals if obs.get('exit_code') is not None), None),
+                'result': merged_result,
+                'metrics': merged_metrics,
+                'attributed': any(obs.get('attributed') for _, obs in evals),
+                'fingerprint': hashlib.sha256(
+                    '|'.join(dp + '=' + str(obs.get('fingerprint') or '') for dp, obs in evals).encode()
+                ).hexdigest(),
+            }
+        elif running:
+            done_obs = {'state': 'running'}
+        else:
+            inc_obs = next((obs for _, obs in evals if obs and obs.get('state') in ('incomplete', 'non-terminal')), None)
+            if inc_obs is not None:
+                done_obs = inc_obs
+            elif any(obs and obs.get('state') in ('stale', 'old-marker') for _, obs in evals) and not any(
+                    obs and obs.get('state') == 'succeeded' for _, obs in evals):
+                done_obs = next(obs for _, obs in evals if obs and obs.get('state') in ('stale', 'old-marker'))
+            elif any(obs and obs.get('state') == 'succeeded' for _, obs in evals):
+                done_obs = {
+                    'state': 'ended' if attempt.get('pid') and not external else 'unknown',
+                    'result': {
+                        'missing_done_files': [dp for dp, obs in evals if not obs or obs.get('state') != 'succeeded'],
+                        'completed_done_files': [dp for dp, obs in evals if obs and obs.get('state') == 'succeeded'],
+                        'reason': 'incomplete_done_files_group',
+                    },
+                }
+    elif done_path:
+        done_obs = marker(
+            done_path, job, running,
+            allow_plain_text_sentinel=False, is_failed_marker=False, attempt=attempt,
         )
 
     observed = None
@@ -416,16 +539,16 @@ def classify(job, now=None):
             observed = done_obs
         else:
             observed = failed_obs
-            row['failed_file'] = failed_path
+            row['failed_file'] = matched_failed_path
     elif failed_obs:
         observed = failed_obs
-        row['failed_file'] = failed_path
+        row['failed_file'] = matched_failed_path
     elif done_obs:
         observed = done_obs
 
     # Separate declared result_file must confirm scientific outcome; a DONE sentinel
     # cannot mask a missing, half-written, or explicitly failed result_file.
-    if observed and observed.get('state') == 'succeeded' and result_path and result_path != done_path:
+    if observed and observed.get('state') == 'succeeded' and result_path and result_path not in (sentinel_paths or [done_path]):
         res_obs = marker(
             result_path, job, running,
             allow_plain_text_sentinel=False, is_failed_marker=False,
@@ -540,6 +663,8 @@ def classify(job, now=None):
 def event_key(row):
     value = {k: row.get(k) for k in ('run_id', 'name', 'pid', 'pid_start', 'done_file',
                                     'result_file', 'failed_file', 'status', 'fingerprint', 'external')}
+    if row.get('done_files') is not None:
+        value['done_files'] = row.get('done_files')
     if row.get('attempt_id') is not None:
         value['attempt_id'] = row.get('attempt_id')
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -689,26 +814,30 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
             jid_s = str(jid)
             pid_i = int(pid)
             pstart_s = str(pstart)
-            if jid_s in known_ids or (str(pid_i), pstart_s) in known_pids:
-                continue
-            if jid_s in receipted_ids or (str(pid_i), pstart_s) in receipted_pids:
-                continue
             done_files = [str(x) for x in (rj.get('done_files') or []) if isinstance(x, str) and x]
             failed_files = [str(x) for x in (rj.get('failed_files') or []) if isinstance(x, str) and x]
-            is_live = _alive_identity(pid_i, pstart_s)
-            has_marker = False
-            if not is_live:
-                proc_ep = _proc_start_epoch(pstart_s)
-                for mf in done_files + failed_files:
-                    mp = Path(mf)
-                    try:
-                        st = mp.stat()
-                        if mp.is_file() and (proc_ep is None or rj.get('accept_cached_markers') or st.st_mtime >= proc_ep - 1.0):
-                            has_marker = True
-                            break
-                    except OSError:
-                        pass
-            if not is_live and not has_marker:
+            if jid_s in known_ids or (str(pid_i), pstart_s) in known_pids:
+                for entry in cur:
+                    e_pid = entry.get('pid')
+                    e_start = str(entry.get('pid_start') or entry.get('start') or '')
+                    e_ids = {str(entry.get(k)) for k in ('run_id', 'job_id', 'name') if entry.get(k)}
+                    if jid_s in e_ids or (str(e_pid) == str(pid_i) and e_start == pstart_s):
+                        if done_files and not entry.get('done_files'):
+                            entry.setdefault('done_file', done_files[0])
+                            entry['done_files'] = done_files
+                            changed = True
+                        if failed_files and not entry.get('failed_files'):
+                            entry.setdefault('failed_file', failed_files[0])
+                            entry['failed_files'] = failed_files
+                            changed = True
+                        if rj.get('done_format') and rj.get('done_format') != 'auto' and not entry.get('done_format'):
+                            entry['done_format'] = rj['done_format']
+                            changed = True
+                        if rj.get('accept_cached_markers') and not entry.get('accept_cached_markers'):
+                            entry['accept_cached_markers'] = True
+                            changed = True
+                continue
+            if jid_s in receipted_ids or (str(pid_i), pstart_s) in receipted_pids:
                 continue
             merged = {
                 'name': jid_s,
@@ -721,14 +850,14 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
             }
             if done_files:
                 merged['done_file'] = done_files[0]
-                if len(done_files) > 1:
-                    merged['done_files'] = done_files
+                merged['done_files'] = done_files
             if failed_files:
                 merged['failed_file'] = failed_files[0]
-                if len(failed_files) > 1:
-                    merged['failed_files'] = failed_files
+                merged['failed_files'] = failed_files
             if rj.get('done_format') and rj.get('done_format') != 'auto':
                 merged['done_format'] = rj['done_format']
+            if rj.get('accept_cached_markers'):
+                merged['accept_cached_markers'] = True
             cur.append(merged)
             known_ids.add(jid_s)
             known_pids.add((str(pid_i), pstart_s))

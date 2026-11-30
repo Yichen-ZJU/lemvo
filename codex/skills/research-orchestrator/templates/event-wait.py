@@ -91,9 +91,7 @@ class Runtime:
                 content = json.loads(p.read_text(encoding='utf-8'))
                 if isinstance(content, dict) and any(
                         str(content.get(key, '')).strip().lower().replace('-', '_') in
-                        ('running', 'pending', 'queued', 'starting', 'started', 'in_progress',
-                         'processing', 'training', 'initializing', 'loading', 'waiting',
-                         'scheduled', 'submitted') for key in ('status', 'state')):
+                        _lc.NON_TERMINAL_MARKER_STATES for key in ('status', 'state')):
                     return False
             except (OSError, ValueError, UnicodeError):
                 return False
@@ -262,14 +260,18 @@ class Runtime:
             merged.setdefault('source', 'event-wait')
             if done_files:
                 merged['done_file'] = done_files[0]
-                if len(done_files) > 1:
-                    merged['done_files'] = done_files
+                merged['done_files'] = list(done_files)
+            else:
+                merged.pop('done_files', None)
             if failed_files:
                 merged['failed_file'] = failed_files[0]
-                if len(failed_files) > 1:
-                    merged['failed_files'] = failed_files
+                merged['failed_files'] = list(failed_files)
+            else:
+                merged.pop('failed_files', None)
             if job.get('done_format') and job.get('done_format') != 'auto':
                 merged['done_format'] = job['done_format']
+            if job.get('accept_cached_markers'):
+                merged['accept_cached_markers'] = True
             if idx is not None and cur[idx] == merged:
                 return
             if idx is not None:

@@ -196,47 +196,181 @@ _LEMVO_INFRA_TOKENS = frozenset((
 ))
 _EXCLUDED_BINS = frozenset((
     'claude', 'codex', 'sleep', 'sshd', 'tmux', 'screen', 'ps', 'grep', 'pgrep', 'rg', 'tail', 'cat',
+    'tensorboard', 'uvicorn', 'gunicorn', 'streamlit', 'gradio', 'jupyter', 'jupyter-lab',
+    'jupyter-notebook', 'ipython', 'nvim', 'vim', 'nano', 'less', 'more', 'watch',
+    'gpustat', 'nvtop', 'htop', 'top', 'node', 'npm', 'npx', 'code-server', 'pytest',
 ))
+_NON_PRODUCER_CMD_TOKENS = (
+    'unittest', 'pytest', 'ipykernel', 'tensorboard', 'http.server',
+    'uvicorn', 'streamlit', 'gradio', 'stdin.read', 'mcp-server', 'mcp_server',
+)
+_IGNORED_PY_MODULES = (
+    'pip', 'venv', 'ensurepip', 'pdb', 'idlelib', 'http', 'unittest', 'pytest',
+    'ipykernel', 'jupyter', 'tensorboard', 'uvicorn', 'streamlit', 'gradio',
+    'mypy', 'ruff', 'flake8', 'black',
+)
+_BATCH_DIST_LAUNCHERS = frozenset(('torchrun', 'deepspeed', 'accelerate', 'mpirun', 'mpiexec', 'srun'))
 
 
-def _discover_completion_markers(root, max_depth=3, max_entries=256):
-    """Bounded discovery of experiment completion markers inside project artifact dirs."""
-    found = []
+def _discover_completion_markers(root, exclude_paths=None, max_depth=3, max_entries=4096):
+    """Bounded discovery of new experiment completion markers not yet in baseline."""
+    exclude = exclude_paths or set()
+    candidates = []
     seen_dirs = 0
+    scanned_entries = 0
+    max_dirs = 4096
+    max_scan = 32768
     for base_name in COMPLETION_DIR_NAMES:
         base = root / base_name
         if not base.is_dir() or base.is_symlink():
             continue
         stack = [(base, 1)]
-        while stack and len(found) < max_entries and seen_dirs < max_entries * 4:
+        while stack and seen_dirs < max_dirs and scanned_entries < max_scan:
             cur, depth = stack.pop(0)
             seen_dirs += 1
             try:
-                entries = sorted(os.scandir(str(cur)), key=lambda e: e.name)
+                with os.scandir(str(cur)) as sc:
+                    entries = sorted(sc, key=lambda e: e.name)
             except OSError:
                 continue
             for entry in entries:
-                if len(found) >= max_entries:
+                if scanned_entries >= max_scan:
                     break
+                scanned_entries += 1
                 name = entry.name
                 if name.startswith('.'):
                     continue
                 try:
-                    is_link = entry.is_symlink()
-                    if is_link:
+                    if entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         if depth < max_depth and name.lower() not in IGNORED_DIRECTORIES:
                             stack.append((Path(entry.path), depth + 1))
                     elif entry.is_file(follow_symlinks=False):
                         if name in COMPLETION_EXACT_NAMES or name.endswith(COMPLETION_SUFFIXES):
-                            found.append(Path(entry.path))
+                            p = Path(entry.path).resolve()
+                            if p not in exclude:
+                                st = entry.stat(follow_symlinks=False)
+                                mtime_ns = getattr(st, 'st_mtime_ns', int(st.st_mtime * 1000000000))
+                                candidates.append((mtime_ns, p))
                 except OSError:
                     continue
-    return found
+    if len(candidates) > max_entries:
+        candidates.sort(key=lambda item: (item[0], str(item[1])), reverse=True)
+        candidates = candidates[:max_entries]
+    return [p for _, p in candidates]
 
 
 _ancestor_pids = _lc.ancestor_pids
+
+
+def _resolves_inside_root(arg_str, proc_cwd, root):
+    if not arg_str or arg_str.startswith('-'):
+        return False
+    try:
+        p = Path(arg_str)
+        if not p.is_absolute():
+            if proc_cwd is None:
+                return False
+            p = proc_cwd / p
+        resolved = p.resolve()
+        return resolved.is_file() and (resolved == root or root in resolved.parents)
+    except OSError:
+        return False
+
+
+def _is_plausible_batch_producer(pdir, args, cmd_text, root, in_cmd, in_cwd, proc_cwd):
+    """Allow only genuine project-owned batch/script runners; reject REPLs/stdin waiters/monitors."""
+    try:
+        fd0 = os.readlink(str(pdir / 'fd' / '0'))
+        if fd0.startswith(('/dev/pts/', '/dev/tty')):
+            return False
+    except OSError:
+        pass
+    try:
+        wchan = (pdir / 'wchan').read_text(encoding='utf-8', errors='replace')
+        if 'pipe_read' in wchan or 'tty_read' in wchan:
+            return False
+    except OSError:
+        pass
+    if any(tok in cmd_text for tok in _NON_PRODUCER_CMD_TOKENS):
+        return False
+    argv0_base = os.path.basename(args[0]).lower()
+    if argv0_base == 'python' or argv0_base.startswith('python3') or argv0_base.startswith('python2'):
+        i = 1
+        mode = None
+        mod_name = ''
+        script_arg = None
+        while i < len(args):
+            a = args[i]
+            if a == '--':
+                if i + 1 < len(args):
+                    script_arg = args[i + 1]
+                    mode = 'script'
+                break
+            if not a.startswith('-') or a == '-':
+                script_arg = a
+                mode = 'script'
+                break
+            if a == '-c' or (not a.startswith('--') and 'c' in a[1:]):
+                mode = 'c'
+                break
+            if a == '-i' or (not a.startswith('--') and 'i' in a[1:]):
+                mode = 'i'
+                break
+            if a == '-m':
+                mode = 'm'
+                if i + 1 < len(args):
+                    mod_name = args[i + 1]
+                break
+            if a.startswith('-m') and len(a) > 2:
+                mode = 'm'
+                mod_name = a[2:]
+                break
+            if a in ('-W', '-X', '--check-hash-based-pycs'):
+                i += 2
+                continue
+            i += 1
+        if mode == 'script':
+            return bool(script_arg and script_arg.endswith('.py') and _resolves_inside_root(script_arg, proc_cwd, root))
+        if mode == 'm':
+            if not mod_name or mod_name.startswith(_IGNORED_PY_MODULES):
+                return False
+            return bool(in_cmd or (in_cwd and len(args) > 3))
+        return False
+    if argv0_base in ('bash', 'sh', 'zsh', 'dash'):
+        i = 1
+        mode = None
+        script_arg = None
+        while i < len(args):
+            a = args[i]
+            if a == '--':
+                if i + 1 < len(args):
+                    script_arg = args[i + 1]
+                    mode = 'script'
+                break
+            if not a.startswith('-') or a == '-':
+                script_arg = a
+                mode = 'script'
+                break
+            if a == '-c' or (not a.startswith('--') and 'c' in a[1:]):
+                mode = 'c'
+                break
+            if a == '-i' or (not a.startswith('--') and 'i' in a[1:]):
+                mode = 'i'
+                break
+            if a in ('-o', '+o'):
+                i += 2
+                continue
+            i += 1
+        return bool(mode == 'script' and script_arg and script_arg.endswith('.sh')
+                    and _resolves_inside_root(script_arg, proc_cwd, root))
+    if argv0_base in _BATCH_DIST_LAUNCHERS:
+        if in_cmd:
+            return True
+        return any(a.endswith(('.py', '.sh', '.yaml', '.yml', '.json'))
+                   and _resolves_inside_root(a, proc_cwd, root) for a in args[1:])
+    return False
 
 
 def _ensure_waiting_jobs_indexed(root):
@@ -261,6 +395,10 @@ def _ensure_waiting_jobs_indexed(root):
     uid = os.getuid() if hasattr(os, 'getuid') else None
     ancestors = _ancestor_pids()
     root_str = str(root)
+    try:
+        adopt_timeout = float(os.environ.get('LEMVO_AUTO_ADOPT_TIMEOUT_MIN', '120'))
+    except ValueError:
+        adopt_timeout = 120.0
     adopted = []
     try:
         proc_entries = os.listdir(str(proc_root))
@@ -287,26 +425,23 @@ def _ensure_waiting_jobs_indexed(root):
         if not args:
             continue
         cmd_text = ' '.join(args)
-        argv0_base = os.path.basename(args[0])
+        argv0_base = os.path.basename(args[0]).lower()
         if argv0_base in _EXCLUDED_BINS:
             continue
-        if any(tok in cmd_text for tok in _LEMVO_INFRA_TOKENS) or 'unittest' in cmd_text:
+        if any(tok in cmd_text for tok in _LEMVO_INFRA_TOKENS):
             continue
         in_cmd = bool(re.search(re.escape(root_str) + r'(?=[/\\]|\s|$)', cmd_text))
-        in_cwd = False
-        if not in_cmd:
-            try:
-                cwd = (pdir / 'cwd').resolve(strict=True)
-                in_cwd = (cwd == root or root in cwd.parents)
-            except OSError:
-                in_cwd = False
+        try:
+            proc_cwd = (pdir / 'cwd').resolve(strict=True)
+        except OSError:
+            proc_cwd = None
+        in_cwd = bool(proc_cwd is not None and (proc_cwd == root or root in proc_cwd.parents))
         if not (in_cmd or in_cwd):
             continue
-        # When bound only by cwd, require a plausible compute/script runner to avoid adopting shells.
-        if not in_cmd and argv0_base in ('bash', 'sh', 'zsh', 'dash') and len(args) < 2:
+        if not _is_plausible_batch_producer(pdir, args, cmd_text, root, in_cmd, in_cwd, proc_cwd):
             continue
         started_ep = je._proc_start_epoch(pstart) or time.time()
-        adopted.append({
+        item = {
             'name': 'auto-adopted-%d' % pid,
             'run_id': 'auto-adopted-%d-%s' % (pid, pstart),
             'job_id': 'auto-adopted-%d-%s' % (pid, pstart),
@@ -315,7 +450,10 @@ def _ensure_waiting_jobs_indexed(root):
             'started_epoch': started_ep,
             'auto_adopted': True,
             'source': 'proc-auto-adopt',
-        })
+        }
+        if adopt_timeout > 0:
+            item['timeout_min'] = adopt_timeout
+        adopted.append(item)
     if not adopted:
         return
     with je.locked(root / '.jobs.lock'):
@@ -342,10 +480,13 @@ def scientific_snapshot(root, context_files=None, normalize_defaults=False):
     else:
         names += _names(context_files)
     names += _names(_load(root / '.lemvo-progress-paths.json', []))
-    names += _discover_completion_markers(root)
     paths = set()
     for name in names:
         path = _source_path(root, name)
+        if path is not None:
+            paths.add(path)
+    for marker_path in _discover_completion_markers(root, exclude_paths=paths):
+        path = _source_path(root, marker_path)
         if path is not None:
             paths.add(path)
     paths = sorted(paths, key=str)
@@ -498,6 +639,18 @@ def settle(root, td):
             'reason': record['reason'], 'turn_id': td.name}
 
 
+def _has_unconsumed_receipt(root):
+    receipts_dir = Path(root) / '.lemvo-receipts'
+    if receipts_dir.is_dir():
+        for fn in sorted(os.listdir(str(receipts_dir))):
+            if not fn.endswith('.json'):
+                continue
+            rec = _load(receipts_dir / fn, None)
+            if isinstance(rec, dict) and not rec.get('consumed', True):
+                return True
+    return False
+
+
 def check(root, wake=None):
     """Read-only dispatch advice. The controller owns real event consumption/retries."""
     root = Path(root).resolve()
@@ -506,6 +659,8 @@ def check(root, wake=None):
         return {'action': 'ready', 'reason': str(wake), 'armed': bool(state.get('armed'))}
     if state.get('armed') is not True:
         return {'action': 'ready', 'reason': 'not-armed', 'armed': False}
+    if _has_unconsumed_receipt(root):
+        return {'action': 'ready', 'reason': 'job-receipt', 'armed': True}
     baseline = state.get('scientific_snapshot', {}) or {}
     snapshot = scientific_snapshot(root, state.get('context_files', []),
                                    normalize_defaults=(baseline.get('schema') == 2))
@@ -557,16 +712,6 @@ def main(argv=None):
                     return 3
                 finally:
                     os.chdir(previous)
-                if not wake:
-                    receipts_dir = root_path / '.lemvo-receipts'
-                    if receipts_dir.is_dir():
-                        for fn in sorted(os.listdir(receipts_dir)):
-                            if not fn.endswith('.json'):
-                                continue
-                            rec = _load(receipts_dir / fn, None)
-                            if isinstance(rec, dict) and not rec.get('consumed'):
-                                wake = 'job-receipt'
-                                break
         result = check(args.root, wake)
     if args.command == 'check-shell':
         print('IDLE_ACTION=' + shlex.quote(result['action']))

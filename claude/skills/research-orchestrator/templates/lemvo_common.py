@@ -29,6 +29,11 @@ HUMAN_STATUSES = frozenset((
 ))
 DONE_STATUSES = frozenset(('COMPLETED', 'CONCLUDED', 'CAMPAIGN_DONE', 'CAMPAIGN-DONE'))
 INVALID_CAP_SOURCES = frozenset(('', 'unknown', 'none', 'null', '-', 'n/a'))
+NON_TERMINAL_MARKER_STATES = frozenset((
+    'running', 'pending', 'queued', 'active', 'starting', 'started',
+    'in_progress', 'processing', 'training', 'initializing', 'loading',
+    'waiting', 'scheduled', 'submitted',
+))
 
 
 def load_json(path, default=None, encoding='utf-8-sig'):

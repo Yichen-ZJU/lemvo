@@ -218,6 +218,121 @@ class IdleSettlementAndArchTests(unittest.TestCase):
         snap = json.loads((turn_dirs[0] / 'idle-worker-snapshot.json').read_text(encoding='utf-8'))
         self.assertIsNone(snap['delivered_condition'])
 
+    def test_waiting_with_arm_done_marker_and_unindexed_producer_wakes(self):
+        ri = _load('runtime-idle.py')
+        # 1. ARM_DONE.json appearing wakes idle check() even without context_files listing it
+        proj1 = self.root / 'proj-marker'
+        proj1.mkdir()
+        self.write_state(proj1)
+        td1 = proj1 / 'turns' / 't1'
+        td1.mkdir(parents=True)
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td1 / 'work-result.json').write_text(json.dumps({
+            'status': 'waiting', 'summary': 'waiting on arm', 'artifact_refs': ['research-state.yaml'],
+            'metrics': [], 'engine_rc': 0,
+        }), encoding='utf-8')
+        ri.capture_worker(proj1, Path('turns/t1'))
+        settled = ri.settle(proj1, Path('turns/t1'))
+        self.assertEqual(settled['action'], 'armed')
+        self.assertEqual(ri.check(proj1)['action'], 'wait')
+        done_p = proj1 / 'experiments' / 'arm1' / 'ARM_DONE.json'
+        done_p.parent.mkdir(parents=True)
+        done_p.write_text(json.dumps({'status': 'succeeded', 'acc': 0.91}), encoding='utf-8')
+        chk = ri.check(proj1)
+        self.assertEqual(chk['action'], 'ready')
+        self.assertEqual(chk['reason'], 'scientific-source-changed')
+
+        # 2. Live unindexed project script running inside proj2 is auto-adopted on settle(waiting)
+        proj2 = self.root / 'proj-adopt'
+        proj2.mkdir()
+        self.write_state(proj2)
+        (proj2 / 'experiments').mkdir()
+        train_script = proj2 / 'experiments' / 'train_arm.py'
+        train_script.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        td2 = proj2 / 'turns' / 't1'
+        td2.mkdir(parents=True)
+        (td2 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td2 / 'work-result.json').write_text(json.dumps({
+            'status': 'waiting', 'summary': 'training running', 'artifact_refs': ['research-state.yaml'],
+            'metrics': [], 'engine_rc': 0,
+        }), encoding='utf-8')
+        proc = subprocess.Popen([sys.executable, str(train_script)], cwd=str(proj2), stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.terminate() if proc.poll() is None else None, proc.wait()))
+        ri.capture_worker(proj2, Path('turns/t1'))
+        ri.settle(proj2, Path('turns/t1'))
+        idle_doc = json.loads((proj2 / '.lemvo-idle-state.json').read_text(encoding='utf-8'))
+        self.assertTrue(idle_doc['has_jobs_file'])
+        jobs = json.loads((proj2 / '.lemvo-jobs.json').read_text(encoding='utf-8'))
+        adopted = [j for j in jobs if j.get('pid') == proc.pid]
+        self.assertEqual(len(adopted), 1)
+        self.assertTrue(adopted[0].get('auto_adopted'))
+        self.assertGreater(adopted[0].get('timeout_min', 0), 0)
+
+    def test_observer_process_not_adopted_257th_marker_wakes_and_receipt_check(self):
+        ri = _load('runtime-idle.py')
+        # 1. Interactive/stdin-waiting inline python process is NOT auto-adopted
+        proj_obs = self.root / 'proj-observer'
+        proj_obs.mkdir()
+        self.write_state(proj_obs)
+        td_obs = proj_obs / 'turns' / 't1'
+        td_obs.mkdir(parents=True)
+        (td_obs / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td_obs / 'work-result.json').write_text(json.dumps({
+            'status': 'waiting', 'summary': 'waiting on external input', 'artifact_refs': ['research-state.yaml'],
+            'metrics': [], 'engine_rc': 0,
+        }), encoding='utf-8')
+        obs = subprocess.Popen(
+            [sys.executable, '-B', '-c', 'import sys; sys.stdin.readline()'],
+            cwd=str(proj_obs), stdin=subprocess.PIPE,
+        )
+        def _stop_obs():
+            try:
+                if obs.stdin:
+                    obs.stdin.close()
+            except OSError:
+                pass
+            if obs.poll() is None:
+                obs.terminate()
+            obs.wait(timeout=5)
+        self.addCleanup(_stop_obs)
+        ri.capture_worker(proj_obs, Path('turns/t1'))
+        ri.settle(proj_obs, Path('turns/t1'))
+        jobs_p = proj_obs / '.lemvo-jobs.json'
+        if jobs_p.exists():
+            jobs = json.loads(jobs_p.read_text(encoding='utf-8'))
+            self.assertFalse(any(j.get('pid') == obs.pid for j in jobs))
+
+        # 2. 257th completion marker sorting last still wakes check()
+        proj_full = self.root / 'proj-full-dir'
+        proj_full.mkdir()
+        self.write_state(proj_full)
+        exp_dir = proj_full / 'experiments'
+        exp_dir.mkdir()
+        for i in range(256):
+            (exp_dir / ('a%03d_DONE.json' % i)).write_text('{"status":"complete"}', encoding='utf-8')
+        td_full = proj_full / 'turns' / 't1'
+        td_full.mkdir(parents=True)
+        (td_full / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td_full / 'work-result.json').write_text(json.dumps({
+            'status': 'waiting', 'summary': 'waiting on full dir', 'artifact_refs': ['research-state.yaml'],
+            'metrics': [], 'engine_rc': 0,
+        }), encoding='utf-8')
+        ri.capture_worker(proj_full, Path('turns/t1'))
+        ri.settle(proj_full, Path('turns/t1'))
+        self.assertEqual(ri.check(proj_full)['action'], 'wait')
+        (exp_dir / 'z-new_DONE.json').write_text('{"status":"complete"}', encoding='utf-8')
+        chk_full = ri.check(proj_full)
+        self.assertEqual(chk_full['action'], 'ready')
+        self.assertEqual(chk_full['reason'], 'scientific-source-changed')
+
+        # 3. Direct check() wakes when an unconsumed receipt exists in .lemvo-receipts
+        rdir = proj_full / '.lemvo-receipts'
+        rdir.mkdir()
+        (rdir / 'job-event-test.json').write_text(json.dumps({'consumed': False, 'status': 'ended'}), encoding='utf-8')
+        chk_rcpt = ri.check(proj_full)
+        self.assertEqual(chk_rcpt['action'], 'ready')
+        self.assertEqual(chk_rcpt['reason'], 'job-receipt')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

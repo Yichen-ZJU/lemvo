@@ -496,6 +496,35 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='Wai
         owner.spawn('job_terminal', events=[{'job_id': 'j5', 'signature': 's5'}])
         self.assertEqual(owner.state.get('launch_count', 0), 0)
 
+    def test_owner_jobs_preserves_multi_done_and_multi_failed_from_lemvo_jobs(self):
+        producer = self.sleeper()
+        own = self.runtime.identity(producer.pid)
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([{
+            'name': 'multi',
+            'run_id': 'multi',
+            'pid': producer.pid,
+            'pid_start': own['start'],
+            'done_file': 'ONE',
+            'done_files': ['ONE', 'TWO'],
+            'failed_file': 'F1',
+            'failed_files': ['F1', 'F2'],
+        }]))
+        owner = owner_mod.Owner(self.root)
+        jobs = owner.jobs()
+        self.assertEqual(1, len(jobs))
+        self.assertEqual(2, len(jobs[0]['done_files']))
+        self.assertEqual(2, len(jobs[0]['failed_files']))
+        (self.root / 'ONE').write_text('done')
+        self.assertEqual([], owner.pending_terminals(jobs))
+        (self.root / 'TWO').write_text('done')
+        done_ev = owner.pending_terminals(jobs)
+        self.assertEqual(1, len(done_ev))
+        self.assertEqual('done_marker', done_ev[0]['observation'])
+        (self.root / 'F2').write_text('failed')
+        fail_ev = owner.pending_terminals(jobs)
+        self.assertEqual(1, len(fail_ev))
+        self.assertEqual('failed_marker', fail_ev[0]['observation'])
+
 
 def read_calls(root):
     return [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]

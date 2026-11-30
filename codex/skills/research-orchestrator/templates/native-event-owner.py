@@ -104,10 +104,7 @@ def _has_eligible_guidance(root):
 def terminal(job):
     """A terminal observation, NEVER a scientific-success determination."""
     marks = []
-    try:
-        producer_started = BOOT_EPOCH + float(job['start']) / TICKS_PER_SECOND
-    except (ValueError, TypeError, KeyError):
-        producer_started = float('inf')
+    producer_started = _lc.proc_start_epoch(job.get('start'))
     for kind, names in [('failed_marker', job.get('failed_files', [])),
                         ('done_marker', job.get('done_files', []))]:
         found = []
@@ -115,7 +112,7 @@ def terminal(job):
             p = Path(name)
             try:
                 st = p.stat()
-                if not job.get('accept_cached_markers') and st.st_mtime < producer_started:
+                if producer_started is not None and not job.get('accept_cached_markers') and st.st_mtime < producer_started - 1.0:
                     continue
                 if (job.get('done_format') == 'json' or
                         (job.get('done_format') != 'file' and p.suffix.lower() == '.json')):
@@ -123,9 +120,7 @@ def terminal(job):
                         content = json.loads(p.read_text(encoding='utf-8'))
                         if isinstance(content, dict) and any(
                                 str(content.get(key, '')).strip().lower().replace('-', '_') in
-                                ('running', 'pending', 'queued', 'starting', 'started', 'in_progress',
-                                 'processing', 'training', 'initializing', 'loading', 'waiting',
-                                 'scheduled', 'submitted') for key in ('status', 'state')):
+                                _lc.NON_TERMINAL_MARKER_STATES for key in ('status', 'state')):
                             continue
                     except (OSError, ValueError, UnicodeError):
                         continue
@@ -302,6 +297,22 @@ class Owner:
             lemvo_jobs = read(self.root / '.lemvo-jobs.json', [])
             if isinstance(lemvo_jobs, dict):
                 lemvo_jobs = lemvo_jobs.get('jobs', [])
+            def _resolve_marker_list(entry, list_key, fallback_keys):
+                items = []
+                raw_list = entry.get(list_key)
+                if isinstance(raw_list, (list, tuple)) and raw_list:
+                    items = [v.strip() for v in raw_list if isinstance(v, str) and v.strip()]
+                else:
+                    for fk in fallback_keys:
+                        val = entry.get(fk)
+                        if isinstance(val, str) and val.strip():
+                            items = [val.strip()]
+                            break
+                resolved = []
+                for item in items:
+                    mp = Path(item)
+                    resolved.append(str((self.root / mp).resolve()) if not mp.is_absolute() else item)
+                return resolved
             for j in lemvo_jobs if isinstance(lemvo_jobs, list) else []:
                 if not isinstance(j, dict) or j.get('verification_only'):
                     continue
@@ -310,12 +321,17 @@ class Owner:
                     continue
                 if str(j.get('pid_start', j.get('start'))) != x['start']:
                     continue
-                candidates.append(dict(
+                cand = dict(
                     job_id='lemvo:' + str(j.get('run_id', x['pid'])) + ':' + x['start'],
                     pid=x['pid'], start=x['start'], label=j.get('name'),
-                    done_files=[j['done_file']] if j.get('done_file') else [],
-                    failed_files=[j['failed_file']] if j.get('failed_file') else [],
-                    source_path=str(self.root / '.lemvo-jobs.json')))
+                    done_files=_resolve_marker_list(j, 'done_files', ('done_file', 'done_path', 'result_path')),
+                    failed_files=_resolve_marker_list(j, 'failed_files', ('failed_file', 'failed_path')),
+                    source_path=str(self.root / '.lemvo-jobs.json'))
+                if j.get('done_format'):
+                    cand['done_format'] = j['done_format']
+                if j.get('accept_cached_markers'):
+                    cand['accept_cached_markers'] = True
+                candidates.append(cand)
             changed = False
             for j in candidates:
                 if j['job_id'] not in merged:

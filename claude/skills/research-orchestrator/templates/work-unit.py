@@ -42,7 +42,7 @@ POLICY = Path('.lemvo-context-policy.json')
 LAST_RESULT = Path('.lemvo-last-work-result.json')
 DEFAULT_POLICY = {'mode': 'auto', 'max_session_turns': 12,
                   'max_context_tokens': 120000, 'file_excerpt_chars': 5000,
-                  'cache_ttl_sec': 3300}
+                  'cache_ttl_sec': 1500}
 VALID_STATUS = ('completed', 'partial', 'waiting', 'failed', 'unknown')
 MISSING = object()
 
@@ -396,10 +396,10 @@ def choose_session(previous, current_sid, engine, phase, branch, p):
     n = request_context_tokens(previous)
     if n is not None and n >= p['max_context_tokens']:
         return 'fresh', 'observed-request-context-size'
-    ttl = p.get('cache_ttl_sec', 3300)
+    ttl = p.get('cache_ttl_sec', 1500)
     ended = numeric_epoch(previous.get('ended_epoch'))
     if ttl and ttl > 0 and ended is not None and (time.time() - ended) > ttl:
-        if int(previous.get('successful_turns', 0) or 0) >= 2 or (n is not None and n >= 25000):
+        if (n is not None and n >= 25000) or (n is None and int(previous.get('successful_turns', 0) or 0) >= 3):
             return 'fresh', 'cache-ttl-expired'
     return 'resume', 'same-working-unit'
 
