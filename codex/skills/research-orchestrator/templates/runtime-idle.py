@@ -210,16 +210,27 @@ _IGNORED_PY_MODULES = (
     'mypy', 'ruff', 'flake8', 'black',
 )
 _BATCH_DIST_LAUNCHERS = frozenset(('torchrun', 'deepspeed', 'accelerate', 'mpirun', 'mpiexec', 'srun'))
+_OBSERVER_SCRIPT_WORDS = frozenset((
+    'monitor', 'watcher', 'watch', 'daemon', 'server', 'dashboard', 'viewer',
+    'poller', 'heartbeat', 'guard', 'keepalive',
+))
 
 
-def _discover_completion_markers(root, exclude_paths=None, max_depth=3, max_entries=4096):
-    """Bounded discovery of new experiment completion markers not yet in baseline."""
-    exclude = exclude_paths or set()
-    candidates = []
+def _is_observer_script_name(script_arg):
+    stem = Path(script_arg).stem.lower()
+    if not stem:
+        return False
+    tokens = [t for t in re.split(r'[_\-.]+', stem) if t]
+    if not tokens:
+        return False
+    return stem in _OBSERVER_SCRIPT_WORDS or tokens[0] in _OBSERVER_SCRIPT_WORDS or tokens[-1] in _OBSERVER_SCRIPT_WORDS
+
+
+def _scan_completion_markers(root, max_depth=3, max_full_hash=512, max_dirs=4096, max_scan=65536):
+    """Symmetric bounded discovery & size inventory of experiment completion markers."""
+    all_markers = []
     seen_dirs = 0
     scanned_entries = 0
-    max_dirs = 4096
-    max_scan = 32768
     for base_name in COMPLETION_DIR_NAMES:
         base = root / base_name
         if not base.is_dir() or base.is_symlink():
@@ -249,16 +260,27 @@ def _discover_completion_markers(root, exclude_paths=None, max_depth=3, max_entr
                     elif entry.is_file(follow_symlinks=False):
                         if name in COMPLETION_EXACT_NAMES or name.endswith(COMPLETION_SUFFIXES):
                             p = Path(entry.path).resolve()
-                            if p not in exclude:
-                                st = entry.stat(follow_symlinks=False)
-                                mtime_ns = getattr(st, 'st_mtime_ns', int(st.st_mtime * 1000000000))
-                                candidates.append((mtime_ns, p))
+                            try:
+                                rel_key = p.relative_to(root).as_posix()
+                            except ValueError:
+                                rel_key = str(p).replace('\\', '/')
+                            st = entry.stat(follow_symlinks=False)
+                            mtime_ns = getattr(st, 'st_mtime_ns', int(st.st_mtime * 1000000000))
+                            all_markers.append((rel_key, st.st_size, mtime_ns, p))
                 except OSError:
                     continue
-    if len(candidates) > max_entries:
-        candidates.sort(key=lambda item: (item[0], str(item[1])), reverse=True)
-        candidates = candidates[:max_entries]
-    return [p for _, p in candidates]
+    if not all_markers:
+        return None, []
+    inv_items = sorted((rk, sz) for rk, sz, _, _ in all_markers)
+    inv_digest = hashlib.sha256(
+        json.dumps(inv_items, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    if len(all_markers) > max_full_hash:
+        all_markers.sort(key=lambda item: (item[2], item[0]), reverse=True)
+        selected = [item[3] for item in all_markers[:max_full_hash]]
+    else:
+        selected = [item[3] for item in all_markers]
+    return {'count': len(all_markers), 'sha256': inv_digest}, selected
 
 
 _ancestor_pids = _lc.ancestor_pids
@@ -332,7 +354,9 @@ def _is_plausible_batch_producer(pdir, args, cmd_text, root, in_cmd, in_cwd, pro
                 continue
             i += 1
         if mode == 'script':
-            return bool(script_arg and script_arg.endswith('.py') and _resolves_inside_root(script_arg, proc_cwd, root))
+            return bool(script_arg and script_arg.endswith('.py')
+                        and not _is_observer_script_name(script_arg)
+                        and _resolves_inside_root(script_arg, proc_cwd, root))
         if mode == 'm':
             if not mod_name or mod_name.startswith(_IGNORED_PY_MODULES):
                 return False
@@ -364,6 +388,7 @@ def _is_plausible_batch_producer(pdir, args, cmd_text, root, in_cmd, in_cwd, pro
                 continue
             i += 1
         return bool(mode == 'script' and script_arg and script_arg.endswith('.sh')
+                    and not _is_observer_script_name(script_arg)
                     and _resolves_inside_root(script_arg, proc_cwd, root))
     if argv0_base in _BATCH_DIST_LAUNCHERS:
         if in_cmd:
@@ -480,18 +505,14 @@ def scientific_snapshot(root, context_files=None, normalize_defaults=False):
     else:
         names += _names(context_files)
     names += _names(_load(root / '.lemvo-progress-paths.json', []))
-    paths = set()
+    explicit_paths = set()
     for name in names:
         path = _source_path(root, name)
         if path is not None:
-            paths.add(path)
-    for marker_path in _discover_completion_markers(root, exclude_paths=paths):
-        path = _source_path(root, marker_path)
-        if path is not None:
-            paths.add(path)
-    paths = sorted(paths, key=str)
-    files, included = {}, []
-    for path in paths:
+            explicit_paths.add(path)
+    explicit_paths = sorted(explicit_paths, key=str)
+
+    def _hash_path(path, record_included):
         try:
             key = str(path.relative_to(root))
         except ValueError:
@@ -499,22 +520,46 @@ def scientific_snapshot(root, context_files=None, normalize_defaults=False):
         key = key.replace('\\', '/')
         if not path.exists():
             files[key] = {'state': 'absent'}
-            included.append(str(path))
-            continue
+            if record_included:
+                included.append(str(path))
+            return
         try:
             if not path.is_file() or path.stat().st_size > MAX_SOURCE_BYTES:
-                continue
+                return
             content = path.read_bytes()
             if b'\0' in content:
-                continue
+                return
             if path.name in ('research-state.yaml', 'research-state.yml'):
                 yaml_text = content.decode('utf-8-sig', errors='replace')
                 content = scientific_state_text(yaml_text, normalize_defaults).encode('utf-8')
             files[key] = {'state': 'present', 'sha256': hashlib.sha256(content).hexdigest()}
-            included.append(str(path))
+            if record_included:
+                included.append(str(path))
         except OSError as exc:
             files[key] = {'state': 'unreadable', 'error': type(exc).__name__}
-            included.append(str(path))
+            if record_included:
+                included.append(str(path))
+
+    files, included = {}, []
+    for path in explicit_paths:
+        _hash_path(path, True)
+
+    marker_inv, marker_paths = _scan_completion_markers(root)
+    if marker_inv is not None:
+        files['.completion_markers_index'] = {
+            'state': 'present',
+            'count': marker_inv['count'],
+            'sha256': marker_inv['sha256'],
+        }
+    for mp in sorted(set(marker_paths), key=str):
+        sp = _source_path(root, mp)
+        if sp is not None:
+            try:
+                mkey = str(sp.relative_to(root)).replace('\\', '/')
+            except ValueError:
+                mkey = str(sp).replace('\\', '/')
+            if mkey not in files:
+                _hash_path(sp, False)
     return _snapshot_record(files, included, schema=2 if normalize_defaults else 1)
 
 

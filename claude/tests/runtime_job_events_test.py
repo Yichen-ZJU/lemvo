@@ -523,5 +523,89 @@ class JobEvents(unittest.TestCase):
         self.assertFalse((self.p / '.lemvo-jobs.json').exists())
         self.assertEqual(len(self.receipts()), 1)
 
+    def test_state_field_failures_attribution_sentinel_result_and_shared_pid_jobs(self):
+        spec_ew = importlib.util.spec_from_file_location('ew_v302', str(base.TEMPLATES / 'event-wait.py'))
+        ew_mod = importlib.util.module_from_spec(spec_ew)
+        spec_ew.loader.exec_module(ew_mod)
+
+        # 1. JSON with state=failed / state=oom / exit_code=2 -> failed across both event-wait and job-events
+        for label, payload in (
+            ('state_failed', {'run_id': 'j-state-f', 'state': 'failed'}),
+            ('state_oom', {'run_id': 'j-state-o', 'state': 'oom'}),
+            ('exitnonzero', {'run_id': 'j-exit2', 'exit_code': 2}),
+        ):
+            sub = self.p / label
+            sub.mkdir()
+            proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            self.addCleanup(lambda p=proc: (p.terminate() if p.poll() is None else None, p.wait()))
+            rt = ew_mod.Runtime(sub)
+            job = rt.register(proc.pid, job_id=payload['run_id'], done=['result.json'])
+            (sub / 'result.json').write_text(json.dumps(payload), encoding='utf-8')
+            self.assertEqual(rt.event(job)['state'], 'failed', label)
+            tag = events.reconcile(sub / '.lemvo-jobs.json', sub / 'states.json', sub / '.lemvo-receipts')
+            self.assertEqual(tag, 'EVENTS', label)
+            recs = [json.loads(x.read_text(encoding='utf-8')) for x in (sub / '.lemvo-receipts').glob('*.json')]
+            self.assertEqual([r['status'] for r in recs], ['failed'], label)
+
+        # 2. Stale run_id & DONE + half-written result_file stay pending across both layers
+        for label in ('stale', 'sentinel_result'):
+            sub = self.p / label
+            sub.mkdir()
+            proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            self.addCleanup(lambda p=proc: (p.terminate() if p.poll() is None else None, p.wait()))
+            rt = ew_mod.Runtime(sub)
+            if label == 'stale':
+                job = rt.register(proc.pid, job_id='current', done=['result.json'])
+                (sub / 'result.json').write_text(json.dumps({'run_id': 'previous', 'status': 'completed'}), encoding='utf-8')
+            else:
+                job = rt.register(proc.pid, job_id='current', done=['DONE'])
+                rows = json.loads((sub / '.lemvo-jobs.json').read_text(encoding='utf-8'))
+                rows[0]['result_file'] = str(sub / 'result.json')
+                (sub / '.lemvo-jobs.json').write_text(json.dumps(rows), encoding='utf-8')
+                (sub / 'DONE').write_text('ok\n', encoding='utf-8')
+                (sub / 'result.json').write_text('{"score":', encoding='utf-8')
+            self.assertIsNone(rt.event(job), label)
+            tag = events.reconcile(sub / '.lemvo-jobs.json', sub / 'states.json', sub / '.lemvo-receipts')
+            self.assertEqual(tag, 'PENDING current', label)
+            self.assertFalse(list((sub / '.lemvo-receipts').glob('*.json')), label)
+
+        # 3. Re-register clearing failed_file and interrupted A -> A+B update heal cleanly
+        sub_rr = self.p / 'reregister'
+        sub_rr.mkdir()
+        proc_rr = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc_rr.terminate() if proc_rr.poll() is None else None, proc_rr.wait()))
+        rt_rr = ew_mod.Runtime(sub_rr)
+        job_rr = rt_rr.register(proc_rr.pid, job_id='current', done=['OLD'], failed=['FOLD'])
+        job_rr = rt_rr.register(proc_rr.pid, job_id='current', done=['NEW'])
+        (sub_rr / 'FOLD').write_text('old failure\n', encoding='utf-8')
+        self.assertIsNone(rt_rr.event(job_rr))
+        self.assertEqual(events.reconcile(sub_rr / '.lemvo-jobs.json', sub_rr / 's.json', sub_rr / '.lemvo-receipts'), 'PENDING current')
+
+        sub_part = self.p / 'partial_mirror'
+        sub_part.mkdir()
+        proc_p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc_p.terminate() if proc_p.poll() is None else None, proc_p.wait()))
+        rt_p = ew_mod.Runtime(sub_part)
+        rt_p.register(proc_p.pid, job_id='train', done=['A'])
+        rt_p._sync_to_lemvo_jobs = lambda _j: (_ for _ in ()).throw(OSError('crash'))
+        with self.assertRaises(OSError):
+            rt_p.register(proc_p.pid, job_id='train', done=['A', 'B'])
+        (sub_part / 'A').write_text('done\n', encoding='utf-8')
+        self.assertEqual(events.reconcile(sub_part / '.lemvo-jobs.json', sub_part / 's.json', sub_part / '.lemvo-receipts'), 'PENDING train')
+
+        # 4. Shared PID with separate job_ids ('train' and 'eval') keeps distinct entries and delivers 'eval'
+        sub_sp = self.p / 'shared_pid'
+        sub_sp.mkdir()
+        proc_sp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (proc_sp.terminate() if proc_sp.poll() is None else None, proc_sp.wait()))
+        rt_sp = ew_mod.Runtime(sub_sp)
+        rt_sp.register(proc_sp.pid, job_id='train', done=['TRAIN'])
+        rt_sp.register(proc_sp.pid, job_id='eval', done=['EVAL'])
+        (sub_sp / 'EVAL').write_text('ok\n', encoding='utf-8')
+        tag_sp = events.reconcile(sub_sp / '.lemvo-jobs.json', sub_sp / 's.json', sub_sp / '.lemvo-receipts')
+        self.assertEqual(tag_sp, 'EVENTS')
+        recs_sp = [json.loads(x.read_text(encoding='utf-8')) for x in (sub_sp / '.lemvo-receipts').glob('*.json')]
+        self.assertEqual([(r.get('run_id'), r.get('status')) for r in recs_sp], [('eval', 'succeeded')])
+
 if __name__=='__main__':
     unittest.main(verbosity=2)

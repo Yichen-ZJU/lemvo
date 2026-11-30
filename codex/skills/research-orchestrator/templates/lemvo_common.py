@@ -34,6 +34,115 @@ NON_TERMINAL_MARKER_STATES = frozenset((
     'in_progress', 'processing', 'training', 'initializing', 'loading',
     'waiting', 'scheduled', 'submitted',
 ))
+FAILED_MARKER_STATES = frozenset((
+    'failed', 'fail', 'failure', 'error', 'errored', 'oom', 'out_of_memory',
+    'crashed', 'crash', 'aborted', 'abort', 'killed', 'cancelled', 'canceled',
+    'timed_out', 'timeout', 'exception', 'invalid',
+))
+SUCCEEDED_MARKER_STATES = frozenset((
+    'succeeded', 'success', 'ok', 'complete', 'completed', 'done', 'finished', 'passed',
+))
+AUTO_JOB_ID_PREFIXES = (
+    'registered-', 'visible-pid-', 'auto-adopted-', 'observed-dead-pid-', 'native:', 'lemvo:',
+)
+
+
+def classify_marker_json(obj, expected_run_id=None, expected_pid=None, expected_start=None,
+                         expected_attempt_id=None, is_failed_marker=False,
+                         default_succeeded_without_status=False, has_metrics_payload=False):
+    """Shared terminal/non-terminal/stale interpretation for JSON result & sentinel markers."""
+    if not isinstance(obj, dict):
+        return 'incomplete'
+    if expected_run_id and not str(expected_run_id).startswith(AUTO_JOB_ID_PREFIXES):
+        if obj.get('run_id') and str(expected_run_id) != str(obj['run_id']):
+            return 'stale'
+    obj_aid = obj.get('attempt_id') if obj.get('attempt_id') is not None else obj.get('resume_attempt_id')
+    if obj_aid is not None and expected_attempt_id is not None and str(obj_aid) != str(expected_attempt_id):
+        return 'stale'
+    obj_pstart = obj.get('pid_start') if obj.get('pid_start') is not None else obj.get('resume_pid_start')
+    if obj_pstart is not None and expected_start is not None and str(obj_pstart) != str(expected_start):
+        return 'stale'
+    obj_pid = obj.get('pid') if obj.get('pid') is not None else obj.get('resume_pid')
+    if obj_pid is not None and expected_pid is not None and str(obj_pid) != str(expected_pid):
+        return 'stale'
+
+    raw_status = str(obj.get('status', '')).strip().lower()
+    raw_state = str(obj.get('state', '')).strip().lower()
+    norm_status = raw_status.replace('-', '_')
+    norm_state = raw_state.replace('-', '_')
+    eff = norm_status if norm_status else norm_state
+    code = obj.get('exit_code')
+    is_int_code = isinstance(code, int) and not isinstance(code, bool)
+
+    if norm_status in NON_TERMINAL_MARKER_STATES or (not norm_status and norm_state in NON_TERMINAL_MARKER_STATES):
+        return 'non-terminal'
+    if (norm_status in FAILED_MARKER_STATES
+            or (not norm_status and norm_state in FAILED_MARKER_STATES)
+            or (is_int_code and code != 0)
+            or obj.get('is_error') is True):
+        return 'failed'
+    if norm_status in SUCCEEDED_MARKER_STATES or (not norm_status and norm_state in SUCCEEDED_MARKER_STATES):
+        return 'succeeded' if (code is None or (is_int_code and code == 0)) else 'failed'
+    if is_failed_marker:
+        return 'failed'
+    if not eff and (code is None or (is_int_code and code == 0)) and (
+        default_succeeded_without_status or has_metrics_payload
+    ):
+        return 'succeeded'
+    return 'unknown'
+
+
+def apply_runtime_job_fields(target, rj, source_label):
+    """Project an authoritative .runtime-events job record onto a .lemvo-jobs entry."""
+    jid = str(rj['job_id'])
+    pid = int(rj['pid'])
+    pstart = str(rj['start'])
+    prev_id = str(target.get('job_id') or target.get('run_id') or target.get('name') or '')
+    if (not prev_id or target.get('auto_adopted')
+            or (prev_id.startswith(('auto-adopted-', 'visible-pid-'))
+                and not jid.startswith(('auto-adopted-', 'visible-pid-')))):
+        target['name'] = jid
+        target['run_id'] = jid
+        target.pop('auto_adopted', None)
+    else:
+        target.setdefault('name', jid)
+        target.setdefault('run_id', jid)
+    target['job_id'] = jid
+    target['pid'] = pid
+    target['pid_start'] = pstart
+    if not target.get('started_epoch'):
+        target['started_epoch'] = rj.get('registered_at') or proc_start_epoch(pstart) or time.time()
+    if rj.get('registered_at') is not None:
+        target['registered_at'] = rj['registered_at']
+    if target.get('source') not in ('event-wait', 'runtime-events-sync'):
+        target['source'] = source_label
+
+    done_files = [str(x) for x in (rj.get('done_files') or []) if isinstance(x, str) and x]
+    failed_files = [str(x) for x in (rj.get('failed_files') or []) if isinstance(x, str) and x]
+    for alias in ('done_path', 'terminal_receipt', 'wait_file'):
+        target.pop(alias, None)
+    if done_files:
+        target['done_file'] = done_files[0]
+        target['done_files'] = list(done_files)
+    else:
+        target.pop('done_file', None)
+        target['done_files'] = []
+    target.pop('failed_path', None)
+    if failed_files:
+        target['failed_file'] = failed_files[0]
+        target['failed_files'] = list(failed_files)
+    else:
+        target.pop('failed_file', None)
+        target.pop('failed_files', None)
+    if rj.get('done_format') and rj.get('done_format') != 'auto':
+        target['done_format'] = rj['done_format']
+    else:
+        target.pop('done_format', None)
+    if rj.get('accept_cached_markers'):
+        target['accept_cached_markers'] = True
+    else:
+        target.pop('accept_cached_markers', None)
+    return target
 
 
 def load_json(path, default=None, encoding='utf-8-sig'):

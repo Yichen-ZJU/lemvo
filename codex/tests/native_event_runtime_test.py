@@ -525,6 +525,27 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='Wai
         self.assertEqual(1, len(fail_ev))
         self.assertEqual('failed_marker', fail_ev[0]['observation'])
 
+    def test_owner_deduplicates_mirrored_job_and_honors_state_stale_and_result_file(self):
+        producer = self.sleeper()
+        job = self.register(producer, job_id='current', done=['DONE'])
+        rows = json.loads((self.root / '.lemvo-jobs.json').read_text())
+        rows[0]['result_file'] = str(self.root / 'result.json')
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps(rows))
+        (self.root / 'DONE').write_text('ok\n')
+        (self.root / 'result.json').write_text('{"score":')
+        owner = owner_mod.Owner(self.root)
+        jobs = owner.jobs()
+        self.assertEqual(['current'], [j['job_id'] for j in jobs])
+        self.assertEqual([], owner.pending_terminals(jobs))
+
+        (self.root / 'result.json').write_text(json.dumps({'run_id': 'previous', 'status': 'completed'}))
+        self.assertEqual([], owner.pending_terminals(jobs))
+
+        (self.root / 'result.json').write_text(json.dumps({'run_id': 'current', 'state': 'oom'}))
+        events = owner.pending_terminals(jobs)
+        self.assertEqual(1, len(events))
+        self.assertEqual('failed_marker', events[0]['observation'])
+
 
 def read_calls(root):
     return [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]

@@ -68,11 +68,13 @@ set -uo pipefail
 # One version source: write_helper emits this marker into the generated Python.
 # Bump on helper changes so existing project-local helpers migrate exactly once.
 HELPER_VERSION="5.0"
-RUNTIME_SUPPORT="$(cd "$(dirname "$0")" && pwd)/runtime-support.py"
-RUNTIME_CONTRACT="$(cd "$(dirname "$0")" && pwd)/runtime-contract.py"
-WORK_UNIT="$(cd "$(dirname "$0")" && pwd)/work-unit.py"
-RUNTIME_IDLE="$(dirname "$WORK_UNIT")/runtime-idle.py"
-SELF="$(cd "$(dirname "$0")" && pwd)/$(basename -- "$0")"
+SELF_REAL="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+HERE_AUTO="$(cd "$(dirname "$SELF_REAL")" && pwd -P)"
+RUNTIME_SUPPORT="$HERE_AUTO/runtime-support.py"
+RUNTIME_CONTRACT="$HERE_AUTO/runtime-contract.py"
+WORK_UNIT="$HERE_AUTO/work-unit.py"
+RUNTIME_IDLE="$HERE_AUTO/runtime-idle.py"
+SELF="$HERE_AUTO/$(basename -- "$SELF_REAL")"
 [ -f "$RUNTIME_SUPPORT" ] || { echo "Missing runtime-support.py: install the complete research-orchestrator skill."; exit 64; }
 [ -f "$RUNTIME_CONTRACT" ] || { echo "Missing runtime-contract.py: install the complete runtime bundle."; exit 64; }
 

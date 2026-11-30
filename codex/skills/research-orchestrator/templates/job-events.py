@@ -33,7 +33,7 @@ _GENERIC_DIR_NAMES = frozenset((
     'data', 'home', 'root', 'runs', 'run', 'test', 'tests', 'agents',
 ))
 _SENTINEL_META_KEYS = frozenset((
-    'run_id', 'status', 'exit_code', 'pid', 'pid_start', 'attempt_id',
+    'run_id', 'job_id', 'status', 'state', 'exit_code', 'pid', 'pid_start', 'attempt_id',
     'resume_pid', 'resume_pid_start', 'resume_attempt_id',
     'settings', 'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract',
 ))
@@ -361,28 +361,21 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     if is_failed_marker and attempt.get('resumed') and running and not _matches_resumed_attempt(obj, attempt):
         return {'state': 'old-marker'}
 
-    status = str(obj.get('status', '')).strip().lower()
-    alt_state = str(obj.get('state', '')).strip().lower()
-    norm_status = status.replace('-', '_')
-    norm_alt = alt_state.replace('-', '_')
     code = obj.get('exit_code')
     is_int_code = isinstance(code, int) and not isinstance(code, bool)
     metrics_payload = _extract_metrics_payload(obj)
-    state = 'unknown'
-    if norm_status in _NON_TERMINAL_JSON_STATUSES or (not status and norm_alt in _NON_TERMINAL_JSON_STATUSES):
-        state = 'non-terminal'
-    elif status in ('failed', 'error', 'oom', 'crashed') or (is_int_code and code != 0):
-        state = 'failed'
-    elif status in ('succeeded', 'success', 'ok', 'complete', 'completed') and (code is None or (is_int_code and code == 0)):
-        state = 'succeeded'
-    elif is_failed_marker:
-        state = 'failed'
-    elif not status and (code is None or (is_int_code and code == 0)) and (
-        default_succeeded_without_status or bool(metrics_payload)
-    ):
-        state = 'succeeded'
+    state = _lc.classify_marker_json(
+        obj,
+        expected_run_id=None,
+        expected_pid=None,
+        expected_start=None,
+        expected_attempt_id=None,
+        is_failed_marker=is_failed_marker,
+        default_succeeded_without_status=default_succeeded_without_status,
+        has_metrics_payload=bool(metrics_payload),
+    )
 
-    result = {k: obj[k] for k in ('run_id', 'status', 'exit_code', 'settings',
+    result = {k: obj[k] for k in ('run_id', 'job_id', 'status', 'state', 'exit_code', 'settings',
                                   'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract') if k in obj}
     return {
         'state': state,
@@ -436,13 +429,15 @@ def classify(job, now=None):
     failed_paths = _collect_paths(job, 'failed_files', FAILED_KEYS)
     default_done_ok = job.get('source') in ('event-wait', 'runtime-events-sync')
 
-    raw_status = str(job.get('status', '')).lower()
+    raw_status = str(job.get('status', '')).strip().lower().replace('-', '_')
     row = {
         'name': job.get('name'),
         'run_id': job.get('run_id'),
         'pid': attempt.get('pid'),
         'pid_start': attempt.get('pid_start'),
     }
+    if job.get('job_id') is not None:
+        row['job_id'] = job.get('job_id')
     if attempt.get('attempt_id') is not None:
         row['attempt_id'] = attempt.get('attempt_id')
     if attempt.get('resumed') and job.get('pid') is not None:
@@ -619,9 +614,9 @@ def classify(job, now=None):
         elif state == 'non-terminal':
             state = 'failed' if attempt.get('pid') and not external else 'running'
         if harvested and state in ('unknown', 'stale', 'old-marker'):
-            if raw_status in ('succeeded', 'success', 'ok', 'complete', 'completed'):
+            if raw_status in _lc.SUCCEEDED_MARKER_STATES:
                 state = 'succeeded'
-            elif raw_status in ('failed', 'error', 'oom', 'crashed'):
+            elif raw_status in _lc.FAILED_MARKER_STATES:
                 state = 'failed'
         row.update({k: v for k, v in observed.items() if k not in ('state', 'attributed')})
         row['status'] = state
@@ -629,9 +624,9 @@ def classify(job, now=None):
         row['status'] = 'running'
     elif attempt.get('pid') and not external:
         row['status'] = 'ended'
-    elif harvested and raw_status in ('succeeded', 'success', 'ok', 'complete', 'completed'):
+    elif harvested and raw_status in _lc.SUCCEEDED_MARKER_STATES:
         row['status'] = 'succeeded'
-    elif harvested and raw_status in ('failed', 'error', 'oom', 'crashed'):
+    elif harvested and raw_status in _lc.FAILED_MARKER_STATES:
         row['status'] = 'failed'
     elif harvested and raw_status in ('timed_out', 'ended', 'stale'):
         row['status'] = raw_status
@@ -684,6 +679,8 @@ def publish(rows, directory):
             rec = {k: row.get(k) for k in ('name', 'run_id', 'status', 'pid', 'pid_start',
                                           'done_file', 'result_file', 'failed_file', 'exit_code', 'external',
                                           'metrics', 'result')}
+            if row.get('job_id') is not None:
+                rec['job_id'] = row.get('job_id')
             if row.get('attempt_id') is not None:
                 rec['attempt_id'] = row.get('attempt_id')
             rec.update(schema_version=3, schema='lemvo-job-receipt', event_key=key,
@@ -696,6 +693,7 @@ def publish(rows, directory):
                 stream.write(json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                                          'event': 'terminal', 'name': row.get('name'),
                                          'status': row['status'], 'run_id': row.get('run_id'),
+                                         'job_id': row.get('job_id'),
                                          'pid': row.get('pid'), 'pid_start': row.get('pid_start'),
                                          'trigger': 'job-terminal', 'event_key': key}) + '\n')
 
@@ -755,33 +753,29 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
         else:
             cur = []
 
-        known_ids = set()
-        known_pids = set()
-        for entry in cur:
-            for k in ('run_id', 'job_id', 'name'):
-                v = entry.get(k)
-                if v:
-                    known_ids.add(str(v))
-            ep = entry.get('pid')
-            es = entry.get('pid_start') or entry.get('start')
-            if ep is not None and es is not None:
-                known_pids.add((str(ep), str(es)))
-
         receipted_ids = set()
-        receipted_pids = set()
+        receipted_all_pids = set()
+        receipted_anon_pids = set()
+        def _record_receipt_identity(item):
+            has_id = False
+            for k in ('run_id', 'job_id', 'name'):
+                v = item.get(k)
+                if v:
+                    receipted_ids.add(str(v))
+                    has_id = True
+            ip, ist = item.get('pid'), item.get('pid_start')
+            if ip is not None and ist is not None:
+                pair = (str(ip), str(ist))
+                receipted_all_pids.add(pair)
+                if not has_id:
+                    receipted_anon_pids.add(pair)
+
         rdir = Path(receipts_dir) if receipts_dir else (root / '.lemvo-receipts')
         if rdir.is_dir():
             for rp in rdir.glob('*.json'):
                 rec = load(rp, None)
-                if not isinstance(rec, dict):
-                    continue
-                for k in ('run_id', 'job_id', 'name'):
-                    v = rec.get(k)
-                    if v:
-                        receipted_ids.add(str(v))
-                rp_id, rp_st = rec.get('pid'), rec.get('pid_start')
-                if rp_id is not None and rp_st is not None:
-                    receipted_pids.add((str(rp_id), str(rp_st)))
+                if isinstance(rec, dict):
+                    _record_receipt_identity(rec)
         hist_path = root / '.lemvo-jobs-history.jsonl'
         if hist_path.is_file():
             try:
@@ -790,15 +784,8 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                     if not line:
                         continue
                     item = json.loads(line)
-                    if not isinstance(item, dict):
-                        continue
-                    for k in ('run_id', 'job_id', 'name'):
-                        v = item.get(k)
-                        if v:
-                            receipted_ids.add(str(v))
-                    hp, hs = item.get('pid'), item.get('pid_start')
-                    if hp is not None and hs is not None:
-                        receipted_pids.add((str(hp), str(hs)))
+                    if isinstance(item, dict):
+                        _record_receipt_identity(item)
             except (OSError, ValueError):
                 pass
 
@@ -814,53 +801,36 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
             jid_s = str(jid)
             pid_i = int(pid)
             pstart_s = str(pstart)
-            done_files = [str(x) for x in (rj.get('done_files') or []) if isinstance(x, str) and x]
-            failed_files = [str(x) for x in (rj.get('failed_files') or []) if isinstance(x, str) and x]
-            if jid_s in known_ids or (str(pid_i), pstart_s) in known_pids:
-                for entry in cur:
+            idx = None
+            for i, entry in enumerate(cur):
+                e_ids = {str(entry.get(k)) for k in ('job_id', 'run_id', 'name') if entry.get(k)}
+                if jid_s in e_ids:
+                    idx = i
+                    break
+            if idx is None:
+                for i, entry in enumerate(cur):
                     e_pid = entry.get('pid')
                     e_start = str(entry.get('pid_start') or entry.get('start') or '')
-                    e_ids = {str(entry.get(k)) for k in ('run_id', 'job_id', 'name') if entry.get(k)}
-                    if jid_s in e_ids or (str(e_pid) == str(pid_i) and e_start == pstart_s):
-                        if done_files and not entry.get('done_files'):
-                            entry.setdefault('done_file', done_files[0])
-                            entry['done_files'] = done_files
-                            changed = True
-                        if failed_files and not entry.get('failed_files'):
-                            entry.setdefault('failed_file', failed_files[0])
-                            entry['failed_files'] = failed_files
-                            changed = True
-                        if rj.get('done_format') and rj.get('done_format') != 'auto' and not entry.get('done_format'):
-                            entry['done_format'] = rj['done_format']
-                            changed = True
-                        if rj.get('accept_cached_markers') and not entry.get('accept_cached_markers'):
-                            entry['accept_cached_markers'] = True
-                            changed = True
+                    e_id = str(entry.get('job_id') or entry.get('run_id') or entry.get('name') or '')
+                    if str(e_pid) == str(pid_i) and e_start == pstart_s:
+                        is_anon_entry = (not e_id or entry.get('auto_adopted')
+                                         or e_id.startswith(('auto-adopted-', 'visible-pid-')))
+                        if is_anon_entry or jid_s.startswith('visible-pid-'):
+                            idx = i
+                            break
+            if idx is not None:
+                updated = _lc.apply_runtime_job_fields(dict(cur[idx]), rj, 'runtime-events-sync')
+                if updated != cur[idx]:
+                    cur[idx] = updated
+                    changed = True
                 continue
-            if jid_s in receipted_ids or (str(pid_i), pstart_s) in receipted_pids:
+            if jid_s in receipted_ids:
                 continue
-            merged = {
-                'name': jid_s,
-                'run_id': jid_s,
-                'job_id': jid_s,
-                'pid': pid_i,
-                'pid_start': pstart_s,
-                'started_epoch': rj.get('registered_at') or _proc_start_epoch(pstart_s) or time.time(),
-                'source': 'runtime-events-sync',
-            }
-            if done_files:
-                merged['done_file'] = done_files[0]
-                merged['done_files'] = done_files
-            if failed_files:
-                merged['failed_file'] = failed_files[0]
-                merged['failed_files'] = failed_files
-            if rj.get('done_format') and rj.get('done_format') != 'auto':
-                merged['done_format'] = rj['done_format']
-            if rj.get('accept_cached_markers'):
-                merged['accept_cached_markers'] = True
-            cur.append(merged)
-            known_ids.add(jid_s)
-            known_pids.add((str(pid_i), pstart_s))
+            if jid_s.startswith(('visible-pid-', 'auto-adopted-')) and (str(pid_i), pstart_s) in receipted_all_pids:
+                continue
+            if (str(pid_i), pstart_s) in receipted_anon_pids:
+                continue
+            cur.append(_lc.apply_runtime_job_fields({}, rj, 'runtime-events-sync'))
             changed = True
         if changed:
             atomic(p, cur)

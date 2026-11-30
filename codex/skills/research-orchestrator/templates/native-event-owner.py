@@ -105,35 +105,60 @@ def terminal(job):
     """A terminal observation, NEVER a scientific-success determination."""
     marks = []
     producer_started = _lc.proc_start_epoch(job.get('start'))
-    for kind, names in [('failed_marker', job.get('failed_files', [])),
-                        ('done_marker', job.get('done_files', []))]:
-        found = []
-        for name in names:
-            p = Path(name)
-            try:
-                st = p.stat()
-                if producer_started is not None and not job.get('accept_cached_markers') and st.st_mtime < producer_started - 1.0:
-                    continue
-                if (job.get('done_format') == 'json' or
-                        (job.get('done_format') != 'file' and p.suffix.lower() == '.json')):
-                    try:
-                        content = json.loads(p.read_text(encoding='utf-8'))
-                        if isinstance(content, dict) and any(
-                                str(content.get(key, '')).strip().lower().replace('-', '_') in
-                                _lc.NON_TERMINAL_MARKER_STATES for key in ('status', 'state')):
-                            continue
-                    except (OSError, ValueError, UnicodeError):
-                        continue
-                found.append([str(p), st.st_mtime_ns, st.st_size])
-            except OSError:
-                pass
-        if found and (kind == 'failed_marker' or len(found) == len(names)):
-            marks = found
-            break
+    exp_run = job.get('run_id') or job.get('job_id')
+    exp_pid = job.get('pid')
+    exp_start = job.get('start')
+
+    def _eval_one(name, is_failed=False, require_json=False):
+        p = Path(name)
+        try:
+            st = p.stat()
+            if producer_started is not None and not job.get('accept_cached_markers') and st.st_mtime < producer_started - 1.0:
+                return None, None
+            expect_json = (require_json or job.get('done_format') == 'json'
+                           or (job.get('done_format') != 'file' and p.suffix.lower() == '.json'))
+            if expect_json:
+                content = json.loads(p.read_text(encoding='utf-8'))
+                outcome = _lc.classify_marker_json(
+                    content,
+                    expected_run_id=exp_run,
+                    expected_pid=exp_pid,
+                    expected_start=exp_start,
+                    is_failed_marker=is_failed,
+                    default_succeeded_without_status=True,
+                )
+                if outcome not in ('succeeded', 'failed'):
+                    return None, None
+                return outcome, [str(p), st.st_mtime_ns, st.st_size]
+            return ('failed' if is_failed else 'succeeded'), [str(p), st.st_mtime_ns, st.st_size]
+        except (OSError, ValueError, UnicodeError):
+            return None, None
+
+    failed_marks = []
+    for name in job.get('failed_files', []):
+        st_out, m = _eval_one(name, is_failed=True)
+        if st_out == 'failed' and m is not None:
+            failed_marks.append(m)
+    if failed_marks:
+        kind = 'failed_marker'
+        marks = failed_marks
     else:
-        kind = 'producer_exited'
-        if not job.get('pid') or not job.get('start') or alive(job):
-            return None
+        done_names = list(job.get('done_files') or [])
+        res_names = [r for r in (job.get('result_files') or []) if r not in done_names]
+        d_evals = [_eval_one(name, is_failed=False, require_json=False) for name in done_names]
+        r_evals = [_eval_one(name, is_failed=False, require_json=True) for name in res_names]
+        all_evals = d_evals + r_evals
+        fail_in_done = [m for st_out, m in all_evals if st_out == 'failed' and m is not None]
+        if fail_in_done:
+            kind = 'failed_marker'
+            marks = fail_in_done
+        elif all_evals and all(st_out == 'succeeded' for st_out, _ in all_evals):
+            kind = 'done_marker'
+            marks = [m for _, m in (d_evals if d_evals else r_evals)]
+        else:
+            kind = 'producer_exited'
+            if not job.get('pid') or not job.get('start') or alive(job):
+                return None
     payload = dict(job_id=job.get('job_id'), observation=kind,
                    producer=dict(pid=job.get('pid'), start=job.get('start')),
                    markers=marks)
@@ -300,7 +325,7 @@ class Owner:
             def _resolve_marker_list(entry, list_key, fallback_keys):
                 items = []
                 raw_list = entry.get(list_key)
-                if isinstance(raw_list, (list, tuple)) and raw_list:
+                if isinstance(raw_list, (list, tuple)):
                     items = [v.strip() for v in raw_list if isinstance(v, str) and v.strip()]
                 else:
                     for fk in fallback_keys:
@@ -313,6 +338,7 @@ class Owner:
                     mp = Path(item)
                     resolved.append(str((self.root / mp).resolve()) if not mp.is_absolute() else item)
                 return resolved
+            changed = False
             for j in lemvo_jobs if isinstance(lemvo_jobs, list) else []:
                 if not isinstance(j, dict) or j.get('verification_only'):
                     continue
@@ -321,20 +347,40 @@ class Owner:
                     continue
                 if str(j.get('pid_start', j.get('start'))) != x['start']:
                     continue
+                d_files = _resolve_marker_list(j, 'done_files', ('done_file', 'done_path'))
+                r_files = _resolve_marker_list(j, 'result_files', ('result_file', 'result_path'))
+                f_files = _resolve_marker_list(j, 'failed_files', ('failed_file', 'failed_path'))
+                raw_jid = str(j.get('job_id') or '').strip()
+                raw_rid = str(j.get('run_id') or '').strip()
+                existing_key = raw_jid if raw_jid in merged else (raw_rid if raw_rid in merged else None)
+                if existing_key:
+                    cur_rf = merged[existing_key].get('result_files') or []
+                    if cur_rf != r_files:
+                        upd = dict(merged[existing_key])
+                        if r_files:
+                            upd['result_files'] = r_files
+                        else:
+                            upd.pop('result_files', None)
+                        merged[existing_key] = upd
+                        changed = True
+                    continue
                 cand = dict(
-                    job_id='lemvo:' + str(j.get('run_id', x['pid'])) + ':' + x['start'],
+                    job_id='lemvo:' + str(j.get('run_id') or j.get('job_id') or x['pid']) + ':' + x['start'],
                     pid=x['pid'], start=x['start'], label=j.get('name'),
-                    done_files=_resolve_marker_list(j, 'done_files', ('done_file', 'done_path', 'result_path')),
-                    failed_files=_resolve_marker_list(j, 'failed_files', ('failed_file', 'failed_path')),
+                    done_files=d_files,
+                    failed_files=f_files,
                     source_path=str(self.root / '.lemvo-jobs.json'))
+                if raw_rid or raw_jid:
+                    cand['run_id'] = raw_rid or raw_jid
+                if r_files:
+                    cand['result_files'] = r_files
                 if j.get('done_format'):
                     cand['done_format'] = j['done_format']
                 if j.get('accept_cached_markers'):
                     cand['accept_cached_markers'] = True
                 candidates.append(cand)
-            changed = False
             for j in candidates:
-                if j['job_id'] not in merged:
+                if j['job_id'] not in merged or merged[j['job_id']] != j:
                     merged[j['job_id']] = j
                     changed = True
             if changed:

@@ -333,6 +333,60 @@ class IdleSettlementAndArchTests(unittest.TestCase):
         self.assertEqual(chk_rcpt['action'], 'ready')
         self.assertEqual(chk_rcpt['reason'], 'job-receipt')
 
+    def test_4097_markers_stay_quiet_monitor_not_adopted_and_symlink_entrypoint_works(self):
+        ri = _load('runtime-idle.py')
+        # 1. >4096 completion markers remain wait across rounds, then wake on 4098th
+        proj_big = self.root / 'proj-4097'
+        proj_big.mkdir()
+        self.write_state(proj_big)
+        res_dir = proj_big / 'results'
+        res_dir.mkdir()
+        for n in range(4097):
+            (res_dir / ('%04d.done' % n)).touch()
+        for idx in (1, 2):
+            td = proj_big / ('turns/t%d' % idx)
+            td.mkdir(parents=True)
+            (td / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+            (td / 'work-result.json').write_text(json.dumps({'status': 'waiting', 'engine_rc': 0}), encoding='utf-8')
+            ri.capture_worker(proj_big, Path('turns/t%d' % idx))
+            ri.settle(proj_big, Path('turns/t%d' % idx))
+            chk = ri.check(proj_big)
+            self.assertEqual(chk['action'], 'wait', 'round %d should stay wait' % idx)
+        (res_dir / '4097.done').touch()
+        self.assertEqual(ri.check(proj_big)['reason'], 'scientific-source-changed')
+
+        # 2. monitor.py is skipped while train.py is auto-adopted
+        proj_mon = self.root / 'proj-monitor'
+        proj_mon.mkdir()
+        self.write_state(proj_mon)
+        (proj_mon / 'monitor.py').write_text('import time\nwhile True: time.sleep(60)\n', encoding='utf-8')
+        (proj_mon / 'train.py').write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        mon_p = subprocess.Popen([sys.executable, 'monitor.py'], cwd=str(proj_mon),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        trn_p = subprocess.Popen([sys.executable, 'train.py'], cwd=str(proj_mon),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (mon_p.terminate() if mon_p.poll() is None else None, mon_p.wait()))
+        self.addCleanup(lambda: (trn_p.terminate() if trn_p.poll() is None else None, trn_p.wait()))
+        td_m = proj_mon / 'turns/t1'
+        td_m.mkdir(parents=True)
+        (td_m / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td_m / 'work-result.json').write_text(json.dumps({'status': 'waiting', 'engine_rc': 0}), encoding='utf-8')
+        ri.capture_worker(proj_mon, Path('turns/t1'))
+        ri.settle(proj_mon, Path('turns/t1'))
+        jobs_m = json.loads((proj_mon / '.lemvo-jobs.json').read_text(encoding='utf-8'))
+        pids_m = {j['pid'] for j in jobs_m}
+        self.assertNotIn(mon_p.pid, pids_m)
+        self.assertIn(trn_p.pid, pids_m)
+
+        # 3. Symlinked lemvo-run.sh resolves its bundle directory and exits 0 on status
+        sym_dir = self.root / 'sym-entry'
+        sym_dir.mkdir()
+        sym_run = sym_dir / 'lemvo-run.sh'
+        sym_run.symlink_to(RUN)
+        st = subprocess.run(['bash', str(sym_run), 'status', str(proj_big)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(st.returncode, 0, st.stdout)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

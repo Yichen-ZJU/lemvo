@@ -82,28 +82,82 @@ class Runtime:
         except (OSError, ValueError, KeyError, StopIteration, AttributeError):
             return True
 
-    def marker_ready(self, path, job):
+    def marker_outcome(self, path, job, is_failed_marker=False, require_json=False):
         p = Path(path)
         if not p.is_file() or not self.marker_current(p, job):
-            return False
-        if job.get('done_format') == 'json' or (job.get('done_format') != 'file' and p.suffix.lower() == '.json'):
+            return None
+        expect_json = (require_json or job.get('done_format') == 'json'
+                       or (job.get('done_format') != 'file' and p.suffix.lower() == '.json'))
+        if expect_json:
             try:
                 content = json.loads(p.read_text(encoding='utf-8'))
-                if isinstance(content, dict) and any(
-                        str(content.get(key, '')).strip().lower().replace('-', '_') in
-                        _lc.NON_TERMINAL_MARKER_STATES for key in ('status', 'state')):
-                    return False
             except (OSError, ValueError, UnicodeError):
-                return False
-        return True
+                return None
+            st = _lc.classify_marker_json(
+                content,
+                expected_run_id=job.get('run_id') or job.get('job_id'),
+                expected_pid=job.get('pid'),
+                expected_start=job.get('start'),
+                is_failed_marker=is_failed_marker,
+                default_succeeded_without_status=True,
+            )
+            if st == 'failed':
+                return 'failed'
+            if st == 'succeeded':
+                return 'succeeded'
+            return None
+        return 'failed' if is_failed_marker else 'succeeded'
+
+    def marker_ready(self, path, job):
+        return self.marker_outcome(path, job) is not None
+
+    def _declared_result_files(self, job):
+        done_set = {str(x) for x in (job.get('done_files') or []) if x}
+        out = []
+        def _add(val):
+            if not isinstance(val, str) or not val.strip():
+                return
+            p = Path(val.strip())
+            resolved = str(p.resolve() if p.is_absolute() else (self.root / p).resolve())
+            if resolved not in done_set and resolved not in out:
+                out.append(resolved)
+        raw_rf = job.get('result_files')
+        if isinstance(raw_rf, (list, tuple)):
+            for x in raw_rf:
+                _add(x)
+        for k in ('result_file', 'result_path'):
+            _add(job.get(k))
+        jid = str(job.get('job_id') or '')
+        if jid:
+            lj = read(self.root / '.lemvo-jobs.json', [])
+            if isinstance(lj, list):
+                for entry in lj:
+                    if not isinstance(entry, dict):
+                        continue
+                    e_ids = {str(entry.get(k)) for k in ('job_id', 'run_id', 'name') if entry.get(k)}
+                    if jid in e_ids:
+                        if isinstance(entry.get('result_files'), (list, tuple)):
+                            for x in entry.get('result_files'):
+                                _add(x)
+                        for k in ('result_file', 'result_path'):
+                            _add(entry.get(k))
+        return out
 
     def event(self, job):
-        failed = [p for p in job.get("failed_files", []) if self.marker_ready(p, job)]
+        failed = [p for p in job.get("failed_files", [])
+                  if self.marker_outcome(p, job, is_failed_marker=True) == 'failed']
         if failed:
             return {"job_id": job["job_id"], "state": "failed", "files": failed}
-        done = job.get("done_files", [])
-        if done and all(self.marker_ready(p, job) for p in done):
-            return {"job_id": job["job_id"], "state": "completed", "files": done}
+        done = list(job.get("done_files") or [])
+        res_files = self._declared_result_files(job)
+        done_evals = [(p, self.marker_outcome(p, job, is_failed_marker=False)) for p in done]
+        res_evals = [(p, self.marker_outcome(p, job, is_failed_marker=False, require_json=True)) for p in res_files]
+        failed_in_done = [p for p, out in (done_evals + res_evals) if out == 'failed']
+        if failed_in_done:
+            return {"job_id": job["job_id"], "state": "failed", "files": failed_in_done}
+        required = done_evals + res_evals
+        if required and all(out == 'succeeded' for _, out in required):
+            return {"job_id": job["job_id"], "state": "completed", "files": done if done else res_files}
         current = self.identity(job["pid"])
         if not current or current["state"] in ("Z", "X") or current["start"] != str(job["start"]):
             return {"job_id": job["job_id"], "state": "producer_exited",
@@ -239,39 +293,24 @@ class Runtime:
             jid = str(job['job_id'])
             pid = int(job['pid'])
             pstart = str(job['start'])
-            done_files = list(job.get('done_files') or [])
-            failed_files = list(job.get('failed_files') or [])
             idx = None
             for i, entry in enumerate(cur):
-                e_pid = entry.get('pid')
-                e_start = str(entry.get('pid_start') or entry.get('start') or '')
-                e_id = str(entry.get('run_id') or entry.get('job_id') or entry.get('name') or '')
-                if (str(e_pid) == str(pid) and e_start == pstart) or (jid and e_id == jid):
+                e_ids = {str(entry.get(k)) for k in ('job_id', 'run_id', 'name') if entry.get(k)}
+                if jid in e_ids:
                     idx = i
                     break
-            merged = dict(cur[idx]) if idx is not None else {}
-            merged.setdefault('name', jid)
-            merged.setdefault('run_id', jid)
-            merged['job_id'] = jid
-            merged['pid'] = pid
-            merged['pid_start'] = pstart
-            if not merged.get('started_epoch'):
-                merged['started_epoch'] = job.get('registered_at') or time.time()
-            merged.setdefault('source', 'event-wait')
-            if done_files:
-                merged['done_file'] = done_files[0]
-                merged['done_files'] = list(done_files)
-            else:
-                merged.pop('done_files', None)
-            if failed_files:
-                merged['failed_file'] = failed_files[0]
-                merged['failed_files'] = list(failed_files)
-            else:
-                merged.pop('failed_files', None)
-            if job.get('done_format') and job.get('done_format') != 'auto':
-                merged['done_format'] = job['done_format']
-            if job.get('accept_cached_markers'):
-                merged['accept_cached_markers'] = True
+            if idx is None:
+                for i, entry in enumerate(cur):
+                    e_pid = entry.get('pid')
+                    e_start = str(entry.get('pid_start') or entry.get('start') or '')
+                    e_id = str(entry.get('job_id') or entry.get('run_id') or entry.get('name') or '')
+                    if str(e_pid) == str(pid) and e_start == pstart:
+                        is_anon_entry = (not e_id or entry.get('auto_adopted')
+                                         or e_id.startswith(('auto-adopted-', 'visible-pid-')))
+                        if is_anon_entry or jid.startswith('visible-pid-'):
+                            idx = i
+                            break
+            merged = _lc.apply_runtime_job_fields(dict(cur[idx]) if idx is not None else {}, job, 'event-wait')
             if idx is not None and cur[idx] == merged:
                 return
             if idx is not None:

@@ -35,8 +35,9 @@
 #   lemvo-run.sh status  <projdir>
 set -uo pipefail
 CMD="${1:-}"; PROJ="${2:-}"
-HERE="$(cd "$(dirname "$0")" && pwd)"
-SELF="$HERE/$(basename -- "$0")"
+SELF_REAL="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+HERE="$(cd "$(dirname "$SELF_REAL")" && pwd -P)"
+SELF="$HERE/$(basename -- "$SELF_REAL")"
 RUNTIME_SUPPORT="$HERE/runtime-support.py"
 RUNTIME_CONTRACT="$HERE/runtime-contract.py"
 JOB_EVENTS="$HERE/job-events.py"
