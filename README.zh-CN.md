@@ -8,6 +8,7 @@
   <a href="https://yichen-zju.github.io/lemvo/?lang=zh">项目主页</a> ·
   <a href="#quickstart">快速开始</a> ·
   <a href="#run-modes">运行模式</a> ·
+  <a href="demonstration/">实时演示</a> ·
   <a href="https://github.com/Yichen-ZJU/lemvo/stargazers">Star Lemvo ↗</a>
 </p>
 

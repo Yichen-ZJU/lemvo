@@ -1,0 +1,27 @@
+[
+  {
+    "title": "Best Practices for Convolutional Neural Networks Applied to Visual Document Analysis",
+    "authors": [
+      "Patrice Y. Simard",
+      "Dave Steinkraus",
+      "John Platt"
+    ],
+    "year": 2003,
+    "url": "https://www.microsoft.com/en-us/research/publication/best-practices-for-convolutional-neural-networks-applied-to-visual-document-analysis/",
+    "read": "微软研究院官方页面核对标题、作者、日期与出版方；另在线阅读全文PDF（https://gwern.net/doc/ai/nn/fully-connected/2003-simard.pdf），包括摘要、数据扩增部分、实验设置及结果/讨论。摘要称扩展训练集的失真数据是关键实践，并指出CNN适合文档视觉任务；正文描述弹性形变增强，并用MNIST展示。",
+    "inspiration": "训练集扩增变换是直接启发；受当前UCI只有8x8区块计数限制，采用可解释的高斯平滑强度增强，而非声称复现原文弹性形变或CNN。",
+    "full_text_url": "https://gwern.net/doc/ai/nn/fully-connected/2003-simard.pdf",
+    "source_note": "Microsoft页面为官方书目页；原文PDF经在线检索获得，非微软域名。"
+  },
+  {
+    "title": "Optical Recognition of Handwritten Digits",
+    "authors": [
+      "E. Alpaydin",
+      "C. Kaynak"
+    ],
+    "year": 1998,
+    "url": "https://archive.ics.uci.edu/dataset/80/optical%2Brecognit",
+    "read": "已读取UCI官方数据集页面：5620个样本、64个整数特征；原始32x32位图由4x4区块计数压缩为8x8特征，作者/采集者分离训练和测试人群。",
+    "inspiration": "官方训练/测试拆分按书写者分组，必须保留测试集；模糊图片问题在此数据上只能以8x8特征做间接压力测试，不能据此声称原始图像模糊鲁棒性。"
+  }
+]

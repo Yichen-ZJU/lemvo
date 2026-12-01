@@ -1,0 +1,25 @@
+{
+  "dataset": "UCI Optical Recognition of Handwritten Digits",
+  "download_url": "https://archive.ics.uci.edu/static/public/80/optical+recognition+of+handwritten+digits.zip",
+  "archive": "data/optdigits.zip",
+  "archive_bytes": 591292,
+  "training_file": "data/optdigits.tra",
+  "training_source_rows": 3823,
+  "official_test_file": "data/optdigits.tes",
+  "official_test_rows": 1797,
+  "features_per_sample": 64,
+  "classes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "development_split": "stratified 20% holdout from optdigits.tra; random_state=42",
+  "blur_protocol": "Gaussian filtering on reconstructed 8x8 block-count grid; sigma=0.8; feature-scale stress test, not raw pixel blur"
+}

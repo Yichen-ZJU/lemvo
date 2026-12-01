@@ -1,0 +1,13 @@
+# Numerical packages used by the agent-written CPU teaching experiments.
+# The HTTP server itself uses Python's standard library.
+# pip selects releases compatible with the chosen Python; no CUDA dependency.
+numpy>=1.23.5
+scipy>=1.10.1
+scikit-learn>=1.2.2
+matplotlib>=3.6.3
+
+# Official installation references:
+# https://numpy.org/install/
+# https://scipy.org/install/
+# https://scikit-learn.org/stable/install.html
+# https://matplotlib.org/stable/install/index.html

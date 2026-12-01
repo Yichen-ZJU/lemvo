@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Lemvo · 研究如何发生</title>
+<link rel="stylesheet" href="/static/research-demo.css">
+<script defer src="/static/research-demo.js"></script>
+</head>
+<body>
+<main class="shell">
+<header><a class="brand" id="workbench-link" href="/">Lemvo<span>.</span></a><span class="header-caption">从一个问题，到一项发现</span><a id="monitor-link" href="/monitor">演示首页 ↗</a></header>
+<section class="intro"><div class="eyebrow">LIVE RESEARCH</div><h1>看见研究的每一步。</h1><p>提出问题，寻找依据，构建方法。用实验结果决定下一步。</p></section>
+<form id="goal-form" class="goal-card">
+<label for="goal">你想研究什么？</label>
+<div class="goal-row"><textarea id="goal" rows="2" placeholder="我要研究图片模糊为什么会影响手写数字识别，有什么值得尝试的改进？" required></textarea><button id="start" class="primary" type="submit">开始实时研究 <span>真实模型 · 真实实验</span></button></div>
+<p id="goal-error" class="error" role="alert" hidden></p>
+<div class="history-row"><label for="run-history">查看运行</label><select id="run-history"><option value="">当前实时运行</option></select><span id="history-hint">选择历史记录不会影响当前研究。</span></div>
+<div class="goal-footer"><span>本轮由已配置的研究 CLI 执行，模型调用会使用账户额度。</span><div class="playback"><button id="replay" type="button" class="text-button" disabled>回放真实轨迹</button><button id="pause" type="button" class="text-button" hidden>暂停</button><button id="live" type="button" class="text-button" hidden>返回实时</button></div></div>
+</form>
+<section class="status-row"><div id="status" class="status"><i></i><span>正在连接</span></div><span id="elapsed"></span><span id="replay-note" hidden>真实轨迹回放 · 使用已记录事件</span></section>
+<div class="layout">
+<section class="journey card">
+<div class="section-heading"><h2>研究路径</h2><span id="event-count">等待首次事件</span></div>
+<ol id="stages" class="stages">
+<li data-stage="goal"><span class="stage-dot"></span><div><strong>理解问题</strong><small>确定要回答什么</small></div></li>
+<li data-stage="literature"><span class="stage-dot"></span><div><strong>寻找论文</strong><small>读懂相关方法和依据</small></div></li>
+<li data-stage="data"><span class="stage-dot"></span><div><strong>获取数据</strong><small>取得并准备可用数据</small></div></li>
+<li data-stage="baseline"><span class="stage-dot"></span><div><strong>建立基线</strong><small>先观察问题怎样发生</small></div></li>
+<li data-stage="inner"><span class="stage-dot"></span><div><strong>内循环 · 构建与实验</strong><small>写代码、运行、比较结果</small></div></li>
+<li data-stage="outer"><span class="stage-dot"></span><div><strong>外循环 · 思考与修订</strong><small>根据证据选择下一步</small></div></li>
+<li data-stage="results"><span class="stage-dot"></span><div><strong>形成发现</strong><small>交付结果、解释与边界</small></div></li>
+</ol>
+<p class="evidence-note">只有收到对应真实事件，步骤才会亮起。研究可以往返于实验与思考。</p>
+</section>
+<div class="center-column">
+<section class="card loops-card">
+<div class="section-heading"><h2>两个循环，一项研究</h2><span id="active-stage">等待推进</span></div>
+<div class="loops" id="loops">
+<div class="outer-loop"><div class="outer-caption"><span>外循环</span><strong>解释结果 → 修订假设 → 选择下一步</strong></div>
+<div class="inner-loop"><div class="inner-caption">内循环</div><strong>构建方法</strong><div class="cycle-line"><span>实现</span><b>→</b><span>实验</span><b>→</b><span>比较</span><b>↺</b></div><span id="loop-observation">等待真实实验事件</span></div>
+<div class="loop-return">把实验带回问题　↺</div></div>
+</div>
+<div class="actual"><span class="eyebrow">当前真实操作</span><div id="current-message">研究开始后，这里会显示实际发生的操作。</div><details class="action-details"><summary id="actual-action-label">当前实际操作</summary><pre id="actual-actions">等待首条 CLI 操作。</pre></details></div>
+</section>
+<section class="card timeline-card"><div class="section-heading"><h2>研究时间线</h2><span id="timeline-hint">实时更新</span></div><div id="timeline" class="timeline"><p class="empty">等待本轮研究。</p></div></section>
+</div>
+<div class="right-column">
+<section class="card"><div class="section-heading"><h2>实验结果</h2><span id="result-status">等待结果</span></div><div id="metrics" class="empty">结果由本轮实验产生。</div><div id="plots"></div><details id="raw-details" hidden><summary>查看原始结果证据</summary><pre id="raw-results"></pre></details></section>
+<section class="card"><div class="section-heading"><h2>代码与研究成果</h2><span id="file-count"></span></div><select id="files" aria-label="选择研究文件"><option value="">选择文件查看</option></select><pre id="file-view" class="file-view">等待 Agent 生成文件。</pre></section>
+<section class="card"><div class="section-heading"><h2>发现与下一步</h2></div><div id="findings" class="findings empty">等待研究形成结论。</div></section>
+</div>
+</div>
+<footer><span id="project"></span><p>网页展示真实运行事件与产物。浏览、计时和等待由程序处理。每轮的方案、用时和结果以实际执行为准。</p></footer>
+</main>
+<dialog id="auth-dialog"><form id="auth-form"><h2>连接 Lemvo</h2><p>请使用启动命令给出的完整网址，或粘贴访问 token。</p><label for="token">访问 token</label><input type="password" id="token" autocomplete="off" required><p id="auth-error" class="error" hidden></p><button class="primary" type="submit">连接</button></form></dialog>
+</body></html>

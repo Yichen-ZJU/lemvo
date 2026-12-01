@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# LEMVO_DEMONSTRATION_LAUNCHER (source-checkout convenience entry)
+set -euo pipefail
+demo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+runtime_python="${LEMVO_DEMO_PYTHON:-python3}"
+exec "$runtime_python" "$demo_root/server.py" --python "$runtime_python" "$@"
