@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """autoloop accounting and turn helper. Python 3.6 compatible; standard library only."""
-HELPER_VERSION = globals().get("HELPER_VERSION", "5.0")
+HELPER_VERSION = globals().get("HELPER_VERSION", "5.1")
 if "CONTRACT_PATH" not in globals():
     import os as _os
     CONTRACT_PATH = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "runtime-contract.py")
@@ -37,8 +37,16 @@ def strip_inline_comment(line):
 
 def unquote(val):
     val = val.strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        return val[1:-1]
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+        return val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
     return val
 
 def section_header(name):
@@ -64,13 +72,133 @@ def _yaml_quote_closed(val, quote_char):
         i += 1
     return False
 
-def _clean_multiline(text, quote_char=None):
-    text = text.strip()
-    if quote_char == "'" and len(text) >= 2 and text[0] == "'" and text[-1] == "'":
-        text = text[1:-1].replace("''", "'")
-    elif quote_char == '"' and len(text) >= 2 and text[0] == '"' and text[-1] == '"':
-        text = text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return " ".join(text.split())
+def _clean_multiline(txt, quote_char=None):
+    txt = txt.strip()
+    if quote_char == "'" and len(txt) >= 2 and txt[0] == "'" and txt[-1] == "'":
+        txt = txt[1:-1].replace("''", "'")
+    elif quote_char == '"' and len(txt) >= 2 and txt[0] == '"' and txt[-1] == '"':
+        folded = " ".join(txt.split())
+        try:
+            decoded = json.loads(folded)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+        txt = txt[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return " ".join(txt.split())
+
+def _strip_yaml_rhs_comment(raw_rhs):
+    s = raw_rhs.lstrip()
+    if not s:
+        return None, ""
+    if s[0] == '"':
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return None, s[:i + 1]
+            i += 1
+        return '"', s.rstrip()
+    if s[0] == "'":
+        i = 1
+        n = len(s)
+        while i < n:
+            if s[i] == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                return None, s[:i + 1]
+            i += 1
+        return "'", s.rstrip()
+    for idx, ch in enumerate(s):
+        if ch == "#" and (idx == 0 or s[idx - 1] in (" ", "\t")):
+            return None, s[:idx].rstrip()
+    return None, s.rstrip()
+
+def _yaml_value_span(raw_lines, idx):
+    line = raw_lines[idx]
+    m = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
+    if not m:
+        return "", idx + 1
+    indent = len(m.group(1))
+    unclosed_qc, stripped = _strip_yaml_rhs_comment(m.group(3))
+    total_n = len(raw_lines)
+    j = idx + 1
+    if unclosed_qc in ("'", '"'):
+        buf = [stripped]
+        cap = min(total_n, idx + 201)
+        while j < cap:
+            nxt = raw_lines[j]
+            nxt_s = nxt.strip()
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_s and nxt_indent <= indent and re.match(r"^([A-Za-z_][\w-]*)\s*:", nxt_s):
+                break
+            j += 1
+            if nxt_s:
+                buf.append(nxt_s)
+                if _yaml_quote_closed(" ".join(buf), unclosed_qc):
+                    break
+        return _clean_multiline(" ".join(buf), unclosed_qc), j
+    if re.match(r"^[|>][+-]?\d*$", stripped):
+        buf = []
+        last_j = j
+        while j < total_n:
+            nxt = raw_lines[j]
+            nxt_s = nxt.strip()
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_s and nxt_indent <= indent:
+                break
+            j += 1
+            if nxt_s:
+                buf.append(nxt_s)
+                last_j = j
+        return " ".join(buf), last_j
+    if stripped:
+        if stripped[0] not in ('"', "'", "[", "{"):
+            buf = [stripped]
+            last_j = j
+            while j < total_n:
+                nxt = raw_lines[j]
+                nxt_s = nxt.strip()
+                if not nxt_s:
+                    j += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_s.startswith("#"):
+                    if nxt_indent <= indent:
+                        break
+                    j += 1
+                    continue
+                if nxt_indent <= indent:
+                    break
+                _, cont_s = _strip_yaml_rhs_comment(nxt_s)
+                j += 1
+                if cont_s:
+                    buf.append(cont_s)
+                last_j = j
+            return unquote(" ".join(buf)), last_j
+        return unquote(stripped), j
+    return "", j
+
+def _format_yaml_scalar(val):
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        return str(val)
+    s = " ".join(str(val).splitlines()).strip()
+    if s == "":
+        return '""'
+    if s in ("null", "none", "yes", "no", "true", "false", "unknown"):
+        return s
+    if re.match(r"^[A-Za-z0-9_./+-]+$", s) and not s.startswith("-"):
+        return s
+    return json.dumps(s, ensure_ascii=False)
 
 def read_fields():
     f = {"campaign_status": "", "measurement_state": "", "root_status": "",
@@ -84,56 +212,27 @@ def read_fields():
         idx, total_n = 0, len(raw_lines)
         while idx < total_n:
             raw = raw_lines[idx]
-            idx += 1
-            line = strip_inline_comment(raw)
-            s = line.strip()
-            if not s or s == "-":
+            s = raw.strip()
+            if not s or s.startswith("#") or s == "-":
+                idx += 1
                 continue
-            m = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
+            m = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:\s*(.*)$", raw)
             if not m:
+                idx += 1
                 continue
-            indent, key, val = len(m.group(1)), m.group(2), m.group(3).strip()
-            if (val.startswith("'") and not _yaml_quote_closed(val, "'")) or (val.startswith('"') and not _yaml_quote_closed(val, '"')):
-                qc = val[0]
-                buf = [val]
-                while idx < total_n:
-                    nxt = raw_lines[idx]
-                    nxt_strip = nxt.strip()
-                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                    if nxt_strip and nxt_indent <= indent and re.match(r"^([A-Za-z_][\w-]*)\s*:", nxt_strip):
-                        break
-                    idx += 1
-                    buf.append(nxt_strip)
-                    if _yaml_quote_closed(" ".join(buf), qc):
-                        break
-                resolved = _clean_multiline(" ".join(buf), qc)
-            elif re.match(r"^[|>][+-]?\d*$", val):
-                buf = []
-                while idx < total_n:
-                    nxt = raw_lines[idx]
-                    nxt_strip = nxt.strip()
-                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                    if nxt_strip and nxt_indent <= indent:
-                        break
-                    idx += 1
-                    if nxt_strip:
-                        buf.append(nxt_strip)
-                resolved = " ".join(buf)
-            else:
-                resolved = unquote(val)
-                if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-                    resolved = resolved.replace("''", "'")
+            indent, key = len(m.group(1)), m.group(2)
+            resolved, idx = _yaml_value_span(raw_lines, idx)
             if indent == 0:
                 top = key
                 if key in f:
                     f[key] = resolved
                 if key == "project":
                     project = {"status": ""}
-            elif top == "project" and key == "status":
+            elif top == "project" and indent == 2 and key == "status":
                 project["status"] = resolved
-            elif top == "prep" and key in prep_keys:
+            elif top == "prep" and indent == 2 and key in prep_keys:
                 prep[key] = resolved
-            elif top == "total" and key in total_keys:
+            elif top == "total" and indent == 2 and key in total_keys:
                 total[key] = resolved
     except OSError:
         pass
@@ -249,9 +348,28 @@ def _read_state_stamps():
                 stamps[(top, key)] = v
     return stamps
 
+def _pre_turn_path():
+    td = os.environ.get("LEMVO_TURN_DIR", "").strip()
+    return os.path.join(td, ".pre-turn-accounting.json") if (td and os.path.isdir(td)) else None
+
+def _int_or_0(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+def _ledger_max_total_turns():
+    mx = 0
+    for ev in ledger_events():
+        if isinstance(ev, dict) and ev.get("type") in TURN_USAGE_TYPES:
+            tt = _int_or_0(ev.get("total_turns"))
+            if tt > mx:
+                mx = tt
+    return mx
+
 def _set_or_append_section_key(lines, section, key, val):
     if not set_section_key(lines, section, key, val):
-        lines.extend([section + ":", "  " + key + ": " + str(val)])
+        lines.extend([section + ":", "  " + key + ": " + _format_yaml_scalar(val)])
 
 def _atomic_write_state(lines):
     target = os.path.abspath(STATE)
@@ -336,10 +454,16 @@ def cmd_budget_add():
     if not os.path.exists(STATE):
         print("BUDGET_USED_NOW=state-missing"); return
     b = read_budget()
+    pre = _load_applied(_pre_turn_path())
+    pre_total = pre.get("total") if isinstance(pre.get("total"), dict) else {}
+    pre_budget = pre.get("budget") if isinstance(pre.get("budget"), dict) else {}
     if b["unit"] != "usd":
         f, prep, total = read_fields()
         init_sections(f, prep, total)
         cur = num_or_none(total.get("cost_usd_total"))
+        pre_cur = num_or_none(pre_total.get("cost_usd_total"))
+        if pre_cur is not None and (cur is None or pre_cur > cur):
+            cur = pre_cur
         newv = incf if cur is None else round(cur + incf, 6)
         LINES = open(STATE, encoding="utf-8").read().splitlines()
         _set_or_append_section_key(LINES, "total", "cost_usd_total", newv)
@@ -358,6 +482,9 @@ def cmd_budget_add():
     if b["used"] not in (None, "") and num_or_none(b["used"]) is None:
         print("BUDGET_USED_NOW=unknown"); return
     used = num_or_none(b["used"])
+    pre_used = num_or_none(pre_budget.get("used"))
+    if pre_used is not None and (used is None or pre_used > used):
+        used = pre_used
     if used is None:
         used = 0.0
     used = round(used + incf, 6)
@@ -404,7 +531,7 @@ def cmd_gpu_add():
     if source:
         changed = set_section_key(LINES, "gpu_usage", "source", source) or changed
     if changed:
-        open(STATE, "w", encoding="utf-8").write("\n".join(LINES) + "\n")
+        _atomic_write_state(LINES)
     got = read_gpu_used(LINES)
     print("GPU_USED_NOW=" + (str(got) if got is not None else "unknown"))
 
@@ -429,40 +556,50 @@ def init_sections(f, prep, total):
             continue
         idx = idxs[-1]
         end = idx + 1
-        while end < len(lines) and (not lines[end].strip() or lines[end][0] in " #"):
+        while end < len(lines) and not re.match(r"^(?:[A-Za-z_][\w-]*\s*:|---(?:\s|$)|\.\.\.(?:\s|$))", lines[end]):
             end += 1
         present = set()
         for l in lines[idx+1:end]:
-            m = re.match(r"\s*([\w-]+)\s*:", l)
+            m = re.match(r"^  ([\w-]+)\s*:", l)
             if m:
                 present.add(m.group(1))
+        ins = end
+        while ins > idx + 1 and not lines[ins - 1].strip():
+            ins -= 1
         for k, v in defaults:
             if k not in present:
-                lines.insert(end, "  " + k + ": " + v)
-                end += 1
+                lines.insert(ins, "  " + k + ": " + v)
+                ins += 1
                 changed = True
     changed = migrate_legacy_budget(lines) or changed
     if changed:
-        open(STATE, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        _atomic_write_state(lines)
     return changed
 
 def set_section_key(lines, section, key, val):
     """在指定顶层区内替换或追加 2 级缩进键；区不存在返回 False。"""
     si = None
+    sec_re = re.compile(r"^" + re.escape(section) + r"\s*:")
     for i, l in enumerate(lines):
-        if re.match(r"^" + section + r"\s*:", l):
+        if sec_re.match(l):
             si = i
     if si is None:
         return False
     end = si + 1
-    while end < len(lines) and (not lines[end].strip() or lines[end][0] in " #"):
+    while end < len(lines) and not re.match(r"^(?:[A-Za-z_][\w-]*\s*:|---(?:\s|$)|\.\.\.(?:\s|$))", lines[end]):
         end += 1
+    formatted = _format_yaml_scalar(val)
+    key_re = re.compile(r"^(  )" + re.escape(key) + r"\s*:\s*(.*)$")
     for i in range(si + 1, end):
-        m = re.match(r"(\s*)" + key + r"\s*:\s*(.*)$", lines[i])
+        m = key_re.match(lines[i])
         if m:
-            lines[i] = m.group(1) + key + ": " + str(val)
+            _, span_end = _yaml_value_span(lines, i)
+            lines[i:span_end] = [m.group(1) + key + ": " + formatted]
             return True
-    lines.insert(end, "  " + key + ": " + str(val))
+    ins = end
+    while ins > si + 1 and not lines[ins - 1].strip():
+        ins -= 1
+    lines.insert(ins, "  " + key + ": " + formatted)
     return True
 
 def migrate_legacy_budget(lines):
@@ -578,21 +715,7 @@ def artifact_is_construction(path):
 LINES = []
 def set_in(section, key, val):
     global LINES
-    out, inside, done, header_seen = [], False, False, False
-    for ln in LINES:
-        if not header_seen and section_header(section).match(ln):
-            header_seen = True; inside = True; out.append(ln); continue
-        if inside and not done:
-            m = re.match(r"^(\s*)" + key + r"\s*:\s*", ln)
-            if m:
-                out.append(m.group(1) + key + ": " + str(val)); done = True
-                continue
-            if re.match(r"^\S", ln):
-                inside = False
-        out.append(ln)
-    if not done:
-        out.append("  " + key + ": " + str(val))
-    LINES = out
+    _set_or_append_section_key(LINES, section, key, val)
 
 def cmd_init():
     f, prep, total = read_fields()
@@ -602,6 +725,10 @@ def cmd_init():
 def cmd_prepare():
     f, prep, total = read_fields()
     init_sections(f, prep, total)
+    pre_path = _pre_turn_path()
+    if pre_path and not os.path.exists(pre_path):
+        f_now, prep_now, total_now = read_fields()
+        _atomic_json_file(pre_path, {"prep": prep_now, "total": total_now, "budget": read_budget()}, indent=1)
     def q(v):
         return "'" + str(v).replace("'", "'\\''") + "'"
     print("CAMPAIGN_STATE=" + q(f["campaign_status"]))
@@ -678,8 +805,17 @@ def cmd_settle():
         return
     f, prep, total = read_fields()
     init_sections(f, prep, total)
+    pre = _load_applied(_pre_turn_path())
+    pre_prep = pre.get("prep") if isinstance(pre.get("prep"), dict) else {}
+    pre_total = pre.get("total") if isinstance(pre.get("total"), dict) else {}
     artifact = prep.get("last_informative_artifact", "none")
     last_sha = prep.get("last_artifact_sha", "none")
+    restored_sha = None
+    if last_sha in (None, "", "none", "null"):
+        cand_sha = pre_prep.get("last_artifact_sha")
+        if cand_sha not in (None, "", "none", "null"):
+            last_sha = cand_sha
+            restored_sha = cand_sha
     new_sha = None
     typed = False
     if artifact and artifact != "none":
@@ -699,10 +835,7 @@ def cmd_settle():
         turns = int(prep.get("prep_turns", "0"))
     except (TypeError, ValueError):
         turns = 0
-    try:
-        total_turns = int(total.get("total_turns", "0"))
-    except (TypeError, ValueError):
-        total_turns = 0
+    total_turns = max(_int_or_0(total.get("total_turns")), _int_or_0(pre_total.get("total_turns")), _ledger_max_total_turns())
     interrupted = os.environ.get("LEMVO_TURN_INTERRUPTED") == "yes"
     inspection_unknown = (os.environ.get("LEMVO_PROGRESS_INCOMPLETE") == "yes"
                           or os.environ.get("LEMVO_WAIT_ASSESSMENT") == "yes")
@@ -715,6 +848,8 @@ def cmd_settle():
     _set_or_append_section_key(LINES, "prep", "last_seen_observation", last_obs if new_progress else last_seen)
     if new_progress and new_sha and not interrupted:
         _set_or_append_section_key(LINES, "prep", "last_artifact_sha", new_sha)
+    elif restored_sha:
+        _set_or_append_section_key(LINES, "prep", "last_artifact_sha", restored_sha)
     if tstamp:
         _set_or_append_section_key(LINES, "prep", "last_settled_turn", tstamp)
     _set_or_append_section_key(LINES, "total", "total_turns", total_turns)
@@ -758,18 +893,23 @@ def cmd_account():
     tin, tout = sys.argv[3], sys.argv[4]
     f, prep, total = read_fields()
     init_sections(f, prep, total)
+    pre = _load_applied(_pre_turn_path())
+    pre_total = pre.get("total") if isinstance(pre.get("total"), dict) else {}
     def num(v, d=0.0):
         try:
             return float(v)
         except (TypeError, ValueError):
             return d
-    wall = round(num(total.get("total_wall_time_min")) + elapsed / 60.0, 2)
+    base_wall = max(num(total.get("total_wall_time_min")), num(pre_total.get("total_wall_time_min")))
+    wall = round(base_wall + elapsed / 60.0, 2)
     LINES = open(STATE, encoding="utf-8").read().splitlines()
     _set_or_append_section_key(LINES, "total", "total_wall_time_min", wall)
     if tin != "unknown":
-        _set_or_append_section_key(LINES, "total", "total_tokens_in", int(num(total.get("total_tokens_in"))) + int(tin))
+        base_in = max(int(num(total.get("total_tokens_in"))), int(num(pre_total.get("total_tokens_in"))))
+        _set_or_append_section_key(LINES, "total", "total_tokens_in", base_in + int(tin))
     if tout != "unknown":
-        _set_or_append_section_key(LINES, "total", "total_tokens_out", int(num(total.get("total_tokens_out"))) + int(tout))
+        base_out = max(int(num(total.get("total_tokens_out"))), int(num(pre_total.get("total_tokens_out"))))
+        _set_or_append_section_key(LINES, "total", "total_tokens_out", base_out + int(tout))
     if tstamp:
         _set_or_append_section_key(LINES, "total", "last_accounted_turn", tstamp)
     _atomic_write_state(LINES)

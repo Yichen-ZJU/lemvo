@@ -242,17 +242,25 @@ def execution_lease(owner_pid, owner_start, ready_path, token):
     return 0
 
 
+_HEAVY_BIN_EXTS = (
+    '.safetensors', '.pt', '.pth', '.ckpt', '.gguf', '.onnx', '.bin',
+    '.npz', '.npy', '.parquet', '.arrow', '.tar', '.gz', '.zip',
+)
+
+
 def progress_snapshot(target):
     """Bounded content inspection. Incomplete coverage is unknown, never no progress."""
     skip = {'.git', 'turns', 'models', 'data', 'datasets', 'checkpoints', 'node_modules',
-            '__pycache__', 'venv', '.venv', 'poisoned-archive', 'backups'}
+            '__pycache__', 'venv', '.venv', 'poisoned-archive', 'backups',
+            'wandb', 'lightning_logs', 'tensorboard', '.provider', '.claude', '.codex',
+            '.ruff_cache', '.pytest_cache', '.mypy_cache'}
     metadata = {'research-state.yaml', 'STATE.md', 'campaign_log.txt', 'research-log.md',
                 'CHANGELOG.md', 'CHARTER.md'}
     exclusions=Path('.lemvo-snapshot-exclude')
     patterns=[s.strip() for s in exclusions.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')] if exclusions.exists() else []
-    max_entries=max(1,int(os.environ.get('LEMVO_SNAPSHOT_MAX_ENTRIES','5000')))
+    max_entries=max(1,int(os.environ.get('LEMVO_SNAPSHOT_MAX_ENTRIES','15000')))
     max_bytes=max(1,int(os.environ.get('LEMVO_SNAPSHOT_MAX_BYTES',str(64*1024*1024))))
-    seconds=max(.01,float(os.environ.get('LEMVO_SNAPSHOT_MAX_SEC','2')))
+    seconds=max(.01,float(os.environ.get('LEMVO_SNAPSHOT_MAX_SEC','5')))
     started=time.monotonic(); deadline=started+seconds
     db=sqlite3.connect('.lemvo-snapshot-cache.sqlite3',timeout=2)
     db.execute('CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,digest TEXT)')
@@ -271,7 +279,7 @@ def progress_snapshot(target):
                         stats['complete']=False; break
                     stats['entries']+=1
                     path=Path(ent.path); rel=path.as_posix().lstrip('./'); name=ent.name
-                    if name.startswith('.') or name in skip or name in metadata or name.startswith('poisoned-archive-') or ent.is_symlink(): continue
+                    if name.startswith('.') or name in skip or name in metadata or name.startswith(('poisoned-archive-', 'checkpoint-')) or ent.is_symlink(): continue
                     if any(fnmatch.fnmatch(rel,p.rstrip('/')) or fnmatch.fnmatch(rel,p.rstrip('/')+'/*') for p in patterns): continue
                     if ent.is_dir(follow_symlinks=False):
                         if depth<4: stack.append((rel,depth+1))
@@ -279,6 +287,7 @@ def progress_snapshot(target):
                     if not ent.is_file(follow_symlinks=False): continue
                     st=ent.stat(follow_symlinks=False)
                     if st.st_size>16*1024*1024: continue
+                    if st.st_size>1024*1024 and name.lower().endswith(_HEAVY_BIN_EXTS): continue
                     sig=json.dumps([st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_ino,st.st_dev])
                     cached=db.execute('SELECT sig,digest FROM files WHERE path=?',(rel,)).fetchone()
                     if cached and cached[0]==sig:
@@ -581,10 +590,24 @@ def inventory():
             'note':'Candidates require disposition; unrelated training is never killed automatically.'}
 
 
-def doctor(controller):
+def doctor(controller, invoked=''):
     report = inventory()
     current = Path(controller).resolve()
-    report['invoked_controller'] = str(current)
+    lemvo_home = Path(os.environ.get('LEMVO_HOME') or (Path.home() / '.lemvo'))
+    lemvo_real = lemvo_home.resolve()
+    canonical = lemvo_home / 'lemvo-run.sh'
+    installed_prefixes = (
+        str(lemvo_home / 'releases') + '/',
+        str(lemvo_real / 'releases') + '/',
+        str(Path.home() / '.claude/skills/research-orchestrator/templates') + '/',
+        str(Path.home() / '.codex/skills/research-orchestrator/templates') + '/',
+        '/data2/yyc/codex-home/skills/research-orchestrator/templates/',
+    )
+    report['resolved_controller'] = str(current)
+    if canonical.exists() and (str(current).startswith(installed_prefixes) or str(invoked or '').strip() == str(canonical)):
+        report['invoked_controller'] = str(canonical)
+    else:
+        report['invoked_controller'] = str(invoked).strip() or str(current)
     report['sha256'] = hashlib.sha256(current.read_bytes()).hexdigest()
     bundle=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
@@ -593,9 +616,15 @@ def doctor(controller):
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())
     report['installed_candidates'] = []
-    for root in (Path.home()/'.claude/skills', Path.home()/'.codex/skills'):
-        installed = root/'research-orchestrator/templates/lemvo-run.sh'
-        if installed.exists():
+    candidate_paths = [
+        lemvo_home / 'current/templates/lemvo-run.sh',
+        Path.home() / '.claude/skills/research-orchestrator/templates/lemvo-run.sh',
+        Path.home() / '.codex/skills/research-orchestrator/templates/lemvo-run.sh',
+    ]
+    seen_candidates = set()
+    for installed in candidate_paths:
+        if installed.exists() and str(installed) not in seen_candidates:
+            seen_candidates.add(str(installed))
             digest = hashlib.sha256(installed.read_bytes()).hexdigest()
             hashes={name:hashlib.sha256((installed.parent/name).read_bytes()).hexdigest()
                 if (installed.parent/name).is_file() else None for name in bundle}
@@ -853,6 +882,191 @@ def engine_json_pids(ej_path):
     print(d.get('pid_engine_start', ''))
 
 
+def _pool_owner_alive(owner):
+    if not isinstance(owner, dict):
+        return False
+    pid = owner.get('pid')
+    start = owner.get('start')
+    if not pid or not start:
+        return False
+    try:
+        pid_i = int(pid)
+        pstat = Path('/proc/%d/stat' % pid_i).read_text()
+        state = pstat[pstat.rfind(')') + 2:].split()[0]
+        if state == 'Z' or os.stat('/proc/%d' % pid_i).st_uid != os.getuid():
+            return False
+    except (OSError, ValueError, TypeError, IndexError):
+        return False
+    return process_identity(pid_i) == str(start)
+
+
+def _proc_env_var(pid, key_bytes):
+    try:
+        raw = Path('/proc/%d/environ' % pid).read_bytes()
+    except OSError:
+        return None
+    prefix = key_bytes + b'='
+    for item in raw.split(b'\0'):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode('utf-8', 'replace')
+    return None
+
+
+def _other_active_lemvo_campaign(current_root, pool_root=None):
+    ancestors = _lc.ancestor_pids()
+    target_pool = pool_root.resolve() if pool_root is not None else None
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        pid = int(proc.name)
+        if pid == os.getpid() or pid in ancestors:
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            cmdline = (proc / 'cmdline').read_bytes()
+            if not (b'lemvo-run' in cmdline or b'native-event-owner.py' in cmdline):
+                continue
+            other = (proc / 'cwd').resolve()
+        except (OSError, ValueError):
+            continue
+        if other == current_root:
+            continue
+        if target_pool is not None:
+            p_override = _proc_env_var(pid, b'LEMVO_GPU_POOL_STATE')
+            p_home = _proc_env_var(pid, b'HOME')
+            if p_override:
+                other_pool = Path(p_override).expanduser().resolve()
+            elif p_home:
+                other_pool = (Path(p_home) / '.local/state/lemvo/gpu-pool').resolve()
+            else:
+                other_pool = target_pool
+            if other_pool != target_pool:
+                continue
+        jobs = load(other / '.lemvo-jobs.json', [])
+        if isinstance(jobs, dict):
+            jobs = jobs.get('jobs', [])
+        if isinstance(jobs, list) and jobs:
+            return True
+        if (other / '.autoloop-turn-active').exists():
+            return True
+        try:
+            st_line = (other / '.lemvo-status').read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            st_line = ''
+        if not st_line or st_line.startswith(('RUNNING|', 'WAITING_JOB|')):
+            return True
+    return False
+
+
+def _other_gpu_pool_client_alive(pool_root):
+    ancestors = _lc.ancestor_pids()
+    target_pool = pool_root.resolve()
+    pool_bytes = str(pool_root).encode('utf-8', 'ignore')
+    target_bytes = str(target_pool).encode('utf-8', 'ignore')
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        pid = int(proc.name)
+        if pid == os.getpid() or pid in ancestors:
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            pstat = (proc / 'stat').read_text(encoding='utf-8', errors='replace')
+            if pstat[pstat.rfind(')') + 2:].split()[0] == 'Z':
+                continue
+            raw_args = (proc / 'cmdline').read_bytes().split(b'\0')
+        except (OSError, ValueError, IndexError):
+            continue
+        args = [a for a in raw_args if a]
+        if not any(b'gpu_pool.py' in a for a in args):
+            continue
+        subcmd = next((a for a in args if a in (b'run', b'acquire', b'lease')), None)
+        if subcmd is None:
+            continue
+        joined = b'\0'.join(args)
+        if b'--state' in args:
+            try:
+                sidx = args.index(b'--state')
+                arg_pool = Path(args[sidx + 1].decode('utf-8', 'replace')).expanduser().resolve()
+                if arg_pool != target_pool:
+                    continue
+            except (IndexError, OSError, ValueError):
+                pass
+        elif pool_bytes not in joined and target_bytes not in joined:
+            p_override = _proc_env_var(pid, b'LEMVO_GPU_POOL_STATE')
+            p_home = _proc_env_var(pid, b'HOME')
+            if p_override:
+                other_pool = Path(p_override).expanduser().resolve()
+            elif p_home:
+                other_pool = (Path(p_home) / '.local/state/lemvo/gpu-pool').resolve()
+            else:
+                other_pool = (Path.home() / '.local/state/lemvo/gpu-pool').resolve()
+            if other_pool != target_pool:
+                continue
+        return True
+    return False
+
+
+def gpu_pool_sync(mode):
+    if os.environ.get('LEMVO_GPU_POOL_AUTOSYNC', '1') == '0':
+        return
+    pool_env = os.environ.get('LEMVO_GPU_POOL_STATE', '').strip()
+    pool_root = Path(pool_env).expanduser() if pool_env else (Path.home() / '.local/state/lemvo/gpu-pool')
+    if not pool_root.is_dir():
+        return
+    pause_marker = pool_root / 'auto-paused.json'
+    daemon = load(pool_root / 'daemon.json', {})
+    daemon_alive = _pool_owner_alive(daemon)
+    if mode == 'idle':
+        local_jobs = load('.lemvo-jobs.json', [])
+        if isinstance(local_jobs, dict):
+            local_jobs = local_jobs.get('jobs', [])
+        if isinstance(local_jobs, list) and local_jobs:
+            return
+        if not daemon_alive:
+            return
+        status = load(pool_root / 'status.json', {})
+        if not isinstance(status, dict) or not status.get('held'):
+            return
+        if status.get('own_active') or status.get('assigned') or status.get('starting') or status.get('waiting_requests'):
+            return
+        req_dir = pool_root / 'requests'
+        if req_dir.is_dir() and any(req_dir.glob('*.json')):
+            return
+        if _other_gpu_pool_client_alive(pool_root):
+            return
+        if _other_active_lemvo_campaign(Path.cwd().resolve(), pool_root):
+            return
+        atomic(pause_marker, {'paused_at': time.time(), 'project': str(Path.cwd().resolve()),
+                               'target': status.get('target')})
+        atomic(pool_root / 'stop', {'requested': time.time(), 'reason': 'lemvo-campaign-idle'})
+        print('gpu-pool-auto-paused')
+    elif mode == 'active':
+        if not pause_marker.is_file():
+            return
+        if not daemon_alive:
+            script = next((p for p in (
+                Path(os.environ.get('LEMVO_GPU_POOL_SCRIPT', '')).expanduser() if os.environ.get('LEMVO_GPU_POOL_SCRIPT') else None,
+                Path.home() / '.claude/skills/compute-env-setup/scripts/gpu_pool.py',
+                Path.home() / '.codex/skills/compute-env-setup/scripts/gpu_pool.py',
+            ) if p is not None and p.is_file()), None)
+            if script is not None:
+                try:
+                    subprocess.run([sys.executable, str(script), '--state', str(pool_root), 'start'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                except (OSError, subprocess.SubprocessError):
+                    return
+            daemon_alive = _pool_owner_alive(load(pool_root / 'daemon.json', {}))
+        if daemon_alive:
+            try:
+                pause_marker.unlink()
+            except OSError:
+                pass
+            print('gpu-pool-auto-resumed')
+
+
 def resource_wait_poll(default_poll='15'):
     d = load('.lemvo-resource-wait.json', {}) or {}
     val = d.get('poll_sec')
@@ -876,7 +1090,8 @@ if __name__ == '__main__':
     elif cmd == 'preflight-close': preflight_close(*sys.argv[2:4])
     elif cmd == 'repair-prep': repair_prep(sys.argv[2],sys.argv[3],'--apply' in sys.argv[4:])
     elif cmd == 'delivery': delivery(*sys.argv[2:])
-    elif cmd == 'doctor': doctor(sys.argv[2])
+    elif cmd == 'doctor': doctor(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else '')
+    elif cmd == 'gpu-pool-sync': gpu_pool_sync(sys.argv[2] if len(sys.argv) > 2 else 'idle')
     elif cmd == 'watchdog-config': watchdog_config()
     elif cmd == 'watch-turn': raise SystemExit(watch_turn(*sys.argv[2:6]))
     elif cmd == 'renew-turn': renew_turn(sys.argv[2])

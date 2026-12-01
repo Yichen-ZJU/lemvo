@@ -187,6 +187,20 @@ install_one "$stage_md" "$CLAUDE_DIR/CLAUDE.md" "CLAUDE.md"
 trap - ERR TERM INT
 rm -rf "$LOCK"
 
+# Canonical Lemvo entrypoints (best-effort; never fail install)
+_LEMVO_HOME="${LEMVO_HOME:-$HOME/.lemvo}"
+if mkdir -p "$_LEMVO_HOME" 2>/dev/null; then
+  for _fn in lemvo-run.sh autoloop-reference.sh; do
+    _tgt="$_LEMVO_HOME/current/templates/$_fn"
+    [ -e "$_tgt" ] || _tgt="$CLAUDE_DIR/skills/research-orchestrator/templates/$_fn"
+    [ -e "$_tgt" ] && ln -sfn "$_tgt" "$_LEMVO_HOME/$_fn" 2>/dev/null || true
+  done
+  if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+    _lemvo_tgt="$_LEMVO_HOME/lemvo-run.sh"
+    [ -e "$_lemvo_tgt" ] && ln -sfn "$_lemvo_tgt" "$HOME/.local/bin/lemvo" 2>/dev/null && ln -sfn "$_lemvo_tgt" "$HOME/.local/bin/lemvo-run.sh" 2>/dev/null || true
+  fi
+fi
+
 if $WITH_MCP; then
   # stdio MCP 工具级探测：spawn 服务进程，initialize + tools/list，要求工具非空
   arxiv_stdio_probe() {

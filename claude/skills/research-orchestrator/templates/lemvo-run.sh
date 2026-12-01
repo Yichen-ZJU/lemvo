@@ -35,7 +35,26 @@
 #   lemvo-run.sh status  <projdir>
 set -uo pipefail
 CMD="${1:-}"; PROJ="${2:-}"
+INVOKED_ENTRY="$0"
 SELF_REAL="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+LEMVO_HOME_DIR="${LEMVO_HOME:-$HOME/.lemvo}"
+LEMVO_HOME_REAL="$(readlink -f "$LEMVO_HOME_DIR" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR" 2>/dev/null || printf '%s' "$LEMVO_HOME_DIR")"
+CANONICAL_ENTRY="$LEMVO_HOME_DIR/lemvo-run.sh"
+if [ "${LEMVO_PIN_RELEASE:-0}" != "1" ] && [ "${LEMVO_AUTO_FORWARDED:-0}" != "1" ]; then
+  case "$SELF_REAL" in
+    "$LEMVO_HOME_DIR/releases/"*|"$LEMVO_HOME_REAL/releases/"*|"$HOME/.claude/skills/research-orchestrator/templates/"*|"$HOME/.codex/skills/research-orchestrator/templates/"*|/data2/yyc/codex-home/skills/research-orchestrator/templates/*)
+      if [ -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" ]; then
+        _CUR_REAL="$(readlink -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh")"
+        _TARGET_ENTRY="$CANONICAL_ENTRY"; [ -f "$_TARGET_ENTRY" ] || _TARGET_ENTRY="$LEMVO_HOME_DIR/current/templates/lemvo-run.sh"
+        if [ -n "$_CUR_REAL" ] && [ "$_CUR_REAL" != "$SELF_REAL" ] && [ -f "$(dirname "$_CUR_REAL")/runtime-support.py" ] && bash -n "$_CUR_REAL" 2>/dev/null; then
+          [ "$CMD" != "doctor" ] && echo "[lemvo] auto-forwarding $(basename "$(dirname "$(dirname "$SELF_REAL")")") -> current ($(basename "$(dirname "$(dirname "$_CUR_REAL")")"))" >&2
+          export LEMVO_AUTO_FORWARDED=1
+          exec bash "$_TARGET_ENTRY" "$@"
+        fi
+      fi
+      ;;
+  esac
+fi
 HERE="$(cd "$(dirname "$SELF_REAL")" && pwd -P)"
 SELF="$HERE/$(basename -- "$SELF_REAL")"
 RUNTIME_SUPPORT="$HERE/runtime-support.py"
@@ -80,6 +99,13 @@ set_status() {  # $1=状态[|细节]（或 $1=状态 $2=细节）；中央解析
     CTL_LAST="${st}${det}"
     printf '{"ts":"%s","state":"%s","detail":"%s","action":"%s","turn":%s}\n' \
       "$(date -u +%FT%TZ)" "$st" "$det" "$act" "$(cat .lemvo-turn-count 2>/dev/null || echo 0)" >> "$CONTROL_LOG" 2>/dev/null
+    case "$st" in
+      WAITING_USER|COMPLETED|PAUSED|BLOCKED|STALLED)
+        _GP_DIR="${LEMVO_GPU_POOL_STATE:-$HOME/.local/state/lemvo/gpu-pool}"
+        if [ "${LEMVO_GPU_POOL_AUTOSYNC:-1}" != "0" ] && [ -f "$_GP_DIR/daemon.json" ]; then
+          python3 "$RUNTIME_SUPPORT" gpu-pool-sync idle >/dev/null 2>&1 || true
+        fi;;
+    esac
   fi
 }
 
@@ -218,7 +244,7 @@ case "$CMD" in
   renew)
     python3 "$RUNTIME_SUPPORT" renew-turn "${3:-1800}"; exit $?;;
   doctor)
-    python3 "$RUNTIME_SUPPORT" doctor "$SELF"; exit $?;;
+    python3 "$RUNTIME_SUPPORT" doctor "$SELF" "$INVOKED_ENTRY"; exit $?;;
   repair-prep)
     [ -n "${3:-}" ] && [ -n "${4:-}" ] || { echo 'repair-prep <project> <incident-archive> <reason> [--apply]'; exit 64; }
     python3 "$RUNTIME_SUPPORT" repair-prep "$3" "$4" "${5:-}"; exit $?;;
@@ -241,7 +267,14 @@ case "$CMD" in
           say "owner 锁初始化中——不重复拉起，稍后用 status 复查"
         else
           say "无活跃控制器——自动拉起（nohup，日志 $RUNLOG）"
-          nohup bash "$SELF" start "$PROJ" --resume >> "$RUNLOG" 2>&1 &
+          SPAWN_ENTRY="$SELF"
+          case "$SELF_REAL" in
+            "$LEMVO_HOME_DIR/releases/"*|"$LEMVO_HOME_REAL/releases/"*|"$HOME/.claude/skills/research-orchestrator/templates/"*|"$HOME/.codex/skills/research-orchestrator/templates/"*|/data2/yyc/codex-home/skills/research-orchestrator/templates/*)
+              if [ "${LEMVO_PIN_RELEASE:-0}" != "1" ]; then
+                if [ -f "$CANONICAL_ENTRY" ]; then SPAWN_ENTRY="$CANONICAL_ENTRY"; elif [ -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" ]; then SPAWN_ENTRY="$LEMVO_HOME_DIR/current/templates/lemvo-run.sh"; fi
+              fi;;
+          esac
+          nohup bash "$SPAWN_ENTRY" start "$PROJ" --resume >> "$RUNLOG" 2>&1 &
           say "控制器已拉起 pid=$!"
         fi;;
       *) usage;;
@@ -410,7 +443,11 @@ assemble_step_message() {  # 设置 MSG_FILE（可空）与 TD 引用清单
   fi
 }
 dispatch_step() {  # 派发单轮；捕获引擎 stdout 解析结构化 reason；rc 透传
-  local logf rc
+  local logf rc _gp_dir
+  _gp_dir="${LEMVO_GPU_POOL_STATE:-$HOME/.local/state/lemvo/gpu-pool}"
+  if [ "${LEMVO_GPU_POOL_AUTOSYNC:-1}" != "0" ] && [ -f "$_gp_dir/auto-paused.json" ]; then
+    python3 "$RUNTIME_SUPPORT" gpu-pool-sync active >/dev/null 2>&1 || true
+  fi
   set_status "RUNNING|turn-${TURN:-adv}"
   logf=$(mktemp)
   # Receipts are runtime events; only a delivered steer batch is new user input.
@@ -547,7 +584,7 @@ owner_take || { echo "已有活跃控制器（pid=$(owner_pid)）或锁初始化
 trap owner_release EXIT
 mkdir -p "$QUEUE" "$ARCHIVE" "$RECEIPTS" "$TURNSD"
 [ -n "$DELEGATION" ] && echo "$DELEGATION" > .lemvo-delegation
-python3 "$RUNTIME_SUPPORT" doctor "$SELF" > .lemvo-takeover-inventory.json
+python3 "$RUNTIME_SUPPORT" doctor "$SELF" "$INVOKED_ENTRY" > .lemvo-takeover-inventory.json
 cp .lemvo-takeover-inventory.json .lemvo-runtime-at-start.json
 python3 "$RUNTIME_SUPPORT" takeover-summary .lemvo-takeover-inventory.json
 
@@ -588,9 +625,31 @@ wait_pause() {
   done
 }
 
+maybe_reexec_current() {
+  [ "${LEMVO_PIN_RELEASE:-0}" != "1" ] || return 0
+  case "$SELF_REAL" in
+    "$LEMVO_HOME_DIR/releases/"*|"$LEMVO_HOME_REAL/releases/"*|"$HOME/.claude/skills/research-orchestrator/templates/"*|"$HOME/.codex/skills/research-orchestrator/templates/"*|/data2/yyc/codex-home/skills/research-orchestrator/templates/*) ;;
+    *) return 0;;
+  esac
+  turn_inflight && return 0
+  [ -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" ] || return 0
+  local cur_real rem_turns target_entry
+  cur_real="$(readlink -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh")"
+  [ -n "$cur_real" ] && [ "$cur_real" != "$SELF_REAL" ] && [ -f "$(dirname "$cur_real")/runtime-support.py" ] && bash -n "$cur_real" 2>/dev/null || return 0
+  target_entry="$CANONICAL_ENTRY"; [ -f "$target_entry" ] || target_entry="$LEMVO_HOME_DIR/current/templates/lemvo-run.sh"
+  rem_turns=$((MAX_TURNS - TURN))
+  [ "$rem_turns" -lt 1 ] && rem_turns=1
+  log "检测到 ~/.lemvo/current 已升级至 $(basename "$(dirname "$(dirname "$cur_real")")")——在安全轮边界无损热切换至最新版控制器"
+  trap - EXIT
+  owner_release
+  export LEMVO_AUTO_FORWARDED=0
+  exec bash "$target_entry" start "$PROJ" --engine "$(engine_now)" --mode "$(mode_now)" --max-turns "$rem_turns" --resume
+}
+
 TURN=0; FAILS=0; PROTO_NOSID=0
 echo 0 > .lemvo-turn-count
 while :; do
+  maybe_reexec_current
   unset LEMVO_RESOURCE_WAKE LEMVO_IDLE_DELIVERED_CONDITION
   # 模式与终态
   [ -f CAMPAIGN-DONE ] && { set_status "COMPLETED|campaign-done"; log "项目已完成——退出（不重开终态）"; exit 0; }

@@ -67,8 +67,24 @@
 set -uo pipefail
 # One version source: write_helper emits this marker into the generated Python.
 # Bump on helper changes so existing project-local helpers migrate exactly once.
-HELPER_VERSION="5.0"
+HELPER_VERSION="5.1"
 SELF_REAL="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+LEMVO_HOME_DIR="${LEMVO_HOME:-$HOME/.lemvo}"
+LEMVO_HOME_REAL="$(readlink -f "$LEMVO_HOME_DIR" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR" 2>/dev/null || printf '%s' "$LEMVO_HOME_DIR")"
+if [ "${LEMVO_PIN_RELEASE:-0}" != "1" ] && [ "${LEMVO_AUTO_FORWARDED:-0}" != "1" ]; then
+  case "$SELF_REAL" in
+    "$LEMVO_HOME_DIR/releases/"*|"$LEMVO_HOME_REAL/releases/"*)
+      if [ -f "$LEMVO_HOME_DIR/current/templates/autoloop-reference.sh" ]; then
+        _CUR_AUTO_REAL="$(readlink -f "$LEMVO_HOME_DIR/current/templates/autoloop-reference.sh" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR/current/templates/autoloop-reference.sh")"
+        _AUTO_TARGET="$LEMVO_HOME_DIR/autoloop-reference.sh"; [ -f "$_AUTO_TARGET" ] || _AUTO_TARGET="$LEMVO_HOME_DIR/current/templates/autoloop-reference.sh"
+        if [ -n "$_CUR_AUTO_REAL" ] && [ "$_CUR_AUTO_REAL" != "$SELF_REAL" ] && [ -f "$(dirname "$_CUR_AUTO_REAL")/runtime-support.py" ] && bash -n "$_CUR_AUTO_REAL" 2>/dev/null; then
+          export LEMVO_AUTO_FORWARDED=1
+          exec bash "$_AUTO_TARGET" "$@"
+        fi
+      fi
+      ;;
+  esac
+fi
 HERE_AUTO="$(cd "$(dirname "$SELF_REAL")" && pwd -P)"
 RUNTIME_SUPPORT="$HERE_AUTO/runtime-support.py"
 RUNTIME_CONTRACT="$HERE_AUTO/runtime-contract.py"

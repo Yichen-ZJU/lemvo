@@ -68,6 +68,15 @@ def text(path, default=''):
 
 def _quote_state_before_comment(raw):
     s = raw.strip()
+    if not s:
+        return False, ''
+    if s[0] not in ('"', "'"):
+        cut = len(s)
+        for i, c in enumerate(s):
+            if c == '#' and (i == 0 or s[i - 1].isspace()):
+                cut = i
+                break
+        return False, s[:cut].strip()
     quote, esc = None, False
     cut = len(s)
     for i, c in enumerate(s):
@@ -154,7 +163,24 @@ def state_fields(path='research-state.yaml'):
                         break
                 fields[keypath] = scalar(' '.join(buf))
             else:
-                fields[keypath] = scalar(raw)
+                _, clean_head = _quote_state_before_comment(raw)
+                if clean_head and clean_head[0] not in ('"', "'", '[', '{'):
+                    buf = [clean_head]
+                    while idx < total_n:
+                        nxt = lines[idx]
+                        nxt_s = nxt.strip()
+                        nxt_depth = len(nxt) - len(nxt.lstrip(' '))
+                        if not nxt_s or nxt_depth <= depth:
+                            break
+                        idx += 1
+                        if nxt_s.startswith('#'):
+                            continue
+                        _, cont = _quote_state_before_comment(nxt_s)
+                        if cont:
+                            buf.append(cont)
+                    fields[keypath] = scalar(' '.join(buf))
+                else:
+                    fields[keypath] = scalar(raw)
         else:
             stack.append((depth, key))
     return fields
@@ -339,6 +365,8 @@ def request_context_tokens(context):
 def observe_request_context(path):
     """Last actual request input; never CLI/session aggregate usage."""
     last = None
+    zero_msg_starts = 0
+    zero_assistants = 0
     try:
         with Path(path).open(encoding='utf-8', errors='replace') as stream:
             for index, line in enumerate(stream):
@@ -352,7 +380,8 @@ def observe_request_context(path):
                     ev = ev['payload']
                 if ev.get('type') == 'stream_event' and isinstance(ev.get('event'), dict):
                     ev = ev['event']
-                if ev.get('type') == 'token_count':
+                ev_type = ev.get('type')
+                if ev_type == 'token_count':
                     info = ev.get('info', {})
                     usage = info.get('last_token_usage') if isinstance(info, dict) else None
                     n = usage.get('input_tokens') if isinstance(usage, dict) else None
@@ -360,7 +389,7 @@ def observe_request_context(path):
                         last = {'scope': 'per_request', 'input_tokens': n,
                                 'basis': 'codex-last-token-usage', 'source': str(path),
                                 'event_line': index + 1}
-                elif ev.get('type') in ('assistant', 'message_start'):
+                elif ev_type in ('assistant', 'message_start'):
                     message = ev.get('message', {})
                     usage = message.get('usage') if isinstance(message, dict) else None
                     if not isinstance(usage, dict):
@@ -370,6 +399,28 @@ def observe_request_context(path):
                     if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values) and sum(values) > 0:
                         last = {'scope': 'per_request', 'input_tokens': sum(values),
                                 'basis': 'claude-message-ordinary-plus-cache', 'source': str(path),
+                                'event_line': index + 1}
+                    else:
+                        in_tok = usage.get('input_tokens')
+                        present_ints = [v for v in values if isinstance(v, int) and not isinstance(v, bool)]
+                        if (isinstance(in_tok, int) and not isinstance(in_tok, bool) and in_tok == 0
+                                and present_ints and sum(present_ints) == 0):
+                            if ev_type == 'message_start':
+                                zero_msg_starts += 1
+                            else:
+                                zero_assistants += 1
+                elif ev_type == 'result' and last is None and (zero_msg_starts > 0 or zero_assistants > 0):
+                    usage = ev.get('usage')
+                    if not isinstance(usage, dict):
+                        continue
+                    keys = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+                    values = [usage.get(k) for k in keys]
+                    if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values) and sum(values) > 0:
+                        nt = ev.get('num_turns')
+                        calls = (nt if (isinstance(nt, int) and not isinstance(nt, bool) and nt > 0)
+                                 else (zero_msg_starts if zero_msg_starts > 0 else max(1, zero_assistants)))
+                        last = {'scope': 'per_request', 'input_tokens': max(1, int(sum(values) // calls)),
+                                'basis': 'claude-result-zero-stream-fallback', 'source': str(path),
                                 'event_line': index + 1}
     except OSError:
         pass
@@ -486,7 +537,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     ))
     jobs = jobs_context()
     pending_receipts = pending_receipts_context()
-    was_waiting = isinstance(last, dict) and last.get('status') == 'waiting'
+    has_pending_receipts = bool(pending_receipts)
     active_job_running = any(
         str(j.get('status') or '').lower() in ('running', 'pending', 'queued', 'active')
         for j in jobs
@@ -496,11 +547,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         strategy
         and strategy.get('macro_review_armed') is True
         and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
-        and not was_waiting
         and not active_job_running
     )
-    macro_review_active = bool(plateau_ready and strategy_mode == 'gate')
-    macro_review_advisory = bool(plateau_ready and strategy_mode != 'gate')
+    thr_val = max(1, int((strategy or {}).get('macro_review_threshold') or 5))
+    streak_rev = int((strategy or {}).get('streak_since_last_review') or 0)
+    has_sat_non_t0 = any(
+        isinstance(fd, dict) and fd.get('status') == 'SATURATED'
+        and any(t in ('T1', 'T2', 'T3') for t in (fd.get('tiers') or ()))
+        for fd in ((strategy or {}).get('families') or {}).values()
+    )
+    auto_escalated = bool(
+        plateau_ready and strategy_mode != 'gate'
+        and has_sat_non_t0 and streak_rev >= max(8, 2 * thr_val)
+    )
+    effective_strategy_mode = 'gate' if (strategy_mode == 'gate' or auto_escalated) else strategy_mode
+    macro_review_active = bool(plateau_ready and effective_strategy_mode == 'gate' and not has_pending_receipts)
+    macro_review_harvest_gate = bool(plateau_ready and effective_strategy_mode == 'gate' and has_pending_receipts)
+    macro_review_advisory = bool(plateau_ready and effective_strategy_mode != 'gate')
     deferred_objective = None
     if macro_review_active:
         deferred_objective = objective
@@ -529,7 +592,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     refs = [{'path': f['path'], 'fingerprint': f['fingerprint'],
              'fingerprint_basis': f['fingerprint_basis'], 'bytes': f['bytes']} for f in files]
     rel_skills = list(skill_paths(kind))
-    if macro_review_advisory and 'research-orchestrator/references/macro-strategy.md' not in rel_skills:
+    if (macro_review_advisory or macro_review_harvest_gate) and 'research-orchestrator/references/macro-strategy.md' not in rel_skills:
         rel_skills.append('research-orchestrator/references/macro-strategy.md')
     task = {'schema': 'lemvo-work-unit', 'schema_version': VERSION,
             'turn_id': td.name, 'kind': str(kind), 'objective': objective,
@@ -556,7 +619,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'streak_since_last_review': strategy.get('streak_since_last_review', 0),
             'macro_review_threshold': strategy.get('macro_review_threshold', 0),
             'macro_review_mode': strategy_mode,
+            'effective_macro_review_mode': effective_strategy_mode,
             'macro_review_triggered': macro_review_active,
+            'macro_review_harvest_gate': macro_review_harvest_gate,
+            'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
             'tier_counts': strategy.get('tier_counts', {}),
             'duplicate_warnings_count': len(strategy.get('duplicate_warnings') or []),
@@ -572,6 +638,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'phase': phase, 'branch': branch, 'policy': p,
             'adopted_session': reason == 'adopt-existing-session',
             'macro_review_triggered': macro_review_active,
+            'macro_review_harvest_gate': macro_review_harvest_gate,
+            'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
@@ -627,6 +695,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
                     str(deferred_objective or '')[:300],
+                )
+            )
+        elif macro_review_harvest_gate:
+            parts.append(
+                'MACRO REVIEW HARVEST GATE (streak_since_last_review=%d/%d, total_streak=%d): '
+                'First harvest and log the delivered job receipts into the experiment ledger. '
+                'If none achieves a verified breakthrough over the anchor, do NOT launch new '
+                'T0/T1 parameter, LR, weight, or checkpoint-soup runs on SATURATED families; '
+                'inspect failure cases (record-failure-taxonomy) and propose a code-level T2/T3 '
+                'mechanism, formally close saturated families, or enter WAITING_USER.' % (
+                    strategy.get('streak_since_last_review', 0),
+                    strategy.get('macro_review_threshold', 0),
+                    strategy.get('incremental_streak', 0),
                 )
             )
         elif macro_review_advisory:

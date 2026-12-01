@@ -837,17 +837,32 @@ def _is_rejected_or_invalid_baseline(record):
 
 
 def infer_tier(record):
-    for k in ('intervention_tier', 'tier'):
-        v = record.get(k)
-        if isinstance(v, str) and v.strip().upper() in VALID_TIERS:
-            return v.strip().upper(), 'explicit'
-
     ident = _exp_identifier(record).lower()
     move = str(record.get('move') or '').strip().lower()
     detail = ' '.join(
         str(record.get(k) or '')
         for k in ('outcome', 'verdict', 'detail', 'hypothesis', 'notes', 'description', 'summary')
     ).lower()
+
+    for k in ('intervention_tier', 'tier'):
+        v = record.get(k)
+        if isinstance(v, str) and v.strip().upper() in VALID_TIERS:
+            claimed = v.strip().upper()
+            if claimed in ('T2', 'T3'):
+                if (
+                    move == 'baseline'
+                    or re.search(r'(?:^|[-_])(seed\d+|seedvar|seed_var|seed_match|replicate)(?:$|[-_])', ident)
+                    or 'same-config replicate' in detail
+                ):
+                    return 'T0', 'audited_from_' + claimed
+                has_mech_kw = any(kw in ident or kw == move for kw in (_T2_KEYWORDS + _T3_KEYWORDS))
+                if not has_mech_kw and (
+                    move in ('follow', 'reverse', 'simplify', 'sweep', 'soup', 'interp')
+                    or re.search(r'(?:^|[-_])(interp|soup|ens\d+|l0\d+|vislr\d*|anchor\d+|invce\d*|relcar\d*|lorar\d+)(?:$|[-_])', ident)
+                ):
+                    return 'T1', 'audited_from_' + claimed
+            return claimed, 'explicit'
+
     combined = ident + ' ' + move + ' ' + detail
 
     if not is_completed(record):
@@ -1158,6 +1173,7 @@ def analyze(root=Path('.')):
     seen_fps = {}
     duplicate_warnings = []
     unreadable_result_warnings = []
+    tier_audit_warnings = []
     retracted_ids = []
     total_experiments = len(records)
     completed_experiments = 0
@@ -1172,7 +1188,7 @@ def analyze(root=Path('.')):
 
     for rec in records:
         exp_id = _exp_identifier(rec)
-        tier, _ = infer_tier(rec)
+        tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
         diag_smoke = _is_diagnostic_or_smoke(rec)
         retracted = _is_retracted(rec)
@@ -1180,6 +1196,13 @@ def analyze(root=Path('.')):
 
         if not diag_smoke:
             tier_counts[tier] += 1
+            if tier_src.startswith('audited_from_'):
+                tier_audit_warnings.append({
+                    'exp_id': exp_id,
+                    'claimed_tier': tier_src.split('_')[-1],
+                    'audited_tier': tier,
+                    'family_id': fam,
+                })
 
         res_dict = rec.get('result') if isinstance(rec.get('result'), dict) else {}
         eval_contract = str(rec.get('eval_contract') or res_dict.get('eval_contract') or 'default')
@@ -1449,6 +1472,7 @@ def analyze(root=Path('.')):
         'portfolio': enriched_portfolio,
         'duplicate_warnings': duplicate_warnings,
         'unreadable_result_warnings': unreadable_result_warnings,
+        'tier_audit_warnings': tier_audit_warnings,
         'latest_failure_taxonomy': taxonomies[-1] if taxonomies else None,
         'last_macro_review_exp_count': last_mr_count,
         'macro_review_armed': armed,
@@ -1505,6 +1529,13 @@ def render_ledger_text(snapshot, max_lines=32):
         lines.append('- Duplicate config warnings (%d): %s' % (
             len(dups),
             ', '.join('%s==%s' % (d['exp_id'], d['matched_exp_id']) for d in tail),
+        ))
+    audits = snapshot.get('tier_audit_warnings') or []
+    if audits:
+        tail = audits[-4:]
+        lines.append('- Tier audit downgrades (%d): %s' % (
+            len(audits),
+            ', '.join('%s(%s->%s)' % (a['exp_id'], a['claimed_tier'], a['audited_tier']) for a in tail),
         ))
     tax = snapshot.get('latest_failure_taxonomy')
     if isinstance(tax, dict) and tax:

@@ -160,6 +160,21 @@ do_install() {
   trap - ERR TERM INT
   rm -rf "$LOCK"
 
+  # Canonical Lemvo entrypoints (best-effort; never fail install)
+  local _lemvo_home="${LEMVO_HOME:-$HOME/.lemvo}"
+  if mkdir -p "$_lemvo_home" 2>/dev/null; then
+    local _fn _tgt
+    for _fn in lemvo-run.sh autoloop-reference.sh; do
+      _tgt="$_lemvo_home/current/templates/$_fn"
+      [ -e "$_tgt" ] || _tgt="$CODEX_DIR/skills/research-orchestrator/templates/$_fn"
+      [ -e "$_tgt" ] && ln -sfn "$_tgt" "$_lemvo_home/$_fn" 2>/dev/null || true
+    done
+    if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+      _tgt="$_lemvo_home/lemvo-run.sh"
+      [ -e "$_tgt" ] && ln -sfn "$_tgt" "$HOME/.local/bin/lemvo" 2>/dev/null && ln -sfn "$_tgt" "$HOME/.local/bin/lemvo-run.sh" 2>/dev/null || true
+    fi
+  fi
+
   # 4) arxiv MCP 注册（C4: 如实报告）
   local mcp_status=ok
   set +e
