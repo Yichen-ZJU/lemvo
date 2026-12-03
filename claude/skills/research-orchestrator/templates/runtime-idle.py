@@ -191,8 +191,8 @@ COMPLETION_SUFFIXES = ('_DONE.json', '_FAILED.json', '.done', '.failed')
 _LEMVO_INFRA_TOKENS = frozenset((
     'lemvo-run.sh', 'autoloop-reference.sh', 'autoloop-helper.py', 'runtime-idle.py',
     'runtime-support.py', 'runtime-contract.py', 'job-events.py', 'event-wait.py',
-    'native-event-owner.py', 'work-unit.py', 'research-strategy.py', 'runtime-heartbeat.py',
-    'run_tests.sh',
+    'native-event-owner.py', 'work-unit.py', 'research-strategy.py', 'paper-search.py',
+    'runtime-heartbeat.py', 'run_tests.sh',
 ))
 _EXCLUDED_BINS = frozenset((
     'claude', 'codex', 'sleep', 'sshd', 'tmux', 'screen', 'ps', 'grep', 'pgrep', 'rg', 'tail', 'cat',

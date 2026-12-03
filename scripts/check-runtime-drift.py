@@ -19,6 +19,7 @@ CANONICAL_FILES = (
     'lemvo-run.sh',
     'lemvo_common.py',
     'native-event-owner.py',
+    'paper-search.py',
     'research-strategy.py',
     'runtime-contract.py',
     'runtime-heartbeat.py',

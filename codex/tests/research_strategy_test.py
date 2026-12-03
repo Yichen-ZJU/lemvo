@@ -17,6 +17,7 @@ if not TPL_DIR.is_dir():
 STRATEGY_PATH = TPL_DIR / 'research-strategy.py'
 WORK_UNIT_PATH = TPL_DIR / 'work-unit.py'
 JOB_EVENTS_PATH = TPL_DIR / 'job-events.py'
+PAPER_SEARCH_PATH = TPL_DIR / 'paper-search.py'
 
 
 def _load(path, name):
@@ -361,7 +362,7 @@ class StrategyEngineTests(unittest.TestCase):
             r'\btext\s*=',
             r'\bfromisoformat\b',
         ]
-        for path in (STRATEGY_PATH, WORK_UNIT_PATH, JOB_EVENTS_PATH):
+        for path in (STRATEGY_PATH, WORK_UNIT_PATH, JOB_EVENTS_PATH, PAPER_SEARCH_PATH):
             src = path.read_text(encoding='utf-8')
             for pat in forbidden:
                 self.assertIsNone(re.search(pat, src), '%s matched forbidden py3.6 pattern %s' % (path.name, pat))
@@ -491,6 +492,66 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertEqual(snap_arbor['completed_experiments'], 1)
         self.assertAlmostEqual(snap_arbor['anchor_best'], 0.7)
 
+
+    def test_was_waiting_harvest_gate_and_tier_audit_downgrade(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'macro_review_threshold': 3, 'macro_review_mode': 'advisory', 'noise_band': 0.05}),
+            encoding='utf-8',
+        )
+        Path('research-state.yaml').write_text('project:\n  objective: Selective vision\nprep:\n  next_min_probe: tweak vislr\n', encoding='utf-8')
+        # Mix genuine baseline, inflated T2 replicates/knobs, and genuine T2/T3 mechanisms
+        rows = [
+            {'exp_id': 'base', 'family_id': 'sft', 'intervention_tier': 'T0', 'metric': 0.50, 'outcome': 'baseline'},
+            {'exp_id': 'dt-w4b-mix3x-r64', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.51, 'outcome': 'KEEP'},
+            {'exp_id': 'dt-w4b-seed2', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.505, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w6a-interp-l025', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.506, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8a-vislr25', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.507, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8b-invce1', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.508, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8c-anchor4', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.509, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8d-sweep1', 'family_id': 'dt', 'intervention_tier': 'T2', 'move': 'follow', 'metric': 0.504, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8e-lorar128', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.503, 'outcome': 'NULL'},
+            {'exp_id': 'dt-w8f-relcar2', 'family_id': 'dt', 'intervention_tier': 'T2', 'metric': 0.502, 'outcome': 'NULL'},
+            {'exp_id': 'new_mechanism_gate', 'family_id': 'nm', 'intervention_tier': 'T2', 'metric': 0.55, 'status': 'dispatched'},
+            {'exp_id': 'steer_vec_v5', 'family_id': 'sv', 'intervention_tier': 'T3', 'metric': 0.55, 'status': 'dispatched'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        audits = {w['exp_id']: w['audited_tier'] for w in snap.get('tier_audit_warnings', [])}
+        self.assertEqual(audits.get('dt-w4b-seed2'), 'T0')
+        self.assertEqual(audits.get('dt-w6a-interp-l025'), 'T1')
+        self.assertEqual(audits.get('dt-w8a-vislr25'), 'T1')
+        self.assertNotIn('new_mechanism_gate', audits)
+        self.assertNotIn('steer_vec_v5', audits)
+        self.assertIn('Tier audit downgrades', strategy.render_ledger_text(snap))
+
+        # was_waiting + pending receipt + auto-escalated streak => MACRO REVIEW HARVEST GATE (not suppressed!)
+        (self.root / '.lemvo-last-work-result.json').write_text(json.dumps({'status': 'waiting', 'summary': 'waiting gpu'}), encoding='utf-8')
+        rcpt_dir = self.root / '.lemvo-receipts'
+        rcpt_dir.mkdir()
+        (rcpt_dir / 'j1.json').write_text(json.dumps({'name': 'dt-w9', 'run_id': 'j1', 'status': 'succeeded', 'consumed': False}), encoding='utf-8')
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        td1 = Path('turns/t_hg')
+        td1.mkdir(parents=True)
+        plan1 = work.prepare(td1, 'inp.md', td1 / 'out.md', 'claude')
+        self.assertFalse(plan1['macro_review_triggered'])
+        self.assertTrue(plan1['macro_review_harvest_gate'])
+        self.assertTrue(plan1['macro_review_auto_escalated'])
+        self.assertIn('MACRO REVIEW HARVEST GATE', (td1 / 'out.md').read_text(encoding='utf-8'))
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td1, 'partial', 'Harvested without breakthrough')
+        work.settle(td1, 0)
+        # Harvest gate alone must NOT consume cooldown
+        self.assertFalse((self.root / '.lemvo-strategy-state.json').exists())
+
+        # Consume receipt, keep status=waiting -> next non-receipt turn enters OUTER_MACRO_REVIEW even when was_waiting=True
+        (self.root / '.lemvo-last-work-result.json').write_text(json.dumps({'status': 'waiting', 'summary': 'still waiting mode'}), encoding='utf-8')
+        (rcpt_dir / 'j1.json').write_text(json.dumps({'name': 'dt-w9', 'run_id': 'j1', 'status': 'succeeded', 'consumed': True}), encoding='utf-8')
+        td2 = Path('turns/t_mr')
+        td2.mkdir(parents=True)
+        plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'claude')
+        self.assertTrue(plan2['macro_review_triggered'])
+        self.assertIn('OUTER_MACRO_REVIEW', (td2 / 'out.md').read_text(encoding='utf-8'))
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Constructive academic paper search and bounded section reader (stdlib-only, zero-key).
+
+Backends (automatic fallback, proxy-resilient):
+  1. alphaXiv public JSON/Markdown API (search v1 rich -> search v2 fast; overview/abs Markdown; similar papers)
+  2. arXiv public Atom API + arXiv HTML fallback (parsed with stdlib XML/HTML parsers)
+
+Designed for Lemvo mechanism borrowing (grounded-ideation / neighbor-to-method) in both
+interactive and isolated/headless Bash environments. Strictly constructive: never used
+as a novelty-veto or post-breakthrough rejection gate. Python 3.6+ compatible.
+"""
+import argparse
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+
+ATOM_NS = '{http://www.w3.org/2005/Atom}'
+ARXIV_ID_RE = re.compile(
+    r'(?:arxiv\s*:\s*)?((?:[a-z\-]+(?:\.[A-Z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)',
+    re.I,
+)
+URL_ID_RE = re.compile(
+    r'(?:alphaxiv\.org|arxiv\.org)/(?:abs|overview|pdf|html|src)/([^?#]+)',
+    re.I,
+)
+CONSTRUCTIVE_FOOTER = (
+    'Constructive use only: extract reusable mechanisms (inputs, operators, '
+    'conditions) into literature/ and transfer_map; never use partial overlap '
+    'to veto a research direction or gate validated breakthroughs.'
+)
+
+
+def normalize_paper_id(raw):
+    """Normalize an arXiv/alphaXiv ID or URL into canonical paper_id (preserving optional vN)."""
+    s = str(raw or '').strip()
+    if not s:
+        raise ValueError('Empty paper identifier')
+    m_url = URL_ID_RE.search(s)
+    if m_url:
+        cand = m_url.group(1).strip('/')
+    else:
+        cand = s.split('?', 1)[0].split('#', 1)[0].strip().strip('/')
+    cand = re.sub(r'\.(?:pdf|md|html?)$', '', cand, flags=re.I)
+    m_id = ARXIV_ID_RE.search(cand)
+    if m_id:
+        return m_id.group(1)
+    cleaned = cand.strip('/')
+    if not cleaned:
+        raise ValueError('Could not extract paper identifier from: %s' % raw)
+    return cleaned
+
+
+def bare_paper_id(paper_id):
+    return re.sub(r'v\d+$', '', str(paper_id or '').strip(), flags=re.I)
+
+
+def _has_proxy_env():
+    for key in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+        if os.environ.get(key, '').strip():
+            return True
+    return False
+
+
+def _http_get(url, accept='*/*', timeout=15):
+    headers = {'User-Agent': 'LemvoPaperSearch/1.0', 'Accept': accept}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode('utf-8', errors='replace')
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, OSError):
+        if not _has_proxy_env():
+            raise
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode('utf-8', errors='replace')
+
+
+def _atomic_write_text(path, content):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.' + p.name + '-', dir=str(p.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, str(p))
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _extract_authors(item):
+    raw = item.get('full_authors') or item.get('authors') or item.get('author_info') or []
+    names = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                names.append(entry.strip())
+            elif isinstance(entry, dict):
+                n = (
+                    entry.get('full_name')
+                    or entry.get('display_name')
+                    or entry.get('name')
+                    or entry.get('username')
+                )
+                if isinstance(n, str) and n.strip():
+                    names.append(n.strip())
+    return names
+
+
+def _parse_alphaxiv_rich_item(item):
+    if not isinstance(item, dict):
+        return None
+    pid = (
+        item.get('canonical_id')
+        or item.get('universal_paper_id')
+        or item.get('source_id')
+        or item.get('paperId')
+    )
+    if not pid and isinstance(item.get('link'), str):
+        try:
+            pid = normalize_paper_id(item['link'])
+        except ValueError:
+            pid = None
+    if not pid:
+        return None
+    pid = str(pid).strip()
+    title = ' '.join(str(item.get('title') or '').split()) or 'Untitled'
+    abstract = ' '.join(str(item.get('abstract') or item.get('snippet') or '').split())
+    date = str(item.get('publication_date') or item.get('first_publication_date') or '')[:10]
+    authors = _extract_authors(item)
+    github_url = item.get('github_url') if isinstance(item.get('github_url'), str) else ''
+    topics = [str(t) for t in (item.get('topics') or []) if str(t).strip()]
+    cites = item.get('citations_count')
+    summary_obj = item.get('paper_summary') if isinstance(item.get('paper_summary'), dict) else {}
+    return {
+        'paper_id': pid,
+        'title': title,
+        'abstract': abstract,
+        'authors': authors,
+        'date': date,
+        'citations': cites if isinstance(cites, int) else None,
+        'github_url': github_url.strip(),
+        'topics': topics[:6],
+        'summary_snippet': ' '.join(str(summary_obj.get('summary') or '').split()),
+        'alphaxiv_url': 'https://www.alphaxiv.org/abs/' + pid,
+        'arxiv_url': 'https://arxiv.org/abs/' + bare_paper_id(pid),
+    }
+
+
+def _parse_arxiv_atom(xml_content):
+    root = ET.fromstring(xml_content)
+    items = []
+    for entry in root.findall(ATOM_NS + 'entry'):
+        id_raw = (entry.findtext(ATOM_NS + 'id') or '').strip()
+        try:
+            pid = normalize_paper_id(id_raw)
+        except ValueError:
+            continue
+        title = ' '.join((entry.findtext(ATOM_NS + 'title') or '').split()) or 'Untitled'
+        abstract = ' '.join((entry.findtext(ATOM_NS + 'summary') or '').split())
+        date = (entry.findtext(ATOM_NS + 'published') or '')[:10]
+        authors = []
+        for au in entry.findall(ATOM_NS + 'author'):
+            name = (au.findtext(ATOM_NS + 'name') or '').strip()
+            if name:
+                authors.append(name)
+        items.append({
+            'paper_id': pid,
+            'title': title,
+            'abstract': abstract,
+            'authors': authors,
+            'date': date,
+            'citations': None,
+            'github_url': '',
+            'topics': [],
+            'summary_snippet': '',
+            'alphaxiv_url': 'https://www.alphaxiv.org/abs/' + bare_paper_id(pid),
+            'arxiv_url': 'https://arxiv.org/abs/' + pid,
+        })
+    return items
+
+
+def search_papers(query, limit=5, backend='auto'):
+    q = ' '.join(str(query or '').split())
+    if not q:
+        raise ValueError('Query must not be empty')
+    limit = max(1, min(20, int(limit)))
+    errors = []
+
+    if backend in ('auto', 'alphaxiv'):
+        url_v1 = 'https://api.alphaxiv.org/v1/search/paper?q=' + urllib.parse.quote_plus(q)
+        try:
+            payload = json.loads(_http_get(url_v1, accept='application/json'))
+            if isinstance(payload, list):
+                parsed = [x for x in (_parse_alphaxiv_rich_item(it) for it in payload) if x]
+                if parsed:
+                    return {'backend': 'alphaxiv-v1', 'query': q, 'results': parsed[:limit], 'errors': errors}
+        except Exception as exc:
+            errors.append('alphaxiv-v1: %s' % exc)
+
+        url_v2 = (
+            'https://api.alphaxiv.org/search/v2/paper/fast?q='
+            + urllib.parse.quote_plus(q)
+            + '&includePrivate=false'
+        )
+        try:
+            payload = json.loads(_http_get(url_v2, accept='application/json'))
+            if isinstance(payload, list):
+                parsed = [x for x in (_parse_alphaxiv_rich_item(it) for it in payload) if x]
+                if parsed:
+                    return {'backend': 'alphaxiv-v2', 'query': q, 'results': parsed[:limit], 'errors': errors}
+        except Exception as exc:
+            errors.append('alphaxiv-v2: %s' % exc)
+
+    if backend in ('auto', 'arxiv'):
+        arxiv_q = urllib.parse.quote('all:%s' % q, safe='')
+        url_ax = (
+            'https://export.arxiv.org/api/query?search_query=%s&start=0&max_results=%d&sortBy=relevance'
+            % (arxiv_q, limit)
+        )
+        try:
+            xml_raw = _http_get(url_ax, accept='application/atom+xml,application/xml,text/xml')
+            parsed = _parse_arxiv_atom(xml_raw)
+            if parsed:
+                return {'backend': 'arxiv-atom', 'query': q, 'results': parsed[:limit], 'errors': errors}
+            errors.append('arxiv-atom: empty results')
+        except Exception as exc:
+            errors.append('arxiv-atom: %s' % exc)
+
+    raise RuntimeError('All search backends failed or returned empty: ' + '; '.join(errors))
+
+
+def similar_papers(paper_id_or_url, limit=5):
+    pid = bare_paper_id(normalize_paper_id(paper_id_or_url))
+    limit = max(1, min(20, int(limit)))
+    url = 'https://api.alphaxiv.org/papers/v3/%s/similar-papers' % urllib.parse.quote(pid, safe='')
+    payload = json.loads(_http_get(url, accept='application/json'))
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError('alphaXiv similar-papers returned no results for %s' % pid)
+    parsed = [x for x in (_parse_alphaxiv_rich_item(it) for it in payload) if x]
+    return {'backend': 'alphaxiv-similar', 'paper_id': pid, 'results': parsed[:limit], 'errors': []}
+
+
+class _ArxivHtmlToMarkdown(HTMLParser):
+    """Lightweight stdlib converter from arXiv HTML paper pages to clean Markdown."""
+
+    def __init__(self):
+        HTMLParser.__init__(self)
+        self._skip_depth = 0
+        self._parts = []
+        self._heading_level = 0
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ('script', 'style', 'nav', 'header', 'footer', 'svg', 'noscript'):
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t in ('h1', 'h2', 'h3', 'h4'):
+            self._heading_level = int(t[1])
+            self._parts.append('\n\n' + ('#' * self._heading_level) + ' ')
+        elif t in ('p', 'section', 'article', 'div'):
+            self._parts.append('\n\n')
+        elif t == 'li':
+            self._parts.append('\n- ')
+        elif t == 'br':
+            self._parts.append('\n')
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ('script', 'style', 'nav', 'header', 'footer', 'svg', 'noscript'):
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if t in ('h1', 'h2', 'h3', 'h4'):
+            self._heading_level = 0
+            self._parts.append('\n\n')
+        elif t in ('p', 'section'):
+            self._parts.append('\n')
+
+    def handle_data(self, data):
+        if self._skip_depth:
+            return
+        if self._heading_level:
+            self._parts.append(' '.join(data.split()) + ' ')
+        else:
+            self._parts.append(data)
+
+    def render(self):
+        joined = ''.join(self._parts)
+        lines = [ln.rstrip() for ln in joined.splitlines()]
+        compact = re.sub(r'\n{3,}', '\n\n', '\n'.join(lines))
+        return compact.strip()
+
+
+def _html_to_markdown(html_raw):
+    parser = _ArxivHtmlToMarkdown()
+    parser.feed(html_raw)
+    parser.close()
+    return parser.render()
+
+
+def _render_alphaxiv_paper_json(payload, pid):
+    if not isinstance(payload, dict):
+        return ''
+    title = ' '.join(str(payload.get('title') or '').split())
+    abstract = str(payload.get('abstract') or '').strip()
+    summary = payload.get('summary') if isinstance(payload.get('summary'), dict) else {}
+    sections = ['# %s (%s)' % (title or pid, pid)]
+    if abstract:
+        sections.append('## Abstract\n' + abstract)
+    for label, key in (
+        ('Overview', 'summary'),
+        ('Original Problem', 'original_problem'),
+        ('Solution', 'solution'),
+        ('Key Insights', 'key_insights'),
+        ('Results', 'results'),
+    ):
+        val = summary.get(key)
+        if isinstance(val, list):
+            val = '\n'.join('- ' + str(x) for x in val if str(x).strip())
+        if isinstance(val, str) and val.strip():
+            sections.append('## %s\n%s' % (label, val.strip()))
+    return '\n\n'.join(sections).strip()
+
+
+def _fetch_overview(pid):
+    errors = []
+    bid = bare_paper_id(pid)
+    for url in (
+        'https://www.alphaxiv.org/overview/%s.md' % urllib.parse.quote(pid, safe=''),
+        'https://www.alphaxiv.org/overview/%s.md' % urllib.parse.quote(bid, safe=''),
+    ):
+        try:
+            body = _http_get(url, accept='text/markdown,text/plain,*/*').strip()
+            if len(body) >= 40 and not body.lstrip().startswith('<!DOCTYPE'):
+                return body, 'alphaxiv-overview-md', errors
+        except Exception as exc:
+            errors.append('overview-md(%s): %s' % (url, exc))
+    return None, None, errors
+
+
+def _fetch_full(pid):
+    errors = []
+    bid = bare_paper_id(pid)
+    for url in (
+        'https://www.alphaxiv.org/abs/%s.md' % urllib.parse.quote(pid, safe=''),
+        'https://www.alphaxiv.org/abs/%s.md' % urllib.parse.quote(bid, safe=''),
+    ):
+        try:
+            body = _http_get(url, accept='text/markdown,text/plain,*/*').strip()
+            if len(body) >= 80 and not body.lstrip().startswith('<!DOCTYPE'):
+                return body, 'alphaxiv-full-md', errors
+        except Exception as exc:
+            errors.append('abs-md(%s): %s' % (url, exc))
+
+    for url in (
+        'https://arxiv.org/html/%s' % urllib.parse.quote(pid, safe=''),
+        'https://arxiv.org/html/%s' % urllib.parse.quote(bid, safe=''),
+    ):
+        try:
+            html_raw = _http_get(url, accept='text/html,*/*')
+            md = _html_to_markdown(html_raw)
+            if len(md) >= 40 and '404 not found' not in md.lower()[:200]:
+                return md, 'arxiv-html', errors
+            errors.append('arxiv-html(%s): response too short or 404 (%d chars)' % (url, len(md)))
+        except Exception as exc:
+            errors.append('arxiv-html(%s): %s' % (url, exc))
+    return None, None, errors
+
+
+def _fetch_abstract(pid):
+    errors = []
+    bid = bare_paper_id(pid)
+    try:
+        url = 'https://api.alphaxiv.org/papers/v3/%s' % urllib.parse.quote(bid, safe='')
+        payload = json.loads(_http_get(url, accept='application/json'))
+        rendered = _render_alphaxiv_paper_json(payload, pid)
+        if rendered:
+            return rendered, 'alphaxiv-v3-meta', errors
+    except Exception as exc:
+        errors.append('alphaxiv-v3: %s' % exc)
+
+    try:
+        url = 'https://export.arxiv.org/api/query?id_list=' + urllib.parse.quote(bid, safe='')
+        items = _parse_arxiv_atom(_http_get(url, accept='application/atom+xml,text/xml'))
+        if items:
+            it = items[0]
+            md = '# %s (%s)\n\nAuthors: %s\n\n## Abstract\n%s' % (
+                it['title'],
+                it['paper_id'],
+                ', '.join(it['authors'][:8]) or 'unknown',
+                it['abstract'],
+            )
+            return md, 'arxiv-atom-abs', errors
+    except Exception as exc:
+        errors.append('arxiv-atom-abs: %s' % exc)
+    return None, None, errors
+
+
+def _split_markdown_sections(content):
+    heading_re = re.compile(r'^(#{1,4})\s+(.+?)\s*$')
+    sections = []
+    cur_heading = 'Preamble'
+    cur_lines = []
+    for line in content.splitlines():
+        m = heading_re.match(line)
+        if m:
+            if cur_lines or sections:
+                sections.append((cur_heading, '\n'.join(cur_lines).strip()))
+            cur_heading = m.group(2).strip()
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    if cur_lines or not sections:
+        sections.append((cur_heading, '\n'.join(cur_lines).strip()))
+    return sections
+
+
+def _filter_by_section(content, pattern, max_chars):
+    sections = _split_markdown_sections(content)
+    try:
+        rx = re.compile(pattern, re.I)
+    except re.error:
+        rx = re.compile(re.escape(pattern), re.I)
+    matched = [body for heading, body in sections if rx.search(heading) and body]
+    if not matched:
+        headings = ['- ' + h for h, _ in sections if h and h != 'Preamble']
+        outline = '\n'.join(headings[:40]) if headings else '(no markdown headings found)'
+        msg = (
+            "No sections matched pattern '%s'. Available headings:\n%s\n\n"
+            'Re-run with `--section "<heading>"` or `--query "<keywords>"`.'
+            % (pattern, outline)
+        )
+        return msg[:max_chars], False, len(content)
+    joined = '\n\n'.join(matched)
+    truncated = len(joined) > max_chars
+    return joined[:max_chars], truncated, len(joined)
+
+
+def _filter_by_query(content, query, max_chars):
+    kws = [w.lower() for w in re.findall(r'[A-Za-z0-9_.-]+', str(query or '')) if len(w) >= 2]
+    if not kws:
+        s = str(query or '').strip().lower()
+        kws = [s] if s else []
+    if not kws:
+        return content[:max_chars], len(content) > max_chars, len(content)
+
+    sections = _split_markdown_sections(content)
+    passages = []
+    idx = 0
+    for heading, body in sections:
+        blocks = [b.strip() for b in re.split(r'\n\s*\n', body) if b.strip()]
+        buf = ''
+        for blk in blocks:
+            cand = (buf + '\n\n' + blk).strip() if buf else blk
+            if len(cand) <= 1100:
+                buf = cand
+                continue
+            if buf:
+                passages.append((idx, heading, buf))
+                idx += 1
+            if len(blk) <= 1200:
+                buf = blk
+            else:
+                for pos in range(0, len(blk), 1000):
+                    passages.append((idx, heading, blk[pos:pos + 1100]))
+                    idx += 1
+                buf = ''
+        if buf:
+            passages.append((idx, heading, buf))
+            idx += 1
+
+    scored = []
+    for p_idx, heading, chunk in passages:
+        low = (heading + '\n' + chunk).lower()
+        distinct = sum(1 for kw in kws if kw in low)
+        if distinct > 0:
+            total_hits = sum(low.count(kw) for kw in kws)
+            scored.append((distinct, total_hits, p_idx, heading, chunk))
+
+    if not scored:
+        headings = ['- ' + h for h, _ in sections if h and h != 'Preamble']
+        outline = '\n'.join(headings[:25]) if headings else '(none)'
+        head_budget = max(300, max_chars - len(outline) - 200)
+        msg = (
+            "No passages matched keywords '%s'.\nAvailable headings:\n%s\n\nHead excerpt:\n%s"
+            % (query, outline, content[:head_budget])
+        )
+        return msg[:max_chars], len(content) > max_chars, len(content)
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    chosen = []
+    used = 0
+    for _, _, p_idx, heading, chunk in scored:
+        block = '[Section: %s]\n%s' % (heading, chunk)
+        need = len(block) + (6 if chosen else 0)
+        if chosen and used + need > max_chars:
+            if used >= max_chars * 0.65:
+                break
+            continue
+        chosen.append((p_idx, block[:max_chars]))
+        used += need
+        if used >= max_chars:
+            break
+
+    chosen.sort(key=lambda item: item[0])
+    rendered = '\n\n---\n\n'.join(item[1] for item in chosen)
+    return rendered[:max_chars], len(rendered) > max_chars or len(chosen) < len(scored), len(content)
+
+
+def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars=8000):
+    pid = normalize_paper_id(paper_id_or_url)
+    max_chars = max(500, min(32000, int(max_chars)))
+    resolved_mode = mode
+    if mode == 'auto':
+        resolved_mode = 'full' if (section or query) else 'overview'
+
+    attempts = {
+        'overview': (_fetch_overview, _fetch_full, _fetch_abstract),
+        'full': (_fetch_full, _fetch_overview, _fetch_abstract),
+        'abstract': (_fetch_abstract,),
+    }[resolved_mode]
+
+    content = None
+    source = None
+    errors = []
+    for fetcher in attempts:
+        body, src, errs = fetcher(pid)
+        errors.extend(errs)
+        if body:
+            content = body
+            source = src
+            break
+    if not content:
+        raise RuntimeError('Failed to fetch paper %s: %s' % (pid, '; '.join(errors)))
+
+    if section:
+        excerpt, truncated, full_chars = _filter_by_section(content, section, max_chars)
+    elif query:
+        excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars)
+    else:
+        full_chars = len(content)
+        truncated = full_chars > max_chars
+        excerpt = content[:max_chars]
+
+    return {
+        'paper_id': pid,
+        'source': source,
+        'mode_requested': mode,
+        'total_chars': full_chars,
+        'truncated': truncated,
+        'alphaxiv_url': 'https://www.alphaxiv.org/abs/' + bare_paper_id(pid),
+        'arxiv_url': 'https://arxiv.org/abs/' + pid,
+        'content': excerpt,
+        'errors': errors,
+    }
+
+
+def format_search_markdown(data, heading_label='Paper Search Results'):
+    header_ref = data.get('query') or data.get('paper_id') or ''
+    lines = ['## %s (%s; backend=%s)' % (heading_label, header_ref, data.get('backend', 'unknown')), '']
+    for idx, r in enumerate(data.get('results') or [], 1):
+        authors = r.get('authors') or []
+        author_str = ', '.join(authors[:4]) + (' et al.' if len(authors) > 4 else '')
+        meta = [x for x in (r.get('date'), author_str or 'authors unknown',
+                            ('cites=%d' % r['citations']) if isinstance(r.get('citations'), int) else '') if x]
+        lines.append('### %d. [%s] %s' % (idx, r['paper_id'], r['title']))
+        lines.append('- Meta: ' + ' | '.join(meta))
+        lines.append('- URLs: %s | %s' % (r['alphaxiv_url'], r['arxiv_url']))
+        if r.get('github_url'):
+            lines.append('- Code: ' + r['github_url'])
+        if r.get('topics'):
+            lines.append('- Topics: ' + ', '.join(r['topics']))
+        ab = r.get('abstract') or r.get('summary_snippet') or ''
+        if ab:
+            if len(ab) > 450:
+                ab = ab[:447].rstrip() + '...'
+            lines.append('- Abstract: ' + ab)
+        lines.append('')
+    lines.append('> ' + CONSTRUCTIVE_FOOTER)
+    return '\n'.join(lines).strip() + '\n'
+
+
+def format_read_markdown(data):
+    lines = [
+        '<!-- paper_id=%s source=%s total_chars=%d truncated=%s -->' % (
+            data['paper_id'], data['source'], data['total_chars'], str(data['truncated']).lower(),
+        ),
+        'Source: %s | %s (fetched via %s, %d/%d chars)' % (
+            data['alphaxiv_url'], data['arxiv_url'], data['source'], len(data['content']), data['total_chars'],
+        ),
+        '',
+        data['content'],
+    ]
+    if data['truncated']:
+        lines.extend([
+            '',
+            '> [Truncated from %d chars. To inspect specific mechanisms cleanly, re-run with '
+            '`--section "Method|Loss|Algorithm"` or `--query "<keywords>"`.]' % data['total_chars'],
+        ])
+    lines.extend(['', '> ' + CONSTRUCTIVE_FOOTER])
+    return '\n'.join(lines).strip() + '\n'
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command')
+
+    p_search = sub.add_parser('search', help='Search arXiv/alphaXiv papers by query')
+    p_search.add_argument('query', help='Search keywords or bottleneck description')
+    p_search.add_argument('--limit', type=int, default=5)
+    p_search.add_argument('--backend', choices=('auto', 'alphaxiv', 'arxiv'), default='auto')
+    p_search.add_argument('--json', action='store_true')
+    p_search.add_argument('--save', help='Optional file path to save output atomically (e.g. literature/search.md)')
+
+    p_read = sub.add_parser('read', help='Read overview, full sections, or abstract of a paper')
+    p_read.add_argument('paper', help='arXiv ID, alphaXiv URL, or arXiv URL')
+    p_read.add_argument('--mode', choices=('auto', 'overview', 'full', 'abstract'), default='auto')
+    p_read.add_argument('--section', help='Case-insensitive regex matching markdown section headings')
+    p_read.add_argument('--query', help='Keywords to extract most relevant passages from full text')
+    p_read.add_argument('--max-chars', type=int, default=8000)
+    p_read.add_argument('--json', action='store_true')
+    p_read.add_argument('--save', help='Optional file path to save output atomically (e.g. literature/2609.16567.md)')
+
+    p_sim = sub.add_parser('similar', help='Find similar mechanism papers via alphaXiv')
+    p_sim.add_argument('paper', help='arXiv ID or URL')
+    p_sim.add_argument('--limit', type=int, default=5)
+    p_sim.add_argument('--json', action='store_true')
+    p_sim.add_argument('--save', help='Optional file path to save output atomically')
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 64
+
+    try:
+        if args.command == 'search':
+            res = search_papers(args.query, limit=args.limit, backend=args.backend)
+            rendered = json.dumps(res, ensure_ascii=False, indent=2) + '\n' if args.json else format_search_markdown(res)
+        elif args.command == 'read':
+            res = read_paper(args.paper, mode=args.mode, section=args.section,
+                             query=args.query, max_chars=args.max_chars)
+            rendered = json.dumps(res, ensure_ascii=False, indent=2) + '\n' if args.json else format_read_markdown(res)
+        elif args.command == 'similar':
+            res = similar_papers(args.paper, limit=args.limit)
+            rendered = (json.dumps(res, ensure_ascii=False, indent=2) + '\n' if args.json
+                        else format_search_markdown(res, heading_label='Similar Mechanism Papers'))
+        else:
+            parser.print_help()
+            return 64
+    except Exception as exc:
+        print('paper-search error: %s' % exc, file=sys.stderr)
+        return 1
+
+    if getattr(args, 'save', None):
+        _atomic_write_text(args.save, rendered)
+        print('SAVED=' + str(args.save))
+    sys.stdout.write(rendered)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

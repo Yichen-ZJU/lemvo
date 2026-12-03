@@ -611,7 +611,8 @@ def doctor(controller, invoked=''):
     report['sha256'] = hashlib.sha256(current.read_bytes()).hexdigest()
     bundle=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
-            'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py','native-event-owner.py')
+            'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
+            'native-event-owner.py','paper-search.py','research-strategy.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())

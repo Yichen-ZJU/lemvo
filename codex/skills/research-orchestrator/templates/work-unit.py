@@ -297,7 +297,7 @@ def skill_paths(kind):
     name = str(kind or '').lower()
     if any(x in name for x in ('idea', 'ideat', 'brainstorm', '构思')):
         return ['brainstorming-research-ideas/SKILL.md', 'creative-thinking-for-research/SKILL.md',
-                'shared-references/neighbor-to-method.md']
+                'shared-references/grounded-ideation.md', 'shared-references/neighbor-to-method.md']
     if any(x in name for x in ('writ', 'paper', '写作')):
         return ['paper-writing/SKILL.md', 'paper-narrative/SKILL.md']
     if any(x in name for x in ('implement', 'experiment', 'develop', 'train', '实验', '实现')):
@@ -306,6 +306,7 @@ def skill_paths(kind):
         return ['research-orchestrator/references/macro-strategy.md',
                 'brainstorming-research-ideas/SKILL.md',
                 'idea-evaluator/references/paradigm-shift-probe.md',
+                'shared-references/grounded-ideation.md',
                 'shared-references/neighbor-to-method.md']
     if any(x in name for x in ('literature', 'research', '调研')):
         return ['research-orchestrator/SKILL.md']
@@ -573,9 +574,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
             'Stop T0/T1 parameter or weight tweaks on saturated families. '
             'First inspect 20-50 concrete failure cases and record a Failure Taxonomy '
-            '(research-strategy.py record-failure-taxonomy), then propose or incubate an '
-            'orthogonal T2/T3 mechanism/paradigm candidate (portfolio-set --slot explore) '
-            'or formally close saturated families and pivot.'
+            '(research-strategy.py record-failure-taxonomy), optionally borrow reusable '
+            'mechanisms from 2-4 papers targeting that bottleneck (paper-search.py / '
+            'grounded-ideation.md; construction material only, never a novelty veto), then '
+            'propose or incubate an orthogonal T2/T3 mechanism/paradigm candidate '
+            '(portfolio-set --slot explore) or formally close saturated families and pivot.'
         )
         if p['mode'] != 'resume':
             action, reason = 'fresh', 'macro-review-plateau'
@@ -584,6 +587,16 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', 'logs/experiments.jsonl', 'results.tsv'):
         if extra_name not in candidate_files and Path(extra_name).is_file():
             candidate_files.append(extra_name)
+    lit_dir = Path('literature')
+    if lit_dir.is_dir():
+        lit_notes = sorted(
+            [lp for lp in lit_dir.glob('*.md') if lp.is_file()],
+            key=lambda lp: (-lp.stat().st_mtime, lp.as_posix()),
+        )[:2]
+        for lp in lit_notes:
+            rel_lp = lp.as_posix()
+            if rel_lp not in candidate_files:
+                candidate_files.append(rel_lp)
     files = []
     for name in candidate_files:
         f = file_record(name, p['file_excerpt_chars'])
@@ -594,6 +607,17 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     rel_skills = list(skill_paths(kind))
     if (macro_review_advisory or macro_review_harvest_gate) and 'research-orchestrator/references/macro-strategy.md' not in rel_skills:
         rel_skills.append('research-orchestrator/references/macro-strategy.md')
+    kind_low = str(kind or '').lower()
+    literature_trigger = bool(
+        macro_review_active
+        or macro_review_harvest_gate
+        or macro_review_advisory
+        or any(x in kind_low for x in ('macro', 'paradigm', 'idea', 'ideat', 'brainstorm', 'literature', '构思', '调研'))
+    )
+    if literature_trigger:
+        for extra_sk in ('shared-references/grounded-ideation.md', 'shared-references/neighbor-to-method.md'):
+            if extra_sk not in rel_skills:
+                rel_skills.append(extra_sk)
     task = {'schema': 'lemvo-work-unit', 'schema_version': VERSION,
             'turn_id': td.name, 'kind': str(kind), 'objective': objective,
             'objective_source': origin, 'phase': phase, 'method_branch': branch,
@@ -641,6 +665,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_harvest_gate': macro_review_harvest_gate,
             'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
+            'literature_inspiration_surfaced': literature_trigger,
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
@@ -723,6 +748,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 )
             )
         parts.append(smod.render_ledger_text(strategy))
+    if literature_trigger:
+        paper_tool = Path(__file__).resolve().with_name('paper-search.py')
+        tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
+        parts.append(
+            'CONSTRUCTIVE LITERATURE INSPIRATION (mechanism borrowing ONLY — NO post-breakthrough check, NO novelty-veto):\n'
+            '- When diagnosing a bottleneck, designing a T2/T3 explore candidate, or needing external mechanism ideas, retrieve 2-4 relevant papers per bottleneck.\n'
+            '- Use alphaxiv/arxiv MCP if attached; in headless/isolated Bash sessions (e.g. wrapper --allowedTools Bash), run the zero-key CLI directly:\n'
+            '  * Search: `%s search "<bottleneck keywords>" --limit 5`\n'
+            '  * Read overview or method section: `%s read <arxiv_id_or_url> --mode overview` or `--mode full --section "Method|Loss|Algorithm" --query "<keywords>" --save literature/<slug>.md`\n'
+            '  * Similar mechanism neighbors: `%s similar <arxiv_id_or_url> --limit 5`\n'
+            '- Extract reusable operators (`source_refs`, `transfer_map`, `concrete_change`) per grounded-ideation.md & neighbor-to-method.md.\n'
+            '- Never run a post-breakthrough novelty check or discard an effective/improving mechanism merely because partial overlap exists in the literature.'
+            % (tool_cmd, tool_cmd, tool_cmd)
+        )
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         parts.append('NEW CURRENT GUIDANCE: the preserved input below takes priority over the suggested objective/previous next_task. '
                      'Apply it to current work without reviving superseded tasks or inventing extra resource permission.')

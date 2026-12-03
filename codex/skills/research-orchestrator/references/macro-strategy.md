@@ -41,7 +41,14 @@
      --summary "主失败模式集中在..." \
      --modes-json '[{"mode":"representation_bleed","count":18,"fraction":0.45}]'
    ```
-3. 针对占比最大的根本瓶颈，设计正交于饱和家族的 **`T2` 或 `T3` 候选方案**；若当前方向所有根本路径均已被证据封顶，再正式形成家族级退役结论。
+3. **瓶颈驱动的建设性文献借鉴（按需，仅借机制、不做查新否决）**：带着头号失败根因定向检索 **2–4 篇**相关论文，提取可迁移的训练目标、表示解耦或推理机制，写入 `literature/` 与 `transfer_map`（细则见 `shared-references/grounded-ideation.md` 与 `shared-references/neighbor-to-method.md`）。优先用已挂载的 `alphaxiv`/`arxiv` MCP；在无头/隔离 wrapper 会话（仅开放 `Bash`）中可直接调用零密钥脚本：
+   ```bash
+   python3 <templates>/paper-search.py search "<bottleneck keywords>" --limit 5
+   python3 <templates>/paper-search.py read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --query "<keywords>" --save literature/<slug>.md
+   python3 <templates>/paper-search.py similar <arxiv_id> --limit 5
+   ```
+   **硬红线**：文献仅用于借鉴思想与机制构造，**不做突破后查新，不得因局部相似或重叠而否定有效路线**。
+4. 针对占比最大的根本瓶颈，结合上述借鉴机制设计正交于饱和家族的 **`T2` 或 `T3` 候选方案**；若当前方向所有根本路径均已被证据封顶，再正式形成家族级退役结论。
 
 ## 5. 双槽组合探索、成长期保护与家族级关闭边界
 
