@@ -36,6 +36,8 @@ DEFAULT_POLICY = {
     'macro_review_mode': 'advisory',
     'incubation_budget': 3,
     'family_saturation_runs': 4,
+    'max_consecutive_toy_runs': 6,
+    'allow_synthetic_campaign': False,
     'noise_band': None,
     'direction': 'maximize',
 }
@@ -92,10 +94,28 @@ _T1_BOUNDARY_RE = re.compile(
     r'(?:^|[^a-z0-9])(x2|x3|l00|l01|l03|l10)(?:$|[^a-z0-9])'
 )
 _T2_KEYWORDS = (
-    'new_mechanism', 'counterfactual_gen', 'synthetic', 'verifier', 'search',
+    'new_mechanism', 'counterfactual_gen', 'verifier', 'search',
     'rerank', 'distill', 'dpo', 'grpo', 'escalate', 'incubate', 'bleedrank',
     'selective_logprob', 'selective_v2',
 )
+_SYNTHETIC_TOY_RE = re.compile(
+    r'(?:^|[^a-z0-9])(synthetic(?!_cf)|toy|grid\d+|red[-_ ]?circle|paired[-_]scenes|fake[-_]?policy|mock[-_](?:model|data|eval|policy))(?:$|[^a-z0-9])'
+)
+_FROZEN_PROBE_RE = re.compile(
+    r'(cached[-_](?:spatial[-_]|prefix[-_]|branch[-_])?(?:readout|replay)|frozen[-_](?:feature[-_]|parent[-_])?(?:readout|legend|probe)|linear[-_]probe|program[-_]readout[-_]cv)'
+)
+_MICRO_SPLIT_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:dev|val|test|train|pilot|limit|first|last)(?:8|12|16|20|24|32|48|64)(?:$|[^a-z0-9])'
+)
+_FIDELITY_CFG_STR_KEYS = (
+    'kind', 'mode', 'data', 'dataset', 'train', 'dev', 'val', 'test', 'split',
+    'manifest', 'train_layout', 'eval_layout', 'benchmark', 'eval_contract',
+)
+_MICRO_SAMPLE_KEYS = (
+    'n', 'limit', 'n_eval', 'eval_limit', 'dev_limit', 'n_per_split',
+    'n_scenes', 'n_questions', 'n_samples', 'n_train', 'train_limit',
+)
+_MICRO_STEP_KEYS = ('updates', 'max_steps', 'train_steps', 'optimizer_steps')
 
 
 def now_utc():
@@ -283,6 +303,16 @@ def _state_strategy_hints(root):
                     hints['family_saturation_runs'] = max(1, int(v))
                 except ValueError:
                     pass
+            elif k == 'max_consecutive_toy_runs' and in_strategy:
+                try:
+                    hints['max_consecutive_toy_runs'] = max(1, int(v))
+                except ValueError:
+                    pass
+            elif k == 'allow_synthetic_campaign' and in_strategy:
+                try:
+                    hints['allow_synthetic_campaign'] = _parse_bool(v)
+                except ValueError:
+                    pass
         if declared:
             hints['declared_metrics'] = declared
             hints.setdefault('primary_metric', declared[0])
@@ -303,10 +333,12 @@ def load_policy(root=Path('.')):
     if isinstance(file_pol, dict):
         if isinstance(file_pol.get('enabled'), bool):
             pol['enabled'] = file_pol['enabled']
-        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1)):
+        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('max_consecutive_toy_runs', 1)):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
                 pol[int_key] = v
+        if isinstance(file_pol.get('allow_synthetic_campaign'), bool):
+            pol['allow_synthetic_campaign'] = file_pol['allow_synthetic_campaign']
         nb = _to_float(file_pol.get('noise_band'))
         if nb is not None and nb >= 0:
             pol['noise_band'] = nb
@@ -331,6 +363,20 @@ def load_policy(root=Path('.')):
     env_mode = _normalize_review_mode(os.environ.get('LEMVO_MACRO_REVIEW_MODE'))
     if env_mode:
         pol['macro_review_mode'] = env_mode
+    env_toy = os.environ.get('LEMVO_MAX_CONSECUTIVE_TOY_RUNS')
+    if env_toy is not None and env_toy.strip() != '':
+        try:
+            nt = int(env_toy.strip())
+            if nt >= 1:
+                pol['max_consecutive_toy_runs'] = nt
+        except ValueError:
+            pass
+    env_synth = os.environ.get('LEMVO_ALLOW_SYNTHETIC_CAMPAIGN')
+    if env_synth is not None and env_synth.strip() != '':
+        try:
+            pol['allow_synthetic_campaign'] = _parse_bool(env_synth)
+        except ValueError:
+            pass
     pol['_explicit_direction'] = explicit_direction
     return pol
 
@@ -589,19 +635,48 @@ def _consolidate_records(records):
     consolidated = [r for r in out if r is not None]
     jsonl_ids = set()
     jsonl_rids = set()
+    jsonl_by_tok = {}
     for r in consolidated:
         if 'experiments.jsonl' in str(r.get('_source', '')):
             eid = _exp_identifier(r)
             if eid != 'unnamed':
                 jsonl_ids.add(eid)
+                if len(eid) >= 12:
+                    jsonl_by_tok.setdefault(eid, []).append(r)
             if r.get('run_id'):
-                jsonl_rids.add(str(r['run_id']))
+                rid_s = str(r['run_id'])
+                jsonl_rids.add(rid_s)
+                if len(rid_s) >= 12:
+                    jsonl_by_tok.setdefault(rid_s, []).append(r)
+    long_toks = sorted(jsonl_by_tok.keys(), key=len, reverse=True)
     final = []
     for r in consolidated:
         if r.get('_source') == 'results.tsv':
             eid = _exp_identifier(r)
             rid = str(r.get('run_id') or '')
             if (eid != 'unnamed' and eid in jsonl_ids) or (rid and rid in jsonl_rids):
+                continue
+            desc = str(r.get('detail') or r.get('description') or '')
+            matched_mirror = False
+            if desc and long_toks:
+                tsv_ts = str(r.get('timestamp') or '').strip()
+                tsv_m = _extract_metric(r)
+                for tok in long_toks:
+                    if tok not in desc:
+                        continue
+                    if not re.search(r'(?:^|[^A-Za-z0-9_])' + re.escape(tok) + r'(?:$|[^A-Za-z0-9_])', desc):
+                        continue
+                    for jrec in jsonl_by_tok[tok]:
+                        jts = str(jrec.get('recorded_utc') or jrec.get('timestamp') or '').strip()
+                        jm = _extract_metric(jrec)
+                        if (tsv_ts and jts and tsv_ts == jts) or (
+                            tsv_m is not None and jm is not None and abs(tsv_m - jm) <= 1e-5
+                        ):
+                            matched_mirror = True
+                            break
+                    if matched_mirror:
+                        break
+            if matched_mirror:
                 continue
         final.append(r)
     return final
@@ -836,6 +911,72 @@ def _is_rejected_or_invalid_baseline(record):
     return False
 
 
+def _collect_str_tokens(val, out_list):
+    if isinstance(val, str):
+        if val.strip():
+            out_list.append(val.strip().lower())
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                out_list.append(item.strip().lower())
+    elif isinstance(val, dict):
+        for sub in val.values():
+            if isinstance(sub, str) and sub.strip():
+                out_list.append(sub.strip().lower())
+
+
+def classify_fidelity(record):
+    """Classify whether a record uses synthetic/toy/frozen-probe/micro-scale setup vs standard/real benchmark."""
+    ident = _exp_identifier(record).lower()
+    res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    cfg = record.get('config') if isinstance(record.get('config'), dict) else (
+        record.get('params') if isinstance(record.get('params'), dict) else {}
+    )
+    tokens = []
+    for raw_v in (
+        ident,
+        record.get('split'),
+        res_d.get('split'),
+        record.get('eval_contract'),
+        record.get('eval_contract_ref'),
+        res_d.get('eval_contract'),
+        record.get('metric_name'),
+    ):
+        if isinstance(raw_v, str) and raw_v.strip():
+            tokens.append(raw_v.strip().lower())
+    for k in _FIDELITY_CFG_STR_KEYS:
+        if k in cfg:
+            _collect_str_tokens(cfg.get(k), tokens)
+    meta_blob = ' '.join(tokens)
+
+    m_toy = _SYNTHETIC_TOY_RE.search(meta_blob)
+    if m_toy:
+        return 'toy_or_micro', 'synthetic_or_toy:' + m_toy.group(1)
+
+    m_probe = _FROZEN_PROBE_RE.search(meta_blob)
+    if m_probe:
+        return 'toy_or_micro', 'frozen_or_cached_probe:' + m_probe.group(1)
+
+    if _MICRO_SPLIT_RE.search(meta_blob):
+        return 'toy_or_micro', 'micro_split_tag'
+
+    for k in _MICRO_SAMPLE_KEYS:
+        for src_map in (cfg, record):
+            v = src_map.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                if 1 <= v <= 64:
+                    return 'toy_or_micro', 'micro_sample_cap:%s=%d' % (k, int(v))
+
+    for k in _MICRO_STEP_KEYS:
+        for src_map in (cfg, record):
+            v = src_map.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                if 1 <= v <= 10:
+                    return 'toy_or_micro', 'micro_step_cap:%s=%d' % (k, int(v))
+
+    return 'real_or_standard', 'unspecified_or_standard'
+
+
 def infer_tier(record):
     ident = _exp_identifier(record).lower()
     move = str(record.get('move') or '').strip().lower()
@@ -849,12 +990,26 @@ def infer_tier(record):
         if isinstance(v, str) and v.strip().upper() in VALID_TIERS:
             claimed = v.strip().upper()
             if claimed in ('T2', 'T3'):
+                out_upper = str(record.get('outcome') or record.get('verdict') or '').strip().upper()
+                cfg_raw = record.get('config') if isinstance(record.get('config'), dict) else (
+                    record.get('params') if isinstance(record.get('params'), dict) else {}
+                )
+                cfg_kind = str(cfg_raw.get('kind') or cfg_raw.get('mode') or '').strip().lower()
+                cfg_method = str(cfg_raw.get('method') or '').strip().lower()
+                probe_blob = ' '.join((ident, cfg_kind, cfg_method, str(record.get('metric_name') or '').lower()))
                 if (
                     move == 'baseline'
-                    or re.search(r'(?:^|[-_])(seed\d+|seedvar|seed_var|seed_match|replicate)(?:$|[-_])', ident)
+                    or out_upper in (
+                        'BASELINE', 'BASELINE_CONTROL', 'CONTROL',
+                        'BASELINE_CALIBRATED', 'EXPLORATORY_TRAIN_FOLD_MEMBER',
+                        'FIXED_FOLD_COMPLETED',
+                    )
+                    or re.search(r'(?:^|[-_])(seed\d+|seedvar|seed_var|seed_match|replicate|fold[1-9]\d*)(?:$|[-_])', ident)
                     or 'same-config replicate' in detail
                 ):
                     return 'T0', 'audited_from_' + claimed
+                if _FROZEN_PROBE_RE.search(probe_blob):
+                    return 'T1', 'audited_from_' + claimed
                 has_mech_kw = any(kw in ident or kw == move for kw in (_T2_KEYWORDS + _T3_KEYWORDS))
                 if not has_mech_kw and (
                     move in ('follow', 'reverse', 'simplify', 'sweep', 'soup', 'interp')
@@ -1175,6 +1330,10 @@ def analyze(root=Path('.')):
     unreadable_result_warnings = []
     tier_audit_warnings = []
     retracted_ids = []
+    fidelity_counts = {'real_or_standard': 0, 'toy_or_micro': 0}
+    consecutive_toy_runs = 0
+    toy_reasons_recent = []
+    eval_contracts_seen = []
     total_experiments = len(records)
     completed_experiments = 0
     retracted_experiments = 0
@@ -1300,6 +1459,16 @@ def analyze(root=Path('.')):
                 continue
             completed_experiments += 1
             finfo['completed_runs'] += 1
+            ec_label = str(rec.get('eval_contract') or res_dict.get('eval_contract') or rec.get('eval_contract_ref') or '').strip()
+            if ec_label and ec_label.lower() != 'default' and ec_label not in eval_contracts_seen:
+                eval_contracts_seen.append(ec_label)
+            fid_cls, fid_reason = classify_fidelity(rec)
+            fidelity_counts[fid_cls] = fidelity_counts.get(fid_cls, 0) + 1
+            if fid_cls == 'toy_or_micro':
+                consecutive_toy_runs += 1
+                toy_reasons_recent.append('%s(%s)' % (exp_id, fid_reason))
+            else:
+                consecutive_toy_runs = 0
 
             prev_fbest = finfo['best_metrics_by_name'].get(m_key)
             if prev_fbest is None:
@@ -1334,6 +1503,27 @@ def analyze(root=Path('.')):
                 anchor_exp_id=cur_exp,
                 anchor_family=cur_fam,
             )
+            slot_for_audit = explore_families.get(fam)
+            audit_inc_budget = int(slot_for_audit.get('incubation_budget') or pol['incubation_budget']) if slot_for_audit else pol['incubation_budget']
+            if (
+                not diag_smoke
+                and tier == 'T2'
+                and not bt
+                and finfo['breakthroughs'] == 0
+                and finfo['completed_runs'] > (audit_inc_budget + pol['family_saturation_runs'])
+            ):
+                tier_counts['T2'] = max(0, tier_counts['T2'] - 1)
+                tier = 'T1'
+                tier_counts['T1'] += 1
+                if 'T1' not in finfo['tiers']:
+                    finfo['tiers'].append('T1')
+                tier_audit_warnings.append({
+                    'exp_id': exp_id,
+                    'claimed_tier': 'T2',
+                    'audited_tier': 'T1',
+                    'family_id': fam,
+                    'reason': 'same_family_post_saturation_churn',
+                })
             finfo['recent_outcomes'].append({'bt': bt})
 
             if cur_anchor is None:
@@ -1419,6 +1609,7 @@ def analyze(root=Path('.')):
         finfo.pop('explicit_family_closed', None)
 
     enriched_portfolio = dict(portfolio)
+    saturated_explore_families = []
     if slots:
         enriched_slots = {}
         for sname, sdata in slots.items():
@@ -1431,6 +1622,9 @@ def analyze(root=Path('.')):
                 item['completed_runs'] = families[sfam]['completed_runs']
                 item['incubation_remaining'] = families[sfam]['incubation_remaining']
                 item['incubation_protected'] = (sname == 'explore' and fstatus == 'INCUBATING')
+                item['slot_saturated_warning'] = (sname == 'explore' and fstatus == 'SATURATED')
+                if item['slot_saturated_warning']:
+                    saturated_explore_families.append(sfam)
             enriched_slots[sname] = item
         enriched_portfolio['slots'] = enriched_slots
 
@@ -1447,6 +1641,17 @@ def analyze(root=Path('.')):
         pol['enabled']
         and thr > 0
         and streak_since_last_review >= thr
+    )
+    max_toy = max(1, int(pol.get('max_consecutive_toy_runs') or 6))
+    allow_synth = bool(pol.get('allow_synthetic_campaign'))
+    raw_last_toy_gate = int(state.get('last_sandbox_gate_toy_count') or 0)
+    last_sandbox_gate_toy_count = 0 if consecutive_toy_runs < raw_last_toy_gate else raw_last_toy_gate
+    sandbox_retention_detected = bool(
+        pol['enabled'] and not allow_synth and consecutive_toy_runs >= max_toy
+    )
+    sandbox_graduation_armed = bool(
+        sandbox_retention_detected
+        and (last_sandbox_gate_toy_count <= 0 or consecutive_toy_runs >= last_sandbox_gate_toy_count + 2)
     )
 
     return {
@@ -1476,6 +1681,16 @@ def analyze(root=Path('.')):
         'latest_failure_taxonomy': taxonomies[-1] if taxonomies else None,
         'last_macro_review_exp_count': last_mr_count,
         'macro_review_armed': armed,
+        'fidelity_counts': fidelity_counts,
+        'consecutive_toy_runs': consecutive_toy_runs,
+        'max_consecutive_toy_runs': max_toy,
+        'allow_synthetic_campaign': allow_synth,
+        'toy_reasons_recent': toy_reasons_recent[-5:],
+        'distinct_eval_contracts_count': len(eval_contracts_seen),
+        'saturated_explore_families': saturated_explore_families,
+        'last_sandbox_gate_toy_count': last_sandbox_gate_toy_count,
+        'sandbox_retention_detected': sandbox_retention_detected,
+        'sandbox_graduation_armed': sandbox_graduation_armed,
     }
 
 
@@ -1512,6 +1727,21 @@ def render_ledger_text(snapshot, max_lines=32):
                 f['family_id'], f['completed_runs'], f['runs'],
                 ','.join(f.get('tiers') or ['?']), bm, f.get('breakthroughs', 0), f.get('status'), extra
             ))
+    fid = snapshot.get('fidelity_counts') or {}
+    if fid.get('toy_or_micro', 0) > 0:
+        recent_toy = ', '.join((snapshot.get('toy_reasons_recent') or [])[-3:])
+        recent_note = (' | recent=' + recent_toy) if recent_toy else ''
+        lines.append('- Fidelity & scale audit: real_scale=%d toy_or_micro=%d | consecutive_toy_streak=%d/%d | sandbox_graduation_armed=%s%s' % (
+            fid.get('real_or_standard', 0),
+            fid.get('toy_or_micro', 0),
+            snapshot.get('consecutive_toy_runs', 0),
+            snapshot.get('max_consecutive_toy_runs', 6),
+            'YES' if snapshot.get('sandbox_graduation_armed') else 'no',
+            recent_note,
+        ))
+    ec_count = int(snapshot.get('distinct_eval_contracts_count') or 0)
+    if ec_count >= 4:
+        lines.append('- Eval-contract fragmentation warning: distinct_eval_contracts=%d (lock a fixed real-benchmark contract instead of rotating synthetic contracts)' % ec_count)
     slots = (snapshot.get('portfolio') or {}).get('slots') or {}
     if slots:
         slot_strs = []
@@ -1520,7 +1750,8 @@ def render_ledger_text(snapshot, max_lines=32):
             if isinstance(s, dict) and (s.get('family') or s.get('family_id')):
                 fam_lbl = s.get('family') or s.get('family_id')
                 prot = ' [INCUBATION_PROTECTED]' if s.get('incubation_protected') else ''
-                slot_strs.append('%s=%s(%s)%s' % (sname, fam_lbl, s.get('tier', '?'), prot))
+                sat_warn = ' [SATURATED_EXPLORE_SLOT: close or replace!]' if s.get('slot_saturated_warning') else ''
+                slot_strs.append('%s=%s(%s)%s%s' % (sname, fam_lbl, s.get('tier', '?'), prot, sat_warn))
         if slot_strs:
             lines.append('- Portfolio slots: ' + '; '.join(slot_strs))
     dups = snapshot.get('duplicate_warnings') or []
@@ -1549,9 +1780,20 @@ def render_ledger_text(snapshot, max_lines=32):
     return '\n'.join(lines)
 
 
-def mark_macro_review(root, turn_id, exp_count=None):
+def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, toy_count=None):
     root = Path(root)
     snap = analyze(root)
+    old_state = load_json(root / STRATEGY_STATE, {})
+    if not isinstance(old_state, dict):
+        old_state = {}
+    prev_toy = int(old_state.get('last_sandbox_gate_toy_count') or 0)
+    cur_toy = int(snap.get('consecutive_toy_runs') or 0)
+    if cur_toy == 0:
+        saved_toy_gate = 0
+    elif sandbox_gate_fired:
+        saved_toy_gate = int(toy_count) if toy_count is not None else cur_toy
+    else:
+        saved_toy_gate = 0 if cur_toy < prev_toy else prev_toy
     count = int(exp_count) if exp_count is not None else snap['completed_experiments']
     doc = {
         'schema': 'lemvo-strategy-state',
@@ -1560,6 +1802,8 @@ def mark_macro_review(root, turn_id, exp_count=None):
         'last_macro_review_turn_id': str(turn_id),
         'incremental_streak': snap['incremental_streak'],
         'streak_since_last_review': max(0, snap['completed_experiments'] - count),
+        'last_sandbox_gate_toy_count': saved_toy_gate,
+        'consecutive_toy_runs': cur_toy,
         'macro_review_armed': False,
         'macro_review_mode': snap.get('macro_review_mode', 'advisory'),
         'tier_counts': snap['tier_counts'],
@@ -1735,6 +1979,8 @@ def main(argv=None):
     p.add_argument('--root', default='.')
     p.add_argument('--turn-id', required=True)
     p.add_argument('--exp-count', type=int)
+    p.add_argument('--sandbox-gate-fired', action='store_true')
+    p.add_argument('--toy-count', type=int)
 
     a = parser.parse_args(argv)
     if a.command == 'analyze':
@@ -1753,7 +1999,11 @@ def main(argv=None):
     if a.command == 'record-failure-taxonomy':
         return cmd_record_taxonomy(a)
     if a.command == 'mark-macro-review':
-        doc = mark_macro_review(a.root, a.turn_id, a.exp_count)
+        doc = mark_macro_review(
+            a.root, a.turn_id, a.exp_count,
+            sandbox_gate_fired=bool(a.sandbox_gate_fired),
+            toy_count=a.toy_count,
+        )
         print(json.dumps(doc, ensure_ascii=False))
         return 0
     parser.print_help()

@@ -552,36 +552,67 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     )
     thr_val = max(1, int((strategy or {}).get('macro_review_threshold') or 5))
     streak_rev = int((strategy or {}).get('streak_since_last_review') or 0)
+    total_streak = int((strategy or {}).get('incremental_streak') or 0)
     has_sat_non_t0 = any(
         isinstance(fd, dict) and fd.get('status') == 'SATURATED'
         and any(t in ('T1', 'T2', 'T3') for t in (fd.get('tiers') or ()))
         for fd in ((strategy or {}).get('families') or {}).values()
     )
-    auto_escalated = bool(
-        plateau_ready and strategy_mode != 'gate'
-        and has_sat_non_t0 and streak_rev >= max(8, 2 * thr_val)
+    has_non_t0_runs = any(
+        int(((strategy or {}).get('tier_counts') or {}).get(t) or 0) > 0
+        for t in ('T1', 'T2', 'T3')
     )
+    sandbox_grad_ready = bool(
+        strategy
+        and strategy.get('sandbox_graduation_armed') is True
+        and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
+        and not active_job_running
+    )
+    plateau_auto_escalated = bool(
+        plateau_ready and strategy_mode != 'gate' and (
+            (has_sat_non_t0 and (streak_rev >= max(8, 2 * thr_val) or total_streak >= max(8, 2 * thr_val)))
+            or (has_non_t0_runs and total_streak >= max(12, 3 * thr_val))
+        )
+    )
+    auto_escalated = bool(plateau_auto_escalated or sandbox_grad_ready)
     effective_strategy_mode = 'gate' if (strategy_mode == 'gate' or auto_escalated) else strategy_mode
-    macro_review_active = bool(plateau_ready and effective_strategy_mode == 'gate' and not has_pending_receipts)
-    macro_review_harvest_gate = bool(plateau_ready and effective_strategy_mode == 'gate' and has_pending_receipts)
+    gate_ready = bool(plateau_ready or sandbox_grad_ready)
+    macro_review_active = bool(gate_ready and effective_strategy_mode == 'gate' and not has_pending_receipts)
+    macro_review_harvest_gate = bool(gate_ready and effective_strategy_mode == 'gate' and has_pending_receipts)
     macro_review_advisory = bool(plateau_ready and effective_strategy_mode != 'gate')
+    sandbox_graduation_triggered = bool(sandbox_grad_ready and not has_pending_receipts)
     deferred_objective = None
     if macro_review_active:
         deferred_objective = objective
         kind = 'macro_review'
-        origin = 'runtime-macro-review-gate'
-        objective = (
-            'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
-            'Stop T0/T1 parameter or weight tweaks on saturated families. '
-            'First inspect 20-50 concrete failure cases and record a Failure Taxonomy '
-            '(research-strategy.py record-failure-taxonomy), optionally borrow reusable '
-            'mechanisms from 2-4 papers targeting that bottleneck (paper-search.py / '
-            'grounded-ideation.md; construction material only, never a novelty veto), then '
-            'propose or incubate an orthogonal T2/T3 mechanism/paradigm candidate '
-            '(portfolio-set --slot explore) or formally close saturated families and pivot.'
-        )
-        if p['mode'] != 'resume':
-            action, reason = 'fresh', 'macro-review-plateau'
+        if sandbox_graduation_triggered:
+            origin = 'runtime-sandbox-graduation-gate'
+            objective = (
+                'SANDBOX_GRADUATION_GATE (toy/synthetic/micro-scale retention break): '
+                'Immediately STOP synthetic puzzles (grid*, toy shapes, paired-scenes), '
+                'cached/frozen linear or readout probes, micro-subsets (n<=64), micro-step '
+                'runs (<=10 updates), eval_contract renaming on synthetic seeds, and standalone '
+                'CPU-only FakePolicy/mock turns. Graduate your strongest T2/T3 mechanism '
+                'directly onto REAL local datasets, pretrained models, and standard real '
+                'benchmarks named in CHARTER.md/workspace on GPU, keeping a fixed real-benchmark eval_contract.'
+            )
+            if p['mode'] != 'resume':
+                action, reason = 'fresh', 'sandbox-graduation-gate'
+        else:
+            origin = 'runtime-macro-review-gate'
+            objective = (
+                'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
+                'Stop T0/T1 parameter, weight, or cached-readout tweaks on saturated families. '
+                'First inspect 20-50 concrete failure cases on REAL target-domain/benchmark examples '
+                '(never synthetic toy puzzles unless synthetic is the explicit project charter) '
+                'and record a Failure Taxonomy (research-strategy.py record-failure-taxonomy), '
+                'optionally borrow reusable mechanisms from 2-4 papers targeting that bottleneck '
+                '(paper-search.py / grounded-ideation.md; construction material only, never a novelty veto), '
+                'then propose or incubate an orthogonal real-scale T2/T3 mechanism/paradigm candidate '
+                '(portfolio-set --slot explore) or formally close saturated families and pivot.'
+            )
+            if p['mode'] != 'resume':
+                action, reason = 'fresh', 'macro-review-plateau'
     candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                        'research-log.md', 'prompt.txt']
     for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', 'logs/experiments.jsonl', 'results.tsv'):
@@ -648,6 +679,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_harvest_gate': macro_review_harvest_gate,
             'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
+            'sandbox_graduation_triggered': sandbox_graduation_triggered,
+            'sandbox_retention_detected': bool(strategy.get('sandbox_retention_detected')),
+            'consecutive_toy_runs': int(strategy.get('consecutive_toy_runs') or 0),
             'tier_counts': strategy.get('tier_counts', {}),
             'duplicate_warnings_count': len(strategy.get('duplicate_warnings') or []),
             'unreadable_result_warnings_count': len(strategy.get('unreadable_result_warnings') or []),
@@ -665,6 +699,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_harvest_gate': macro_review_harvest_gate,
             'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
+            'sandbox_graduation_triggered': sandbox_graduation_triggered,
+            'sandbox_gate_toy_count': int((strategy or {}).get('consecutive_toy_runs') or 0),
             'literature_inspiration_surfaced': literature_trigger,
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
@@ -712,10 +748,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         retracted = strategy.get('retracted_ids') or []
         if retracted:
             parts.append('RETRACTION SYNC NOTICE: The following runs are marked retracted/invalidated in the ledger and must NOT be cited as settled mechanism negatives: %s' % ', '.join(retracted))
-        if macro_review_active:
+        if sandbox_graduation_triggered:
+            recent_toy = ', '.join((strategy.get('toy_reasons_recent') or [])[-4:]) or 'see strategy ledger'
+            parts.append(
+                'SANDBOX GRADUATION & REAL-BENCHMARK GATE TRIGGERED (consecutive_toy_runs=%d/%d, real_scale=%d, recent_toy=%s): '
+                'Tactical next_task deferred (%s). '
+                'Required break out of toy/micro-scale retention: '
+                '(1) freeze/retire synthetic puzzles, cached/frozen linear readout probes, micro-subsets (n<=64), and <=10-step loops; '
+                '(2) inspect real local datasets, pretrained models, and benchmark evaluators named in CHARTER.md/workspace; '
+                '(3) launch a real GPU training/evaluation run (>64 samples, meaningful training horizon, fixed real-benchmark eval_contract) instead of spending standalone turns on CPU FakePolicy/mock harnesses; '
+                '(4) close or replace any SATURATED explore slot in .lemvo-portfolio.json.' % (
+                    strategy.get('consecutive_toy_runs', 0),
+                    strategy.get('max_consecutive_toy_runs', 6),
+                    (strategy.get('fidelity_counts') or {}).get('real_or_standard', 0),
+                    recent_toy,
+                    str(deferred_objective or '')[:300],
+                )
+            )
+        elif macro_review_active:
             parts.append(
                 'MACRO REVIEW GATE TRIGGERED (streak_since_last_review=%d/%d, total_streak=%d): '
-                'Tactical next_task deferred (%s). Conduct Error-Driven First-Principles diagnosis and T2/T3 synthesis per macro-strategy.md.' % (
+                'Tactical next_task deferred (%s). Conduct Error-Driven First-Principles diagnosis on real benchmark predictions and T2/T3 synthesis per macro-strategy.md.' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
@@ -723,16 +776,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 )
             )
         elif macro_review_harvest_gate:
+            extra_sbx = ''
+            if strategy.get('sandbox_graduation_armed'):
+                extra_sbx = ' Do NOT launch new synthetic/toy/cached-readout/micro-scale jobs; prepare to graduate to real local benchmarks.'
             parts.append(
                 'MACRO REVIEW HARVEST GATE (streak_since_last_review=%d/%d, total_streak=%d): '
                 'First harvest and log the delivered job receipts into the experiment ledger. '
                 'If none achieves a verified breakthrough over the anchor, do NOT launch new '
                 'T0/T1 parameter, LR, weight, or checkpoint-soup runs on SATURATED families; '
                 'inspect failure cases (record-failure-taxonomy) and propose a code-level T2/T3 '
-                'mechanism, formally close saturated families, or enter WAITING_USER.' % (
+                'mechanism, formally close saturated families, or enter WAITING_USER.%s' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
+                    extra_sbx,
                 )
             )
         elif macro_review_advisory:
@@ -740,11 +797,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'PLATEAU ADVISORY (streak_since_last_review=%d/%d, total_streak=%d): '
                 'Multiple recent T0/T1 runs did not exceed calibrated breakthrough criteria. '
                 'If your current task is a planned replication, confirmation draw, or justified step, proceed directly. '
-                'If in open exploration on a saturating family, consider inspecting 20-50 concrete failure cases '
+                'If in open exploration on a saturating family, consider inspecting 20-50 concrete real-benchmark failure cases '
                 '(record-failure-taxonomy), opening an orthogonal T2/T3 explore slot (portfolio-set), or explicitly retiring a closed family.' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
+                )
+            )
+        if strategy.get('sandbox_retention_detected') and not sandbox_graduation_triggered:
+            parts.append(
+                'SANDBOX GRADUATION IN PROGRESS (consecutive_toy_runs=%d/%d): '
+                'Complete a real-scale benchmark run on GPU now; logging >=2 more toy/synthetic/micro-scale runs will re-trigger the hard gate.' % (
+                    strategy.get('consecutive_toy_runs', 0),
+                    strategy.get('max_consecutive_toy_runs', 6),
+                )
+            )
+        sat_explore = strategy.get('saturated_explore_families') or []
+        if sat_explore:
+            parts.append(
+                'PORTFOLIO SLOT WARNING: explore slot family (%s) is SATURATED with 0 breakthroughs past saturation. '
+                'Close it via portfolio-set --status closed or replace it with an orthogonal real-scale T2/T3 family.' % (
+                    ', '.join(sat_explore)
                 )
             )
         parts.append(smod.render_ledger_text(strategy))
@@ -987,7 +1060,13 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             smod = _load_strategy_module()
             if smod is not None:
                 try:
-                    smod.mark_macro_review(Path('.'), td.name, plan.get('macro_review_exp_count'))
+                    smod.mark_macro_review(
+                        Path('.'),
+                        td.name,
+                        plan.get('macro_review_exp_count'),
+                        sandbox_gate_fired=bool(plan.get('sandbox_graduation_triggered')),
+                        toy_count=plan.get('sandbox_gate_toy_count'),
+                    )
                 except Exception:
                     pass
     return result

@@ -135,6 +135,7 @@ $\lambda=0$ 退化等价性，确认与基准 `Trainer.training_step` 梯度尺�
 历史误伤试次同步标记 `IMPLEMENTATION_INVALID` + `retracted: true`（同步 `logs/experiments.jsonl`、
 `research-state.yaml` 与 `findings.md`），不判方法家族失败；修复后只复查受影响行为。
 评测路径可信且改动可运行，就进入本轮真实实验；不为凑齐检查形式推迟执行。
+**禁止滞留玩具沙盒与独立 CPU FakePolicy 空转**：合成玩具谜题（`grid*`/简化几何）、冻结特征线性/readout 探针及 `n <= 64` / `<= 10` 步微运行仅允许作 `1–2` 次冒烟校验，之后必须直接毕业到真实本地数据集、预训练模型与固定真实基准 `eval_contract`；有可用 GPU 时禁止单独占一轮编写 `FakePolicy`/mock 脚手架，且必须如实将基线/折内复测记为 `T0`、冻结特征探针与饱和族后续微调记为 `T1`（不得虚标为 `T2`）。
 
 ### 4.4 Run（防上下文爆炸）
 ```bash

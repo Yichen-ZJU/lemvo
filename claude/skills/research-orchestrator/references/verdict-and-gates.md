@@ -180,9 +180,13 @@ research-state.yaml 的 supported / refuted / inconclusive 字段承担全部
 - **论文门（能不能写）**：确认集 PASS、稳定性复核、estimand 冻结——
   这些标准**永不倒灌为探索门**。"没有 fresh confirmation cohort"不是
   停止 dev 集探索的理由，只是不能宣布确认。
-- **诊断建设出口（REQUIRED）**：任何继续消耗预算的诊断必须写明"它会
+- **诊断建设出口与反沙盒滞留（REQUIRED）**：任何继续消耗预算的诊断必须写明"它会
   改变哪个方法决策"；可修复问题优先落实一次代码改动 + 直接对照，而不是
-  叠加新诊断。换向前必须比较"继续建设当前线 vs 新开线"的残值。
+  叠加新诊断。合成谜题、冻结特征 readout/线性探针、`n <= 64` 微子集或 `<= 10` 步
+  试跑仅限 `1–2` 次工程冒烟，之后必须毕业到工作区真实本地数据集、真实模型与固定
+  真实基准 `eval_contract`；有可用 GPU 时禁止以整轮编写 CPU-only `FakePolicy`/mock
+  测试代替真实运行，也禁止在饱和后不断更换合成 `eval_contract` 名称躲避锚点对比。
+  换向前必须比较"继续建设当前线 vs 新开线"的残值。
 
 ## 计量公平纪律（详见 references/measurement-fairness.md，REQUIRED）
 

@@ -513,7 +513,7 @@ else
 - 约束治理：修订任何 research_plan 约束 = version+1 + research-log.md 写 plan-change（触发/调整哪条/权限依据/旧证据保留范围/下一实验/成本止损/是否需批准）；规则全文见 research-orchestrator 的 constraint-governance.md
 - 上次有效进展：$(grep 'last_informative_observation' "$STATE" 2>/dev/null | cut -d: -f2-)
 - 下一步构造动作：$(grep -E 'next_constructive_experiment|next_min_probe' "$STATE" 2>/dev/null | head -n 1 | cut -d: -f2-)
-按当前方法路线与策略台账（RESEARCH STRATEGY LEDGER）推进：工程冒烟从简验证，科学迭代优先推进有机制/结构区分度的 T2/T3 改动，不陷在同家族 T1 微调里空转；确实缺少执行前提才写 ready_blocker（含解除条件），不做泛化审计。
+按当前方法路线与策略台账（RESEARCH STRATEGY LEDGER）推进：工程冒烟/合成数据或微样本（n<=64、<=10 步）至多做 1-2 次连贯性验证后必须毕业到工作区/CHARTER 中的真实数据集、模型与固定基准 eval_contract；有可用 GPU 与真实模型时直接推进真实实验或错例分析，不在独立轮次里用 CPU FakePolicy/mock 空转；科学迭代优先推进有机制/结构区分度的 T2/T3 改动，不陷在同家族 T1 微调里空转；确实缺少执行前提才写 ready_blocker（含解除条件），不做泛化审计。
 MSG
   fi
   MSG_SOURCE="$OWN_SUMMARY"; MSG_OWNED=yes

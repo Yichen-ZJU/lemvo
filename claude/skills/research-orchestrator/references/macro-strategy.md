@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **T0** | 复现、seed 复测、纯算力/步数加倍（`2x`/`3x`）、工程修 bug / baseline | `seedvar`, `budget2x`, `backbone512` | 计入非突破增量计数（除非首轮 baseline 或有效突破） |
 | **T1** | 超参、loss 系数、权重重排、课程顺序、checkpoint soup / 投票、小 trick | `lambda=0.1`, `order-last`, `soup3`, `margin` | 若未突破 `noise_band` / 有利显著性，`incremental_streak + 1` |
-| **T2** | 新机制、新目标函数结构、新反事实/合成数据构造、新推理期搜索或校验算法 | `new_mechanism`, `verifier`, `synthetic_cf`, `incubate` | 立即清零 `incremental_streak`；进入 `INCUBATING` 保护期 |
+| **T2** | 新机制、新目标函数结构、面向真实输入的新反事实/课程数据构造、新推理期搜索或校验算法（**合成玩具谜题如 `grid*`/红圆场景仅作 `T0` 冒烟，不计作 `T2`**） | `new_mechanism`, `verifier`, `counterfactual_gen`, `incubate` | 立即清零 `incremental_streak`；进入 `INCUBATING` 保护期 |
 | **T3** | 架构级重构、表征/介入空间切换、多阶段问题重建模 | `arch`, `representation`, `steer_vec`, `leap` | 立即清零 `incremental_streak`；进入 `INCUBATING` 保护期 |
 
 ## 2. 噪声带 vs 突破判定（方向敏感 + 保留 `r29 A7`）
@@ -27,13 +27,14 @@
 
 - **冷却周期重算**：只统计**自上次已结算评审（`last_macro_review_exp_count`）之后新增**的低层级无突破实验数（`streak_since_last_review`）；完成评审后，不会因仅多完成 1 条确认实验就立刻再次触发，而需重新累计满 `macro_review_threshold`（默认 `5`）。
 - **默认 `advisory` 模式（不劫持既定派工）**：当 `streak_since_last_review >= macro_review_threshold` 且非用户消息 / 等待 / 阻塞作业时，保持原定的复现、随机种子复测或有依据的研究步骤正常推进（不覆盖 `kind` 或 `objective`），同时向工作单元注入 `PLATEAU ADVISORY` 与 `RESEARCH STRATEGY LEDGER`，并将探索 `T2`/`T3` 与错例诊断列为清晰选项；该轮 `rc=0` 结算后通过 `mark_macro_review` 进入下一冷却周期。
-- **可选强制 `gate` 模式**：若项目显式在 `.lemvo-strategy-policy.json` 或 `research-state.yaml` `strategy:` 中配置 `"macro_review_mode": "gate"`（或环境变量 `LEMVO_MACRO_REVIEW_MODE=gate`），则暂存战术 `next_task` 为 `deferred_tactical_next_task`，并以 `fresh` 会话派发 `kind="macro_review"`。可通过 `macro_review_threshold: 0` 关闭平台期提醒。
+- **自动累计升级与强制 `gate` 模式**：即使处于默认 `advisory` 模式，只要非 `T0` 研究已进入平台期，当存在 `SATURATED` 非 `T0` 家族且累计 `incremental_streak >= max(8, 2 * thr)`，或存在非 `T0` 实验且 `incremental_streak >= max(12, 3 * thr)` 时，运行时自动升级为强制 `gate`（防止 `advisory` 重置 `streak_since_last_review` 导致平台期永久不升级）。项目也可在 `.lemvo-strategy-policy.json` 或 `research-state.yaml` `strategy:` 中显式配置 `"macro_review_mode": "gate"`（或 `LEMVO_MACRO_REVIEW_MODE=gate`），或用 `macro_review_threshold: 0` 关闭平台期提醒。
+- **层级反通胀审计（Tier Audit）**：`BASELINE_CONTROL`、`CONTROL`、`EXPLORATORY_TRAIN_FOLD_MEMBER`、`FIXED_FOLD_COMPLETED` 及 `fold[1-9]` 复测即使自报 `T2/T3` 也会审计降级为 `T0`；冻结特征线性探针/缓存 readout（`frozen_probe`、`cached-spatial-readout`、`linear_probe`、`program-readout-cv`）自报 `T2/T3` 时审计降级为 `T1`；同一 `T2` 家族在超出 `incubation_budget + family_saturation_runs` 且 `0` 突破后的后续非突破变体自动审计为 `T1` 饱和滞留。
 
 ## 4. 错例驱动的第一性原理诊断（Error-Driven Design）
 
 进入平台期分析或 `OUTER_MACRO_REVIEW` 后，**禁止直接拍脑袋提参数/系数小改动**，建议按序执行：
 
-1. 抽取当前最强实现的 **20–50 个具体失败样本**（或对照差错最大簇）；
+1. 从**真实目标域/标准基准预测**（禁止用合成玩具谜题代替，除非合成基准正是课题显式章程）中抽取当前最强实现的 **20–50 个具体失败样本**（或对照差错最大簇）；
 2. 归纳失败根因分布（如信息缺失、表征坍缩、训练-推理目标错配、监督冲突、边界脆弱性等），落盘记录：
    ```bash
    python3 <templates>/research-strategy.py record-failure-taxonomy \
@@ -76,3 +77,12 @@ python3 <templates>/research-strategy.py log-experiment \
   --root . --exp-id <exp_id> --family <family_id> --tier T2 \
   --config-json '{"recipe":"..."}' --metric 0.65 --outcome KEEP --significant true
 ```
+
+## 7. 反玩具沙盒滞留与真实基准毕业门（Anti-Toy-Sandbox & Real-Scale Graduation Gate）
+
+工程冒烟允许小步验证，但禁止在玩具沙盒（synthetic `grid*`/简化图形场景、冻结特征线性/readout 探针、`n <= 64` 微子集或 `<= 10` 步极短更新、以及不断重命名 `eval_contract` 的合成种子）上无限微调自娱：
+
+1. **沙盒冒烟上限与强制毕业门**：`research-strategy.py` 对每条已完成实验执行 `classify_fidelity()` 判定（`toy_or_micro` vs `real_or_standard`）；当连续 `toy_or_micro` 完成实验数达到 `max_consecutive_toy_runs`（默认 `6`，强烈建议 `1–2` 次冒烟后即毕业）且未配置 `allow_synthetic_campaign: true` 时，`work-unit.py` 自动触发 **`SANDBOX_GRADUATION_GATE`**（`fresh` 会话），冻结/退场玩具沙盒并要求直接在工作区/`CHARTER.md` 指定的真实本地数据集、预训练模型与固定真实基准（如 `MMStar`、`POPE`、`ScienceQA`、`Vision-OPD` 等，需 `n > 64`、真实训练步数与固定 `eval_contract`）上启动 GPU 实验；触发后若未完成真实尺度实验又连续记录 `>= 2` 次玩具/微尺度实验，硬门立即再次触发。
+2. **禁止 `eval_contract` 漂移躲避锚点比较**：不要为每一批合成试次更换 `eval_contract` 或 `split` 名称，应在真实基准上锁定统一固定合约与锚点。
+3. **禁止独立 CPU `FakePolicy`/mock 拖延轮**：当工作区已有真实模型权重、真实数据与可用 GPU 时，用极短真实批次或直接提交真实 GPU worker 完成必要校验，不得将整轮用于编写独立的 `FakePolicy`/mock 脚手架而不推进真实实验。
+4. **合成专项豁免**：仅当 `CHARTER.md` 与研究目标本身就是研究合成/人工构造基准时，方可在 `.lemvo-strategy-policy.json` 或 `research-state.yaml` 的 `strategy:` 下显式设置 `allow_synthetic_campaign: true`。
