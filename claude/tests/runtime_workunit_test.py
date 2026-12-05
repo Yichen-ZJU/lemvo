@@ -138,6 +138,56 @@ class WorkUnits(unittest.TestCase):
         self.assertNotIn('on GPU', prompt)
         self.assertNotIn('>64 samples', prompt)
 
+    def test_state_fallback_placeholder_observation_and_open_receipt_handoff(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Solve long-chain visual drift\n'
+            'research_plan:\n  stage: experiment\n'
+            'prep:\n  next_min_probe: Try another crop tile\n'
+            '  last_informative_observation: none\n', encoding='utf-8')
+        self.prepare()
+        prompt = self.output.read_text(encoding='utf-8')
+        packet = json.loads(prompt.splitlines()[1])
+        self.assertEqual(next(iter(packet)), 'project_objective')
+        self.assertEqual(packet['previously_suggested_next_task']['suggestion'], 'Try another crop tile')
+        self.assertEqual(packet['previously_suggested_next_task']['source'], 'research-state.yaml')
+        self.assertNotIn('objective', packet)
+        self.assertNotIn('Recorded observation (research-state.yaml):', prompt)
+        self.assertEqual(work.load(self.td/'work-unit.json')['objective'], 'Try another crop tile')
+
+        # Open-research receipt wake demotes pre-run planned suggestion while preserving work-unit.json
+        self.write('.lemvo-last-work-result.json', {
+            'status': 'waiting',
+            'next_task': {'kind': 'experiment', 'objective': 'Run pre-run planned crop tweak'},
+        })
+        self.write('.lemvo-receipts/job-event-r9.json', {
+            'name': 'qwen9b', 'run_id': 'r9', 'status': 'succeeded',
+            'done_file': 'DONE', 'result_file': 'metrics.json', 'consumed': False,
+        })
+        old_wake = os.environ.get('LEMVO_RESOURCE_WAKE')
+        os.environ['LEMVO_RESOURCE_WAKE'] = 'job-terminal'
+        try:
+            work.prepare(Path('turns/t_receipt'), self.input, Path('turns/t_receipt/context-prompt.md'),
+                         'codex', '.autoloop-session-id')
+        finally:
+            if old_wake is None:
+                os.environ.pop('LEMVO_RESOURCE_WAKE', None)
+            else:
+                os.environ['LEMVO_RESOURCE_WAKE'] = old_wake
+        r_prompt = (Path('turns/t_receipt')/'context-prompt.md').read_text(encoding='utf-8')
+        r_packet = json.loads(r_prompt.splitlines()[1])
+        self.assertEqual(next(iter(r_packet)), 'project_objective')
+        self.assertIn('Run pre-run planned crop tweak', r_packet['previously_suggested_next_task']['suggestion'])
+        self.assertNotIn('objective', r_packet)
+        self.assertIn('First harvest the delivered results with their conditions.', r_prompt)
+        self.assertIn('Run pre-run planned crop tweak', work.load(Path('turns/t_receipt')/'work-unit.json')['objective'])
+
+        # autoloop-reference.sh cold-start summary has no leftover n<=64 / FakePolicy mandate
+        auto_sh = MODULE.with_name('autoloop-reference.sh')
+        if auto_sh.is_file():
+            sh_text = auto_sh.read_text(encoding='utf-8')
+            self.assertNotIn('n<=64', sh_text)
+            self.assertNotIn('FakePolicy', sh_text)
+
     def test_current_guidance_skips_queue_metadata_and_empty_headers(self):
         body = ('<!-- message_id: q-1 -->\n<!-- created: now -->\n'
                 '<!-- lemvo_instruction: {"supersedes": ["old"]} -->\n## Guidance\n#\n'

@@ -697,21 +697,32 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
-    open_choice = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
-                   and not active_job_running and not has_pending_receipts and phase.lower() != 'confirmation'
+    revisable_origin = (
+        origin in ('previous-work-result.next_task', 'research-state.yaml')
+        or origin.startswith('runtime-event+previous-work-result.next_task')
+        or origin.startswith('runtime-event+research-state.yaml')
+    )
+    open_handoff = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
+                    and not active_job_running and phase.lower() != 'confirmation'
+                    and kind_low not in ('confirmation', 'replication', 'reproduction'))
+    open_choice = (open_handoff and not has_pending_receipts
                    and not (isinstance(last, dict) and last.get('status') == 'waiting'))
     packet = task
     assignment = 'Use the dispatch and current evidence to carry out the assigned work, then hand back useful changes/results.'
-    if (open_choice and origin == 'previous-work-result.next_task'
-            and kind_low not in ('confirmation', 'replication', 'reproduction')):
+    if (open_choice or (open_handoff and has_pending_receipts)) and revisable_origin:
         packet = {}
         if task['project_objective']:
             packet['project_objective'] = task['project_objective']
         packet['previously_suggested_next_task'] = {'kind': kind, 'suggestion': objective, 'source': origin}
         packet.update((k, v) for k, v in task.items()
                       if k not in ('project_objective', 'objective', 'objective_source', 'kind'))
-        assignment = ('Follow the current user instructions and agreed scope. For open decisions, choose the action '
-                      'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
+        if has_pending_receipts:
+            assignment = ('First harvest the delivered results with their conditions. Then follow current user instructions '
+                          'and agreed scope, choosing or rewriting the next action that best answers the project question '
+                          'in light of the new evidence. Honor assigned replications and fixed protocols.')
+        else:
+            assignment = ('Follow the current user instructions and agreed scope. For open decisions, choose the action '
+                          'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
     parts = [
         'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(packet, ensure_ascii=False),
         assignment + ' Do not turn missing metadata into preparation or approval work. '
@@ -743,14 +754,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      (', '.join(changed) or '(none among tracked memory files)'))
     if isinstance(last, dict) and last:
         parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(last))
-    if open_choice:
+    if open_choice and revisable_origin:
         decision = ('When the next research choice is yours, treat the inherited next_task as a proposal. '
                     'Use the project objective and the latest scoped evidence to decide which uncertainty matters, '
                     'what result would change your view, and which action to take now. '
                     'Carry out assigned replications and fixed protocols as specified.')
         observation = first(fields, ['prep.last_informative_observation', 'last_informative_observation'])
-        if observation:
-            decision += '\nRecorded observation (research-state.yaml): ' + excerpt(str(observation), 480)[0]
+        obs_text = str(observation).strip() if observation is not None else ''
+        if obs_text and obs_text.lower() not in ('none', 'null', 'nil', 'n/a', 'na', 'unknown', 'unspecified', '-', '(none)'):
+            decision += '\nRecorded observation (research-state.yaml): ' + excerpt(obs_text, 480)[0]
         parts.append(decision)
     parts.append('At completion, optionally write %s as JSON with status, summary, artifact_refs, '
                  'metrics (only actually observed values with their conditions), and next_task {kind, objective}. '
