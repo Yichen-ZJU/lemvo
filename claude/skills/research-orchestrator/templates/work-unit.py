@@ -36,6 +36,13 @@ def _load_strategy_module():
         return None
 
 
+def _load_job_events_module():
+    try:
+        return _lc.load_sibling(__file__, 'job-events.py', _MOD_CACHE)
+    except OSError:
+        return None
+
+
 VERSION = 1
 CONTEXT = Path('.lemvo-context.json')
 POLICY = Path('.lemvo-context-policy.json')
@@ -275,6 +282,53 @@ def jobs_context():
     return rows
 
 
+def _raw_jobs_list():
+    obj = load('.lemvo-jobs.json', [])
+    if isinstance(obj, dict):
+        obj = obj.get('jobs', [obj])
+    return [r for r in obj if isinstance(r, dict)] if isinstance(obj, list) else []
+
+
+def _has_active_job(raw_jobs):
+    """Return True when reconciled .lemvo-job-states.json, job-events.classify, or raw status shows a live job."""
+    states_path = Path('.lemvo-job-states.json')
+    jobs_path = Path('.lemvo-jobs.json')
+    reconciled = load(states_path, None) if states_path.is_file() else None
+    if isinstance(reconciled, list):
+        states_fresh = True
+        if jobs_path.is_file():
+            try:
+                if jobs_path.stat().st_mtime > states_path.stat().st_mtime + 1e-6:
+                    states_fresh = False
+            except OSError:
+                states_fresh = False
+            if len(reconciled) != len(raw_jobs):
+                states_fresh = False
+        if states_fresh:
+            return any(
+                isinstance(r, dict) and (
+                    str(r.get('status') or '').lower() == 'running'
+                    or bool(r.get('producer_alive'))
+                )
+                for r in reconciled
+            )
+    if not raw_jobs:
+        return False
+    jmod = _load_job_events_module()
+    for j in raw_jobs:
+        raw_st = str(j.get('status') or '').strip().lower()
+        if raw_st in ('running', 'pending', 'queued', 'active'):
+            return True
+        if not raw_st and jmod is not None:
+            try:
+                row = jmod.classify(j)
+                if str(row.get('status') or '').lower() == 'running' or bool(row.get('producer_alive')):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def pending_receipts_context(max_items=10):
     d = Path('.lemvo-receipts')
     if not d.is_dir():
@@ -456,16 +510,37 @@ def choose_session(previous, current_sid, engine, phase, branch, p):
     return 'resume', 'same-working-unit'
 
 
+_PLACEHOLDER_VALUES = frozenset((
+    '', 'wait', 'waiting', 'idle', 'none', 'null', 'nil', 'n/a', 'na',
+    'unknown', 'unspecified', '-', '(none)',
+))
+
+
+def _first_meaningful(fields, keys):
+    for key in keys:
+        val = fields.get(key)
+        if val is None:
+            continue
+        s = str(val).strip()
+        if s and s.lower() not in _PLACEHOLDER_VALUES:
+            return s
+    return None
+
+
 def _planned_next_task(fields, last):
     requested = last.get('next_task') if isinstance(last, dict) else None
     if isinstance(requested, dict) and requested.get('objective'):
         obj = str(requested['objective']).strip()
-        if obj and obj.lower() not in ('wait', 'waiting', 'idle', 'none'):
+        if obj and obj.lower() not in _PLACEHOLDER_VALUES:
             return obj, 'previous-work-result.next_task', requested.get('kind')
-    objective = first(fields, ['prep.next_min_probe', 'next_min_probe', 'research_plan.next_action',
-                               'research_plan.next_task', 'next_action'])
-    if objective and str(objective).strip().lower() not in ('wait', 'waiting', 'idle', 'none'):
-        return str(objective).strip(), 'research-state.yaml', None
+    objective = _first_meaningful(fields, (
+        'prep.next_min_probe', 'next_min_probe',
+        'research_plan.next_action', 'research_plan.next_task',
+        'research_plan.next_constructive_experiment',
+        'next_constructive_experiment', 'next_action',
+    ))
+    if objective:
+        return objective, 'research-state.yaml', None
     return None, None, None
 
 
@@ -523,6 +598,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     phase = str(phase or '')
     branch = str(branch or '')
     kind = kind or ('research' if not phase else phase)
+    initial_kind_low = str(kind or '').lower()
+    fixed_protocol_task = bool(
+        phase.lower() == 'confirmation'
+        or initial_kind_low in ('confirmation', 'replication', 'reproduction')
+    )
     action, reason = choose_session(previous, current_sid, engine, phase, branch, p)
     smod = _load_strategy_module()
     strategy = None
@@ -539,16 +619,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     jobs = jobs_context()
     pending_receipts = pending_receipts_context()
     has_pending_receipts = bool(pending_receipts)
-    active_job_running = any(
-        str(j.get('status') or '').lower() in ('running', 'pending', 'queued', 'active')
-        for j in jobs
-    )
+    active_job_running = _has_active_job(_raw_jobs_list())
     strategy_mode = str((strategy or {}).get('macro_review_mode') or 'advisory').lower()
     plateau_ready = bool(
         strategy
         and strategy.get('macro_review_armed') is True
         and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
         and not active_job_running
+        and not fixed_protocol_task
     )
     thr_val = max(1, int((strategy or {}).get('macro_review_threshold') or 5))
     streak_rev = int((strategy or {}).get('streak_since_last_review') or 0)
@@ -567,6 +645,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and strategy.get('sandbox_graduation_armed') is True
         and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
         and not active_job_running
+        and not fixed_protocol_task
     )
     plateau_auto_escalated = bool(
         plateau_ready and strategy_mode != 'gate' and (
@@ -754,16 +833,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      (', '.join(changed) or '(none among tracked memory files)'))
     if isinstance(last, dict) and last:
         parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(last))
-    if open_choice and revisable_origin:
-        decision = ('When the next research choice is yours, treat the inherited next_task as a proposal. '
-                    'Use the project objective and the latest scoped evidence to decide which uncertainty matters, '
-                    'what result would change your view, and which action to take now. '
-                    'Carry out assigned replications and fixed protocols as specified.')
+    if open_choice:
         observation = first(fields, ['prep.last_informative_observation', 'last_informative_observation'])
         obs_text = str(observation).strip() if observation is not None else ''
-        if obs_text and obs_text.lower() not in ('none', 'null', 'nil', 'n/a', 'na', 'unknown', 'unspecified', '-', '(none)'):
-            decision += '\nRecorded observation (research-state.yaml): ' + excerpt(obs_text, 480)[0]
-        parts.append(decision)
+        obs_valid = bool(obs_text and obs_text.lower() not in _PLACEHOLDER_VALUES)
+        if revisable_origin:
+            decision = ('When the next research choice is yours, treat the inherited next_task as a proposal. '
+                        'Use the project objective and the latest scoped evidence to decide which uncertainty matters, '
+                        'what result would change your view, and which action to take now. '
+                        'Carry out assigned replications and fixed protocols as specified.')
+            if obs_valid:
+                decision += '\nRecorded observation (research-state.yaml): ' + excerpt(obs_text, 480)[0]
+            parts.append(decision)
+        elif obs_valid:
+            parts.append('Recorded observation (research-state.yaml): ' + excerpt(obs_text, 480)[0])
     parts.append('At completion, optionally write %s as JSON with status, summary, artifact_refs, '
                  'metrics (only actually observed values with their conditions), and next_task {kind, objective}. '
                  'Partial/waiting work is valid. Missing JSON is compatible and does not stop the campaign. '

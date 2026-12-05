@@ -667,6 +667,221 @@ class WorkUnits(unittest.TestCase):
         self.previous(successful_turns=3, ended_epoch=time.time() - 7200)
         self.assertEqual(self.prepare(Path('turns/t6'))['session_action'], 'resume')
 
+    def test_resume_open_choice_without_next_task_still_surfaces_recorded_observation(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve writeback behavior\n'
+            'research_plan:\n  stage: experiment\n  method_branch: parent-A\n'
+            'prep:\n  last_informative_observation: Flush stalls only on writeback\n',
+            encoding='utf-8',
+        )
+        self.previous()
+        plan = self.prepare()
+        self.assertEqual(plan['session_action'], 'resume')
+        prompt = self.output.read_text(encoding='utf-8')
+        self.assertIn('Recorded observation (research-state.yaml): Flush stalls only on writeback', prompt)
+        self.assertNotIn('treat the inherited next_task as a proposal', prompt)
+
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve writeback behavior\n'
+            'research_plan:\n  stage: experiment\n  method_branch: parent-A\n'
+            'prep:\n  last_informative_observation: none\n',
+            encoding='utf-8',
+        )
+        t2 = Path('turns/t2')
+        t2.mkdir(parents=True, exist_ok=True)
+        work.prepare(t2, self.input, t2 / 'context-prompt.md', 'codex', '.autoloop-session-id')
+        self.assertNotIn('Recorded observation', (t2 / 'context-prompt.md').read_text(encoding='utf-8'))
+
+    def test_live_sibling_job_without_status_field_keeps_assignment_bound_on_receipt(self):
+        proc_stat = Path('/proc/%d/stat' % os.getpid())
+        if not proc_stat.is_file():
+            self.skipTest('requires /proc for live sibling PID check')
+        live_start = proc_stat.read_text(encoding='utf-8').rsplit(')', 1)[1].split()[19]
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve accuracy\nresearch_plan:\n  stage: implementation\n',
+            encoding='utf-8',
+        )
+        self.write('.lemvo-last-work-result.json', {
+            'status': 'partial',
+            'next_task': {'kind': 'experiment', 'objective': 'Harvest A while monitoring live B'},
+        })
+        Path('a.done').write_text(json.dumps({'status': 'succeeded'}), encoding='utf-8')
+        self.write('.lemvo-receipts/job-event-a.json', {
+            'name': 'job-a', 'run_id': 'run-a', 'status': 'succeeded',
+            'done_file': 'a.done', 'consumed': False,
+        })
+        job_a = {'name': 'job-a', 'run_id': 'run-a', 'pid': 9999999, 'pid_start': '1', 'done_file': 'a.done'}
+        job_b = {'name': 'job-b', 'run_id': 'run-b', 'pid': os.getpid(), 'pid_start': live_start, 'done_file': 'b.done'}
+        self.write('.lemvo-jobs.json', [job_a, job_b])
+
+        def _prep(name):
+            d = Path('turns/' + name)
+            d.mkdir(parents=True, exist_ok=True)
+            work.prepare(d, self.input, d / 'context-prompt.md', 'codex', '.autoloop-session-id')
+            return d
+
+        # 1) Direct check without .lemvo-job-states.json (uses job-events.classify)
+        d1 = _prep('t_direct')
+        self.assertNotIn('previously_suggested_next_task', (d1 / 'context-prompt.md').read_text(encoding='utf-8'))
+        self.assertEqual(work.load(d1 / 'work-unit.json')['objective'], 'Harvest A while monitoring live B')
+
+        # 2) Formal reconciliation check with .lemvo-job-states.json
+        je_mod = work._load_job_events_module()
+        self.assertIsNotNone(je_mod)
+        je_mod.reconcile('.lemvo-jobs.json', '.lemvo-job-states.json', '.lemvo-receipts')
+        d2 = _prep('t_reconciled')
+        self.assertNotIn('previously_suggested_next_task', (d2 / 'context-prompt.md').read_text(encoding='utf-8'))
+
+        # 3) Once live sibling B finishes/leaves registry, receipt opens free next-task choice
+        self.write('.lemvo-jobs.json', [job_a])
+        je_mod.reconcile('.lemvo-jobs.json', '.lemvo-job-states.json', '.lemvo-receipts')
+        d3 = _prep('t_all_done')
+        self.assertIn('previously_suggested_next_task', (d3 / 'context-prompt.md').read_text(encoding='utf-8'))
+
+    def test_planned_next_task_skips_placeholder_next_min_probe_and_supports_constructive_field(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Demo\nprep:\n  next_min_probe: none\n'
+            'research_plan:\n  next_action: Run real HallusionBench eval\n',
+            encoding='utf-8',
+        )
+        self.prepare(Path('turns/t_action'))
+        u1 = work.load(Path('turns/t_action/work-unit.json'))
+        self.assertEqual(u1['objective'], 'Run real HallusionBench eval')
+        self.assertEqual(u1['objective_source'], 'research-state.yaml')
+
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Demo\nprep:\n  next_min_probe: null\n'
+            'research_plan:\n  next_constructive_experiment: Test layer-16 visual re-anchoring\n',
+            encoding='utf-8',
+        )
+        self.prepare(Path('turns/t_const'))
+        u2 = work.load(Path('turns/t_const/work-unit.json'))
+        self.assertEqual(u2['objective'], 'Test layer-16 visual re-anchoring')
+        self.assertEqual(u2['objective_source'], 'research-state.yaml')
+
+    def test_sandbox_and_plateau_gates_do_not_hijack_confirmation_or_replication_and_strategy_wording(self):
+        import subprocess, sys
+        tpl_dir = MODULE.parent
+        smod = work._load_strategy_module()
+        self.assertIsNotNone(smod)
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, str(tpl_dir / 'research-strategy.py'), 'portfolio-set', '--root', '.',
+             '--slot', 'explore', '--family', 'opd', '--tier', 'T2',
+             '--incubation-budget', '3', '--hypothesis', 'OPD synthetic probe'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+        )
+        toy_rows = [
+            {'exp_id': 'grid8-program-readout-cv', 'family_id': 'grid_fam', 'intervention_tier': 'T2', 'metric': 0.92, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-red-circle-v1', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'train_limit': 24, 'updates': 6}, 'intervention_tier': 'T2', 'metric': 0.70, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-red-circle-v2', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'train_limit': 24, 'updates': 6}, 'intervention_tier': 'T2', 'metric': 0.71, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-cached-spatial-readout-v3', 'family_id': 'opd', 'intervention_tier': 'T2', 'metric': 0.72, 'outcome': 'NULL'},
+            {'exp_id': 'opd-dev24-v4', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'n_eval': 24, 'max_steps': 6}, 'intervention_tier': 'T2', 'metric': 0.73, 'outcome': 'NULL'},
+            {'exp_id': 'opd-frozen-v5', 'family_id': 'opd', 'config': {'kind': 'frozen_probe', 'n': 32}, 'intervention_tier': 'T2', 'metric': 0.74, 'outcome': 'NULL'},
+        ]
+        Path('logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in toy_rows) + '\n', encoding='utf-8')
+        snap = smod.analyze(Path('.'))
+        self.assertTrue(snap['sandbox_graduation_armed'])
+        ledger = smod.render_ledger_text(snap)
+        self.assertNotIn('[SATURATED_EXPLORE_SLOT: close or replace!]', ledger)
+        self.assertIn('[SATURATED_EXPLORE_SLOT: review, revise, or close]', ledger)
+
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Demo\nresearch_plan:\n  stage: confirmation\n  next_action: Run held-out confirmation test\n',
+            encoding='utf-8',
+        )
+        plan_conf = self.prepare(Path('turns/t_conf'))
+        self.assertFalse(plan_conf['sandbox_graduation_triggered'])
+        self.assertFalse(plan_conf['macro_review_triggered'])
+        self.assertNotEqual(work.load(Path('turns/t_conf/work-unit.json'))['kind'], 'macro_review')
+
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Demo\nresearch_plan:\n  stage: exploration\n',
+            encoding='utf-8',
+        )
+        self.write('.lemvo-last-work-result.json', {
+            'status': 'partial',
+            'next_task': {'kind': 'replication', 'objective': 'Replicate baseline seed 42'},
+        })
+        plan_rep = self.prepare(Path('turns/t_rep'))
+        self.assertFalse(plan_rep['sandbox_graduation_triggered'])
+        self.assertFalse(plan_rep['macro_review_triggered'])
+        self.assertEqual(work.load(Path('turns/t_rep/work-unit.json'))['kind'], 'replication')
+
+    def test_autoloop_summary_invalidates_stale_template_and_omits_none_observation(self):
+        import shutil, subprocess
+        tpl_dir = MODULE.parent
+        auto_sh = tpl_dir / 'autoloop-reference.sh'
+        if os.name == 'nt' or not auto_sh.is_file() or not shutil.which('bash'):
+            self.skipTest('requires bash and autoloop-reference.sh')
+        proj = Path(self.tmp.name) / 'proj_auto'
+        proj.mkdir()
+        (proj / '.lemvo-engine').write_text('claude\n', encoding='utf-8')
+        (proj / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+        (proj / 'research-state.yaml').write_text(
+            'campaign_status: ACTIVE\n'
+            'project:\n  status: ACTIVE\n  objective: Improve real VLM reasoning\n'
+            'research_plan:\n  stage: implementation\n  version: 3\n'
+            '  next_constructive_experiment: Run real benchmark eval\n'
+            'prep:\n  prep_turns: 1\n  last_informative_observation: none\n  next_min_probe: none\n'
+            'total:\n  total_turns: 2\n  total_wall_time_min: 1.5\n'
+            'budget:\n  unit: usd\n  used: 0.1\n  total_cap: null\n',
+            encoding='utf-8',
+        )
+        (proj / '.autoloop-summary.md').write_text(
+            '状态摘要（冷启动恢复）：\n'
+            '- 计划阶段/版本：stage=implementation plan_version=3\n'
+            '- 旧规：n<=64 FakePolicy\n'
+            '- 上次有效进展：none\n',
+            encoding='utf-8',
+        )
+        fake = Path(self.tmp.name) / 'fake-claude'
+        fake.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'msg = args[args.index("-p") + 1] if "-p" in args else args[-1]\n'
+            'with open(".test-calls.jsonl", "a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps({"message": msg}, ensure_ascii=False) + "\\n")\n'
+            'print(json.dumps({"type": "result", "session_id": "11111111-2222-4333-8444-555555555555", '
+            '"is_error": False, "result": "ok", "usage": {"input_tokens": 10, "output_tokens": 2}}))\n',
+            encoding='utf-8',
+        )
+        fake.chmod(0o700)
+        env = dict(
+            os.environ,
+            ENGINE='claude',
+            CLAUDE_BIN=str(fake),
+            LEMVO_PIN_RELEASE='1',
+            LEMVO_HOME=str(Path(self.tmp.name) / 'empty_lemvo'),
+            LEMVO_RC_MODE='structured',
+            LEMVO_TURN_POLL_SEC='0.03',
+        )
+        subprocess.run(
+            ['bash', str(auto_sh), str(proj)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, check=True, timeout=15,
+        )
+        summary_txt = (proj / '.autoloop-summary.md').read_text(encoding='utf-8')
+        calls = [json.loads(line)['message'] for line in (proj / '.test-calls.jsonl').read_text(encoding='utf-8').splitlines()]
+        prompt1 = calls[-1]
+        for txt in (summary_txt, prompt1):
+            self.assertNotIn('n<=64', txt)
+            self.assertNotIn('FakePolicy', txt)
+            self.assertNotIn('上次有效进展', txt)
+            self.assertIn('Run real benchmark eval', txt)
+        self.assertIn('summary_tpl=v2', summary_txt)
+
+        caller = Path(self.tmp.name) / 'caller.md'
+        caller.write_text('Custom caller guidance must remain verbatim.', encoding='utf-8')
+        subprocess.run(
+            ['bash', str(auto_sh), str(proj), str(caller)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, check=True, timeout=15,
+        )
+        calls2 = [json.loads(line)['message'] for line in (proj / '.test-calls.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertIn('Custom caller guidance must remain verbatim.', calls2[-1])
+
 
 if __name__ == '__main__':
     unittest.main()

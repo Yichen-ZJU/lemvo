@@ -501,20 +501,34 @@ else
   PI=$(python3 "$HELPER" plan-info 2>/dev/null || true)
   PL_STAGE=$(printf '%s\n' "$PI" | sed -n 's/^PLAN_STAGE=//p'); PL_STAGE=${PL_STAGE:-none}
   PL_VER=$(printf '%s\n' "$PI" | sed -n 's/^PLAN_VERSION=//p'); PL_VER=${PL_VER:-none}
-  if [ -s "$OWN_SUMMARY" ] && ! grep -q "plan_version=$PL_VER" "$OWN_SUMMARY" 2>/dev/null; then
-    rm -f "$OWN_SUMMARY"   # 版本已变——摘要过期，重建
+  if [ -s "$OWN_SUMMARY" ] && { ! grep -q "plan_version=$PL_VER" "$OWN_SUMMARY" 2>/dev/null || ! grep -q "summary_tpl=v2" "$OWN_SUMMARY" 2>/dev/null; }; then
+    rm -f "$OWN_SUMMARY"   # 计划版本或模板版本已变——摘要过期，重建
   fi
   if [ ! -s "$OWN_SUMMARY" ]; then
-    cat > "$OWN_SUMMARY" <<MSG
-状态摘要（冷启动恢复）：
-- 研究目标：$(grep -m1 'objective\|question' "$STATE" 2>/dev/null | cut -d: -f2- || echo 见 STATE)
-- 已消耗：total_turns=$(grep -A3 '^total:' "$STATE" 2>/dev/null | grep total_turns | grep -oE '[0-9]+' | head -1) wall=$(grep 'total_wall_time_min' "$STATE" | cut -d: -f2)
-- 计划阶段/版本：stage=$PL_STAGE plan_version=$PL_VER（缺 research_plan 区=旧项目，照常运行）
-- 约束治理：修订任何 research_plan 约束 = version+1 + research-log.md 写 plan-change（触发/调整哪条/权限依据/旧证据保留范围/下一实验/成本止损/是否需批准）；规则全文见 research-orchestrator 的 constraint-governance.md
-- 上次有效进展：$(grep 'last_informative_observation' "$STATE" 2>/dev/null | cut -d: -f2-)
-- 下一步构造动作：$(grep -E 'next_constructive_experiment|next_min_probe' "$STATE" 2>/dev/null | head -n 1 | cut -d: -f2-)
-按当前研究目标、用户指导与策略台账（RESEARCH STRATEGY LEDGER）推进：开放探索中上轮建议可依最新证据保留、修改或替换，直接推进能验证或改变目标主张的工作；小规模检查仅用于快速隔离问题，不替代目标条件下的证据，也不在独立轮次里做无信息量的空转；确实缺少执行前提才写 ready_blocker（含解除条件），不做泛化审计。
-MSG
+    LAST_OBS=$(grep -m1 'last_informative_observation:' "$STATE" 2>/dev/null | cut -d: -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
+    case "$(printf '%s' "$LAST_OBS" | tr '[:upper:]' '[:lower:]')" in
+      ""|none|null|nil|n/a|na|unknown|unspecified|-|"(none)"|">"|">-"|"|"|"|-") LAST_OBS="" ;;
+    esac
+    NEXT_ACT=""
+    while IFS= read -r _cand; do
+      _val=$(printf '%s' "$_cand" | cut -d: -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')
+      case "$(printf '%s' "$_val" | tr '[:upper:]' '[:lower:]')" in
+        ""|wait|waiting|idle|none|null|nil|n/a|na|unknown|unspecified|-|"(none)"|">"|">-"|"|"|"|-") ;;
+        *) NEXT_ACT="$_val"; break ;;
+      esac
+    done <<EOF_NEXT
+$(grep -E '^[[:space:]]*(next_constructive_experiment|next_action|next_task|next_min_probe):' "$STATE" 2>/dev/null || true)
+EOF_NEXT
+    {
+      printf '%s\n' "状态摘要（冷启动恢复）："
+      printf '%s\n' "- 研究目标：$(grep -m1 'objective\|question' "$STATE" 2>/dev/null | cut -d: -f2- || echo 见 STATE)"
+      printf '%s\n' "- 已消耗：total_turns=$(grep -A3 '^total:' "$STATE" 2>/dev/null | grep total_turns | grep -oE '[0-9]+' | head -1) wall=$(grep 'total_wall_time_min' "$STATE" | cut -d: -f2)"
+      printf '%s\n' "- 计划阶段/版本：stage=$PL_STAGE plan_version=$PL_VER summary_tpl=v2（缺 research_plan 区=旧项目，照常运行）"
+      printf '%s\n' "- 约束治理：修订任何 research_plan 约束 = version+1 + research-log.md 写 plan-change（触发/调整哪条/权限依据/旧证据保留范围/下一实验/成本止损/是否需批准）；规则全文见 research-orchestrator 的 constraint-governance.md"
+      [ -n "$LAST_OBS" ] && printf '%s\n' "- 上次有效进展：$LAST_OBS"
+      [ -n "$NEXT_ACT" ] && printf '%s\n' "- 下一步构造动作：$NEXT_ACT"
+      printf '%s\n' "按当前研究目标、用户指导与策略台账（RESEARCH STRATEGY LEDGER）推进：开放探索中上轮建议可依最新证据保留、修改或替换，直接推进能验证或改变目标主张的工作；小规模检查仅用于快速隔离问题，不替代目标条件下的证据，也不在独立轮次里做无信息量的空转；确实缺少执行前提才写 ready_blocker（含解除条件），不做泛化审计。"
+    } > "$OWN_SUMMARY"
   fi
   MSG_SOURCE="$OWN_SUMMARY"; MSG_OWNED=yes
 fi

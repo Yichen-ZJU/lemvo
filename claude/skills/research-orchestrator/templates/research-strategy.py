@@ -1750,7 +1750,7 @@ def render_ledger_text(snapshot, max_lines=32):
             if isinstance(s, dict) and (s.get('family') or s.get('family_id')):
                 fam_lbl = s.get('family') or s.get('family_id')
                 prot = ' [INCUBATION_PROTECTED]' if s.get('incubation_protected') else ''
-                sat_warn = ' [SATURATED_EXPLORE_SLOT: close or replace!]' if s.get('slot_saturated_warning') else ''
+                sat_warn = ' [SATURATED_EXPLORE_SLOT: review, revise, or close]' if s.get('slot_saturated_warning') else ''
                 slot_strs.append('%s=%s(%s)%s%s' % (sname, fam_lbl, s.get('tier', '?'), prot, sat_warn))
         if slot_strs:
             lines.append('- Portfolio slots: ' + '; '.join(slot_strs))
