@@ -542,9 +542,10 @@ class Owner:
             'Reason: ' + reason + '. Event observations: ' + brief + '. '
             'A producer exit or marker is not proof of scientific success: inspect actual '
             'result/failed receipts once, preserve completed stages and adopt live work. '
-            'Continue the ORIGINAL runbook, roles and self-selected research. No new '
-            'scientific gate, method restriction, team-size cap or result-direction rule '
-            'is imposed by this CPU lifecycle owner. If no independent work remains, '
+            'Follow the user’s objective, instructions and assigned work. For open research, '
+            'use the result to choose the next action: carry forward a useful approach or '
+            'replace it when it cannot address the observed problem. The last suggested '
+            'step is revisable. If no independent work remains, '
             'register real producer identities/DONE/FAILED using the runtime wait tools '
             'and park without timed model polling. Do not terminate other jobs. '
             'Runtime owner—not the model—will wake this same session on the next event.')

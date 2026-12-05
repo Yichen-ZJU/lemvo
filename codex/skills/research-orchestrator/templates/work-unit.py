@@ -589,12 +589,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             origin = 'runtime-sandbox-graduation-gate'
             objective = (
                 'SANDBOX_GRADUATION_GATE (toy/synthetic/micro-scale retention break): '
-                'Immediately STOP synthetic puzzles (grid*, toy shapes, paired-scenes), '
-                'cached/frozen linear or readout probes, micro-subsets (n<=64), micro-step '
-                'runs (<=10 updates), eval_contract renaming on synthetic seeds, and standalone '
-                'CPU-only FakePolicy/mock turns. Graduate your strongest T2/T3 mechanism '
-                'directly onto REAL local datasets, pretrained models, and standard real '
-                'benchmarks named in CHARTER.md/workspace on GPU, keeping a fixed real-benchmark eval_contract.'
+                'Identify what the repeated small checks leave unresolved about the project claim. '
+                'Test it under the conditions the claim covers, using the agreed comparison. '
+                'If a synthetic task is itself the target, retain it and test an informative case within it.'
             )
             if p['mode'] != 'resume':
                 action, reason = 'fresh', 'sandbox-graduation-gate'
@@ -602,14 +599,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             origin = 'runtime-macro-review-gate'
             objective = (
                 'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
-                'Stop T0/T1 parameter, weight, or cached-readout tweaks on saturated families. '
-                'First inspect 20-50 concrete failure cases on REAL target-domain/benchmark examples '
-                '(never synthetic toy puzzles unless synthetic is the explicit project charter) '
-                'and record a Failure Taxonomy (research-strategy.py record-failure-taxonomy), '
-                'optionally borrow reusable mechanisms from 2-4 papers targeting that bottleneck '
-                '(paper-search.py / grounded-ideation.md; construction material only, never a novelty veto), '
-                'then propose or incubate an orthogonal real-scale T2/T3 mechanism/paradigm candidate '
-                '(portfolio-set --slot explore) or formally close saturated families and pivot.'
+                'Use the existing evidence to explain the plateau and choose a test that separates '
+                'plausible causes. For example, inspect counterexamples, benchmark failures or execution '
+                'traces as appropriate. Continue, revise or replace the method on that basis.'
             )
             if p['mode'] != 'resume':
                 action, reason = 'fresh', 'macro-review-plateau'
@@ -705,9 +697,24 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
+    open_choice = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
+                   and not active_job_running and not has_pending_receipts and phase.lower() != 'confirmation'
+                   and not (isinstance(last, dict) and last.get('status') == 'waiting'))
+    packet = task
+    assignment = 'Use the dispatch and current evidence to carry out the assigned work, then hand back useful changes/results.'
+    if (open_choice and origin == 'previous-work-result.next_task'
+            and kind_low not in ('confirmation', 'replication', 'reproduction')):
+        packet = {}
+        if task['project_objective']:
+            packet['project_objective'] = task['project_objective']
+        packet['previously_suggested_next_task'] = {'kind': kind, 'suggestion': objective, 'source': origin}
+        packet.update((k, v) for k, v in task.items()
+                      if k not in ('project_objective', 'objective', 'objective_source', 'kind'))
+        assignment = ('Follow the current user instructions and agreed scope. For open decisions, choose the action '
+                      'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
     parts = [
-        'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(task, ensure_ascii=False),
-        'Perform the concrete work above, then hand back useful changes/results. Do not turn missing metadata into preparation or approval work. '
+        'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(packet, ensure_ascii=False),
+        assignment + ' Do not turn missing metadata into preparation or approval work. '
         'A new metric is not required for coding, implementation repair or useful analysis to count. '
         'Select and improve methods; a scoped negative result or missing confirmation does not reject a whole direction. '
         'Current user guidance overrides a suggested next task. Relevant skill paths are optional focused entrypoints, '
@@ -718,7 +725,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
     if pending_receipts:
-        parts.append('DELIVERED JOB RECEIPTS (actual producer outputs; revise or keep planned next task accordingly):\n' +
+        parts.append('DELIVERED JOB RECEIPTS: First harvest the measured outcomes with their conditions. '
+                     'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
+                     'Follow current user guidance and assigned replications. In guided mode, return the proposed next move to the user.\n' +
                      json.dumps(pending_receipts, ensure_ascii=False)[:6000])
     if action == 'fresh':
         for f in files:
@@ -734,6 +743,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      (', '.join(changed) or '(none among tracked memory files)'))
     if isinstance(last, dict) and last:
         parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(last))
+    if open_choice:
+        decision = ('When the next research choice is yours, treat the inherited next_task as a proposal. '
+                    'Use the project objective and the latest scoped evidence to decide which uncertainty matters, '
+                    'what result would change your view, and which action to take now. '
+                    'Carry out assigned replications and fixed protocols as specified.')
+        observation = first(fields, ['prep.last_informative_observation', 'last_informative_observation'])
+        if observation:
+            decision += '\nRecorded observation (research-state.yaml): ' + excerpt(str(observation), 480)[0]
+        parts.append(decision)
     parts.append('At completion, optionally write %s as JSON with status, summary, artifact_refs, '
                  'metrics (only actually observed values with their conditions), and next_task {kind, objective}. '
                  'Partial/waiting work is valid. Missing JSON is compatible and does not stop the campaign. '
@@ -753,11 +771,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             parts.append(
                 'SANDBOX GRADUATION & REAL-BENCHMARK GATE TRIGGERED (consecutive_toy_runs=%d/%d, real_scale=%d, recent_toy=%s): '
                 'Tactical next_task deferred (%s). '
-                'Required break out of toy/micro-scale retention: '
-                '(1) freeze/retire synthetic puzzles, cached/frozen linear readout probes, micro-subsets (n<=64), and <=10-step loops; '
-                '(2) inspect real local datasets, pretrained models, and benchmark evaluators named in CHARTER.md/workspace; '
-                '(3) launch a real GPU training/evaluation run (>64 samples, meaningful training horizon, fixed real-benchmark eval_contract) instead of spending standalone turns on CPU FakePolicy/mock harnesses; '
-                '(4) close or replace any SATURATED explore slot in .lemvo-portfolio.json.' % (
+                'Move from setup checks to evidence for the stated claim. Choose an appropriate target condition '
+                'from the charter, such as a benchmark population, a representative workload or a conjecture’s boundary case.' % (
                     strategy.get('consecutive_toy_runs', 0),
                     strategy.get('max_consecutive_toy_runs', 6),
                     (strategy.get('fidelity_counts') or {}).get('real_or_standard', 0),
@@ -768,7 +783,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         elif macro_review_active:
             parts.append(
                 'MACRO REVIEW GATE TRIGGERED (streak_since_last_review=%d/%d, total_streak=%d): '
-                'Tactical next_task deferred (%s). Conduct Error-Driven First-Principles diagnosis on real benchmark predictions and T2/T3 synthesis per macro-strategy.md.' % (
+                'Tactical next_task deferred (%s). Use the evidence behind the plateau to select the next discriminating test.' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
@@ -778,14 +793,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         elif macro_review_harvest_gate:
             extra_sbx = ''
             if strategy.get('sandbox_graduation_armed'):
-                extra_sbx = ' Do NOT launch new synthetic/toy/cached-readout/micro-scale jobs; prepare to graduate to real local benchmarks.'
+                extra_sbx = ' Use those results to select a test under the target conditions in the charter.'
             parts.append(
                 'MACRO REVIEW HARVEST GATE (streak_since_last_review=%d/%d, total_streak=%d): '
                 'First harvest and log the delivered job receipts into the experiment ledger. '
                 'If none achieves a verified breakthrough over the anchor, do NOT launch new '
                 'T0/T1 parameter, LR, weight, or checkpoint-soup runs on SATURATED families; '
-                'inspect failure cases (record-failure-taxonomy) and propose a code-level T2/T3 '
-                'mechanism, formally close saturated families, or enter WAITING_USER.%s' % (
+                'inspect why the method stalled and select a discriminating test, close saturated families, '
+                'or enter WAITING_USER when user input is required.%s' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
@@ -797,8 +812,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'PLATEAU ADVISORY (streak_since_last_review=%d/%d, total_streak=%d): '
                 'Multiple recent T0/T1 runs did not exceed calibrated breakthrough criteria. '
                 'If your current task is a planned replication, confirmation draw, or justified step, proceed directly. '
-                'If in open exploration on a saturating family, consider inspecting 20-50 concrete real-benchmark failure cases '
-                '(record-failure-taxonomy), opening an orthogonal T2/T3 explore slot (portfolio-set), or explicitly retiring a closed family.' % (
+                'If the direction is open, inspect the evidence for the plateau and choose whether to improve, '
+                'test or retire the current method.' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
@@ -807,7 +822,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if strategy.get('sandbox_retention_detected') and not sandbox_graduation_triggered:
             parts.append(
                 'SANDBOX GRADUATION IN PROGRESS (consecutive_toy_runs=%d/%d): '
-                'Complete a real-scale benchmark run on GPU now; logging >=2 more toy/synthetic/micro-scale runs will re-trigger the hard gate.' % (
+                'Select a test that addresses the project claim under its target conditions. '
+                'Logging >=2 more toy/synthetic/micro-scale runs will re-trigger the hard gate.' % (
                     strategy.get('consecutive_toy_runs', 0),
                     strategy.get('max_consecutive_toy_runs', 6),
                 )
@@ -816,7 +832,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if sat_explore:
             parts.append(
                 'PORTFOLIO SLOT WARNING: explore slot family (%s) is SATURATED with 0 breakthroughs past saturation. '
-                'Close it via portfolio-set --status closed or replace it with an orthogonal real-scale T2/T3 family.' % (
+                'Continue if evidence supports a specific remaining test. Otherwise revise or close the family. '
+                'If revising, identify what changes how the method works; renaming it changes only its label.' % (
                     ', '.join(sat_explore)
                 )
             )

@@ -10,7 +10,7 @@ argument-hint: <research-question-or-project-dir>
 
 **核心原则**：
 - 进入循环后不为日常决策请示用户 —— 通过 `to_human/` 进展报告与可机读状态让用户随时介入纠偏。
-- **反小农微雕（Anti-Incrementalism）**：实验自由应体现在问题重建模、数据/表征/目标函数/推理算法等 **`T2`/`T3` 实质创新**，而非长期停留在单一已饱和家族上调 `T0`/`T1` 参数、系数或步数。工程冒烟可以从简，科学思路不得因循守旧。
+- **开放研究**从用户想解决的问题选下一步。设想结果成立后能解释什么现象、改变哪项判断或解除什么限制，再选能区分关键解释的工作。贡献可来自证明、测量、系统设计或实验。复现、调优等明确委托直接按约定目标完成。
 - **近邻存在 ≠ 否决**：已有相似工作用于拆解父实现与构造明确 `delta` 声明，不得只凭文献接近就关闭方向；同理，单次实现崩溃或测量不清只限缩当前对象，不判全家族无效。
 
 ## 运行模式（`.lemvo-mode`，单一权威来源）
@@ -44,21 +44,19 @@ BOOTSTRAP（轻量，一次）
   区分受托基线任务 vs 开放探索课题（详见 references/rq-gates.md）：
   - 受托/基线复现：紧凑 Scope & Eval Contract 核对 → 直接进基线与代码验证（跳过 Gate 0/多 RQ 发散）
   - 开放探索：literature-review 摸底（按实际可用检索工具）→ Gate 0/1 FINER 摸底（非否决门）
-  → 锁定评估基准（eval_baseline / eval_contract / noise_band / direction）
-  → 初始化 .lemvo-portfolio.json 正交策略槽与首个可运行 T2/T3 机制假设
+  → 为当前比较确定证据与口径（可测指标沿用 eval_contract）。开放探索按问题选择首项工作与 .lemvo-portfolio.json 中的路线
 
 INNER LOOP（快速、分层记录、防重）
   前置检查：先核 RESEARCH STRATEGY LEDGER 与 check-dup（禁止重复 config_fingerprint）
   选步执行：标注 intervention_tier (T0/T1/T2/T3) 与 family_id → 运行 → 按对比口径测量
   结果记账：logs/experiments.jsonl + results.tsv；小正信号按 r29 A7 留证但不重置平台期计数
-  成长期保护：新 T2/T3 explore 家族享 2-3 轮 INCUBATING 保护期，不因首跑粗版低于老 champion 即斩杀
+  成长期保护：新家族可继续发展。已有证据若支持更有价值的问题，也可马上转向。
 
 OUTER_MACRO_REVIEW（平台期提醒 / 可选强制门控 + 错例第一性原理驱动）
-  触发条件：自上次评审后累计 ≥5 轮无校准突破的 T0/T1 改动。默认 advisory 模式保留原定复现/
-           确认任务并注入 PLATEAU ADVISORY；仅当配置 macro_review_mode=gate 时才以 fresh 会话派发 kind=macro_review
-  探索建议：1) 处于开放探索而非既定复测时，先抽 20-50 个失败样例写 Failure Taxonomy (record-failure-taxonomy)
-           2) 单次变体 rejected 不关停整个家族；仅在显式家族级退休决定后才停止对饱和老家族堆叠 T1
-           3) 结合 brainstorming-research-ideas 与 paradigm-shift-probe 产出正交 T2/T3 方案
+  派发：平台期默认附带 PLATEAU ADVISORY。配置 gate、平台期自动升级或沙盒滞留触发时，可派发 macro_review。
+        用户消息与在途作业优先。待结算的回执先收取。计数与触发细则见 references/macro-strategy.md。
+  探索建议：从足以改变研究判断的观察出发，区分现象与原因，再选择深化、区分解释或转向。
+           保存旧结果及适用范围。问题改变时可换操作、比较对象和评估方法，无须重跑无关历史对照。
               → DEEPEN（深挖有效新机制）/ BROADEN / PIVOT / 约束复审 / CONCLUDE
 
 FINALIZE

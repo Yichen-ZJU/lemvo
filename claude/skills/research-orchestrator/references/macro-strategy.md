@@ -10,8 +10,8 @@
 |---|---|---|---|
 | **T0** | 复现、seed 复测、纯算力/步数加倍（`2x`/`3x`）、工程修 bug / baseline | `seedvar`, `budget2x`, `backbone512` | 计入非突破增量计数（除非首轮 baseline 或有效突破） |
 | **T1** | 超参、loss 系数、权重重排、课程顺序、checkpoint soup / 投票、小 trick | `lambda=0.1`, `order-last`, `soup3`, `margin` | 若未突破 `noise_band` / 有利显著性，`incremental_streak + 1` |
-| **T2** | 新机制、新目标函数结构、面向真实输入的新反事实/课程数据构造、新推理期搜索或校验算法（**合成玩具谜题如 `grid*`/红圆场景仅作 `T0` 冒烟，不计作 `T2`**） | `new_mechanism`, `verifier`, `counterfactual_gen`, `incubate` | 立即清零 `incremental_streak`；进入 `INCUBATING` 保护期 |
-| **T3** | 架构级重构、表征/介入空间切换、多阶段问题重建模 | `arch`, `representation`, `steer_vec`, `leap` | 立即清零 `incremental_streak`；进入 `INCUBATING` 保护期 |
+| **T2** | 新机制、新目标函数结构、改变有效输入或反馈的数据构造、新的搜索或校验算法 | `new_mechanism`, `verifier`, `counterfactual_gen`, `incubate` | 按同口径锚点和家族孵化状态记账（见第 2、5 节） |
+| **T3** | 架构级重构、表征/介入空间切换、多阶段问题重建模 | `arch`, `representation`, `steer_vec`, `leap` | 按同口径锚点和家族孵化状态记账（见第 2、5 节） |
 
 ## 2. 噪声带 vs 突破判定（方向敏感 + 保留 `r29 A7`）
 
@@ -32,9 +32,9 @@
 
 ## 4. 错例驱动的第一性原理诊断（Error-Driven Design）
 
-进入平台期分析或 `OUTER_MACRO_REVIEW` 后，**禁止直接拍脑袋提参数/系数小改动**，建议按序执行：
+平台期复审可从一个会改变选题或方法的观察开始。证据的形式取决于问题。
 
-1. 从**真实目标域/标准基准预测**（禁止用合成玩具谜题代替，除非合成基准正是课题显式章程）中抽取当前最强实现的 **20–50 个具体失败样本**（或对照差错最大簇）；
+1. 分析目标条件下的典型失败、一个有区分力的反例，或在什么负载下观察到瓶颈。
 2. 归纳失败根因分布（如信息缺失、表征坍缩、训练-推理目标错配、监督冲突、边界脆弱性等），落盘记录：
    ```bash
    python3 <templates>/research-strategy.py record-failure-taxonomy \
@@ -42,14 +42,14 @@
      --summary "主失败模式集中在..." \
      --modes-json '[{"mode":"representation_bleed","count":18,"fraction":0.45}]'
    ```
-3. **瓶颈驱动的建设性文献借鉴（按需，仅借机制、不做查新否决）**：带着头号失败根因定向检索 **2–4 篇**相关论文，提取可迁移的训练目标、表示解耦或推理机制，写入 `literature/` 与 `transfer_map`（细则见 `shared-references/grounded-ideation.md` 与 `shared-references/neighbor-to-method.md`）。优先用已挂载的 `alphaxiv`/`arxiv` MCP；在无头/隔离 wrapper 会话（仅开放 `Bash`）中可直接调用零密钥脚本：
+3. 借鉴文献时选择能帮助解释现象或改变设计的来源，从原文还原实际操作、所需条件及其在当前问题中的作用。按需更新已有 `literature/` 与 `transfer_map`（见 `shared-references/grounded-ideation.md` 与 `shared-references/neighbor-to-method.md`）。可用 `alphaxiv`/`arxiv` MCP 或现有脚本：
    ```bash
    python3 <templates>/paper-search.py search "<bottleneck keywords>" --limit 5
    python3 <templates>/paper-search.py read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --query "<keywords>" --save literature/<slug>.md
    python3 <templates>/paper-search.py similar <arxiv_id> --limit 5
    ```
    **硬红线**：文献仅用于借鉴思想与机制构造，**不做突破后查新，不得因局部相似或重叠而否定有效路线**。
-4. 针对占比最大的根本瓶颈，结合上述借鉴机制设计正交于饱和家族的 **`T2` 或 `T3` 候选方案**；若当前方向所有根本路径均已被证据封顶，再正式形成家族级退役结论。
+4. 用能区分解释的比较、推导或实现推进关键问题。低频但代价高的失败也值得研究。可暂存当前版本，家族级结论仍限于证据覆盖的条件。
 
 ## 5. 双槽组合探索、成长期保护与家族级关闭边界
 
@@ -80,9 +80,6 @@ python3 <templates>/research-strategy.py log-experiment \
 
 ## 7. 反玩具沙盒滞留与真实基准毕业门（Anti-Toy-Sandbox & Real-Scale Graduation Gate）
 
-工程冒烟允许小步验证，但禁止在玩具沙盒（synthetic `grid*`/简化图形场景、冻结特征线性/readout 探针、`n <= 64` 微子集或 `<= 10` 步极短更新、以及不断重命名 `eval_contract` 的合成种子）上无限微调自娱：
+先判断当前设置能否支持打算主张的结论。受控环境可直接研究一个机制。若主张涉及真实部署、跨域迁移或端到端行为，就在保留这些条件的设置中取得证据。比较时保持同一估计对象和口径。转向新的问题可另建比较并保留原记录。
 
-1. **沙盒冒烟上限与强制毕业门**：`research-strategy.py` 对每条已完成实验执行 `classify_fidelity()` 判定（`toy_or_micro` vs `real_or_standard`）；当连续 `toy_or_micro` 完成实验数达到 `max_consecutive_toy_runs`（默认 `6`，强烈建议 `1–2` 次冒烟后即毕业）且未配置 `allow_synthetic_campaign: true` 时，`work-unit.py` 自动触发 **`SANDBOX_GRADUATION_GATE`**（`fresh` 会话），冻结/退场玩具沙盒并要求直接在工作区/`CHARTER.md` 指定的真实本地数据集、预训练模型与固定真实基准（如 `MMStar`、`POPE`、`ScienceQA`、`Vision-OPD` 等，需 `n > 64`、真实训练步数与固定 `eval_contract`）上启动 GPU 实验；触发后若未完成真实尺度实验又连续记录 `>= 2` 次玩具/微尺度实验，硬门立即再次触发。
-2. **禁止 `eval_contract` 漂移躲避锚点比较**：不要为每一批合成试次更换 `eval_contract` 或 `split` 名称，应在真实基准上锁定统一固定合约与锚点。
-3. **禁止独立 CPU `FakePolicy`/mock 拖延轮**：当工作区已有真实模型权重、真实数据与可用 GPU 时，用极短真实批次或直接提交真实 GPU worker 完成必要校验，不得将整轮用于编写独立的 `FakePolicy`/mock 脚手架而不推进真实实验。
-4. **合成专项豁免**：仅当 `CHARTER.md` 与研究目标本身就是研究合成/人工构造基准时，方可在 `.lemvo-strategy-policy.json` 或 `research-state.yaml` 的 `strategy:` 下显式设置 `allow_synthetic_campaign: true`。
+运行时 `classify_fidelity()` 根据可见元数据标记 `toy_or_micro` 或 `real_or_standard`。连续微型记录达到 `max_consecutive_toy_runs`（默认 `6`）时，`work-unit.py` 可派发 `SANDBOX_GRADUATION_GATE`。未取得对应进展且又出现 `>= 2` 条微型记录时可再次派发。分类仅反映运行特征，不能证明研究主张。以合成条件本身为目标的课题可按原有 `allow_synthetic_campaign` 配置运行。

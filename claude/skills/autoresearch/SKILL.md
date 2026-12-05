@@ -39,7 +39,7 @@ Session files: `autoresearch.md`, `autoresearch.sh`, `autoresearch.jsonl`, `resu
 
 | | 交互式（默认） | 无人值守（`claude -p` / program.md 驱动） |
 |---|---|---|
-| 停止建议 | 只是建议，用户决定 | 不停止；停滞 → 强制"升级 / 机制跃迁" |
+| 停止建议 | 用户决定 | 局部路线停滞时自主修订或交回外循环，在授权范围内继续 |
 | 硬停止 | maxIterations / 用户打断 | maxIterations / timeout |
 | 问用户 | 环境选择、计划确认、停滞建议 | 不问（NEVER STOP） |
 
@@ -61,7 +61,7 @@ Session files: `autoresearch.md`, `autoresearch.sh`, `autoresearch.jsonl`, `resu
 
 ## Step 1: Gather
 
-如果 `autoresearch.md` 和 `autoresearch.jsonl` 已存在，问用户续跑还是新开。`CHANGELOG.md` 存在则先读最近条目。
+已有循环按用户或上游指定的续跑意图处理，读取最近变更。交互模式下仅在续跑与新开确有歧义时询问。
 
 否则收集（一次问完）：
 - 优化目标、benchmark 命令、指标名/单位/方向
@@ -78,11 +78,11 @@ Session files: `autoresearch.md`, `autoresearch.sh`, `autoresearch.jsonl`, `resu
 
 ## Step 2: Environment
 
-用 `AskUserQuestion` 让用户选：Local / 新 git 分支 / venv / Docker / Modal / RunPod（详见 `docker`、`modal-compute`、`runpod-compute` skills）。没有明确答案不继续。
+沿用任务包、调用方或用户已经选定且获授权的环境。交互模式下，若可选环境会改变成本或访问范围，请用户选择。无人值守时按已有授权调度，缺少必要配置时报告具体缺口。
 
 ## Step 3: Confirm
 
-展示完整计划（目标、命令、范围、环境、Guard、min_delta、迭代数、模式），用户确认后才启动。
+交互模式下展示计划并确认尚未决定的范围和资源。已授权批次或无人值守任务直接执行约定计划。
 
 ## Step 4: 循环
 
@@ -98,7 +98,7 @@ Session files: `autoresearch.md`, `autoresearch.sh`, `autoresearch.jsonl`, `resu
 
 ### 4.2 选步（策略表，证据与错例驱动）
 
-**新机制与错例分析的明确路由**：用户要求“想想有什么值得做的/提出下一种方法”，或进入 `escalate` / `incubate` / `leap`（包括连续 `T0`/`T1` 平台触发 `OUTER_MACRO_REVIEW`）时：先抽取当前最强模型的 **20–50 个失败案例归纳 Failure Taxonomy**（必要时运行 `research-strategy.py record-failure-taxonomy`），再读取 [macro-strategy](../research-orchestrator/references/macro-strategy.md)、[brainstorming-research-ideas](../brainstorming-research-ideas/SKILL.md) 与 [neighbor-to-method](../shared-references/neighbor-to-method.md)，生成**正交的 `T2`/`T3` 机制或架构方案**。已有明确 `T2`/`T3` 改法时直接实施。scale=params 仍尊重用户所选范围：范围内构思配方，需要结构性改动则交回外循环处理范围调整。
+开放选步时，看现有结果揭示了哪个值得解释的差异，并选择能区分解释的工作。扩跑应能解决一个仍会影响决策的不确定性。明确委托和已有可行改法直接执行，尊重 `scale=params` 等用户范围。需要构思时可用 [macro-strategy](../research-orchestrator/references/macro-strategy.md)、[brainstorming-research-ideas](../brainstorming-research-ideas/SKILL.md) 与 [neighbor-to-method](../shared-references/neighbor-to-method.md)。
 
 | 选步 | 触发 | 层级 | 动作 |
 |---|---|---|---|
@@ -106,7 +106,7 @@ Session files: `autoresearch.md`, `autoresearch.sh`, `autoresearch.jsonl`, `resu
 | 反转 `reverse` | 上轮变差 | T1 | 同杠杆反方向 |
 | 换杆 `switch` | 上轮无变化 | T1/T2 | 换模块/换特征/换约束（不得在同一饱和小参数内微调打转） |
 | 孵化 `incubate` | 新启用 `T2`/`T3` 家族前 2–3 轮 | T2/T3 | **成长期保护**：允许粗糙初版暂低于老 champion，重在诊断改善与打通链路，不因首跑输老精调基线立刻 revert 判死 |
-| 跃迁 `leap` | 主线陷入 `T0`/`T1` 平台（连续 ≥4-5 轮未破噪声带）或 `macro_review` 触发 | T2/T3 | 先做错例 Failure Taxonomy，直接做机制/数据构造/训练或推理范式重构 |
+| 跃迁 `leap` | 当前路径难以回答目标问题，或平台期提示值得复审 | T2/T3 | 依据已有证据改变干预位置、方法或所研究的问题 |
 | 升级 `escalate` | 连续多轮无真实突破或发现当前表示/目标上限 | T2/T3 | 合并历次 near-miss / 机制替换 / 读文献切新方向 |
 | 简化 `simplify` | 指标持平但代码更少更稳 | T1 | 保留，记 keep（简洁性胜利） |
 
@@ -135,7 +135,7 @@ $\lambda=0$ 退化等价性，确认与基准 `Trainer.training_step` 梯度尺�
 历史误伤试次同步标记 `IMPLEMENTATION_INVALID` + `retracted: true`（同步 `logs/experiments.jsonl`、
 `research-state.yaml` 与 `findings.md`），不判方法家族失败；修复后只复查受影响行为。
 评测路径可信且改动可运行，就进入本轮真实实验；不为凑齐检查形式推迟执行。
-**禁止滞留玩具沙盒与独立 CPU FakePolicy 空转**：合成玩具谜题（`grid*`/简化几何）、冻结特征线性/readout 探针及 `n <= 64` / `<= 10` 步微运行仅允许作 `1–2` 次冒烟校验，之后必须直接毕业到真实本地数据集、预训练模型与固定真实基准 `eval_contract`；有可用 GPU 时禁止单独占一轮编写 `FakePolicy`/mock 脚手架，且必须如实将基线/折内复测记为 `T0`、冻结特征探针与饱和族后续微调记为 `T1`（不得虚标为 `T2`）。
+选择能体现目标条件的开发比较。简化任务可以隔离机制，其结果只支持保留下来的条件。若省去的输入、反馈、负载或假设恰是主张的关键，就在能体现该条件的设置中继续。同样的判断也适用于大型基准和真实数据。
 
 ### 4.4 Run（防上下文爆炸）
 ```bash
@@ -167,7 +167,7 @@ Guard 失败 → 无论指标如何都 revert（保护可运行分支），记 `
 
 ### 4.9 Checkpoint（每 5 轮）
 趋势分析：各 `T0`–`T3` 层级占比、饱和家族列表、是否连续在噪声带内波动、最大单次飞跃、错例根因是否缓解。
-输出建议：**continue / leap-to-T2-T3 / change-strategy / stop**（交互式=建议；无人值守=平台期强制 `leap`/`escalate`）。
+输出建议：**continue / leap-to-T2-T3 / change-strategy / stop**，根据目标与证据选择。
 
 ### 4.10 停滞与跃迁规则
 触发条件（满足任一）：
@@ -176,7 +176,7 @@ Guard 失败 → 无论指标如何都 revert（保护可运行分支），记 `
 
 处置：
 - 交互式 → 列出饱和家族与 `T0`/`T1` 空转统计，向用户展示 Failure Taxonomy 与 `T2`/`T3` 跃迁方案建议；
-- 无人值守 → **禁止继续加一轮同家族 `T1` 微调**，必须先做错例 Failure Taxonomy，再按 4.2 路由执行正交的 `leap`/`incubate` 新机制（`T2`/`T3`），并记入 jsonl。
+- 无人值守 → 在授权范围内按 4.2 选择能推进问题的工作。可暂存当前实现、直接修订或转交外循环换向，保留已观测的收益及失败条件。
 
 停滞升级选步**只能在当前 envelope（约束清单、预算、eval contract）内**进行。
 升级跃迁后仍停滞、或判断需要改动 envelope 本身（换评估命名空间、放宽局部

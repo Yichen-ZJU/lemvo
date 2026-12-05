@@ -82,13 +82,61 @@ class WorkUnits(unittest.TestCase):
         unit = work.load(self.td/'work-unit.json')
         self.assertEqual(unit['objective'], 'Implement the alternate selector now')
         self.assertEqual(unit['current_input_kind'], 'user')
-        self.assertIn('NEW CURRENT GUIDANCE', self.output.read_text(encoding='utf-8'))
+        prompt = self.output.read_text(encoding='utf-8')
+        self.assertIn('NEW CURRENT GUIDANCE', prompt)
+        self.assertEqual(json.loads(prompt.splitlines()[1])['objective'], 'Implement the alternate selector now')
 
     def test_runtime_summary_does_not_override_previous_next_task(self):
         self.write('.lemvo-last-work-result.json', {'next_task': {'objective': 'Build current candidate'}})
         os.environ['LEMVO_MESSAGE_KIND'] = 'runtime'
         self.prepare()
         self.assertEqual(work.load(self.td/'work-unit.json')['objective'], 'Build current candidate')
+
+    def test_open_handoff_carries_scoped_observation_across_fresh_and_resume(self):
+        state = Path('research-state.yaml')
+        state.write_text('project:\n  question: Why do tail requests stall?\n'
+                         'research_plan:\n  stage: experiment\n  method_branch: parent-A\n'
+                         'prep:\n  last_informative_observation: Only writes stall during flush.\n', encoding='utf-8')
+        self.write('.lemvo-last-work-result.json',
+                   {'next_task': {'kind': 'experiment', 'objective': 'Increase the queue depth'}})
+        for action in ('fresh', 'resume'):
+            if action == 'resume':
+                self.previous()
+            self.assertEqual(self.prepare()['session_action'], action)
+            prompt = self.output.read_text(encoding='utf-8')
+            self.assertIn('Why do tail requests stall?', prompt)
+            self.assertIn('Recorded observation (research-state.yaml): Only writes stall during flush.', prompt)
+            self.assertIn('treat the inherited next_task as a proposal', prompt)
+            self.assertEqual(work.load(self.td/'work-unit.json')['objective'], 'Increase the queue depth')
+            packet = json.loads(prompt.splitlines()[1])
+            self.assertEqual(next(iter(packet)), 'project_objective')
+            self.assertEqual(packet['previously_suggested_next_task']['suggestion'], 'Increase the queue depth')
+            self.assertNotIn('objective', packet)
+            self.assertNotIn('carry out the assigned work', prompt)
+        state.write_text('research_plan:\n  stage: experiment\n', encoding='utf-8')
+        self.prepare()
+        packet = json.loads(self.output.read_text(encoding='utf-8').splitlines()[1])
+        self.assertNotIn('project_objective', packet)
+        self.write('.lemvo-last-work-result.json', {'next_task': {'kind': 'replication', 'objective': 'Repeat fixed workload'}})
+        self.prepare()
+        packet = json.loads(self.output.read_text(encoding='utf-8').splitlines()[1])
+        self.assertEqual(packet['objective'], 'Repeat fixed workload')
+        self.assertNotIn('previously_suggested_next_task', packet)
+        Path('.lemvo-mode').write_text('guided')
+        self.prepare()
+        self.assertNotIn('treat the inherited next_task as a proposal', self.output.read_text(encoding='utf-8'))
+
+    def test_sandbox_review_preserves_synthetic_target_and_allows_non_gpu_work(self):
+        Path('CHARTER.md').write_text('Study worst-case complexity on synthetic graphs.', encoding='utf-8')
+        Path('logs').mkdir()
+        Path('logs/experiments.jsonl').write_text('\n'.join(
+            json.dumps({'exp_id': 'toy-graph-%d' % i, 'metric': 0.5, 'outcome': 'done'})
+            for i in range(6)), encoding='utf-8')
+        self.assertTrue(self.prepare()['sandbox_graduation_triggered'])
+        prompt = self.output.read_text(encoding='utf-8')
+        self.assertIn('If a synthetic task is itself the target, retain it', prompt)
+        self.assertNotIn('on GPU', prompt)
+        self.assertNotIn('>64 samples', prompt)
 
     def test_current_guidance_skips_queue_metadata_and_empty_headers(self):
         body = ('<!-- message_id: q-1 -->\n<!-- created: now -->\n'
@@ -524,6 +572,10 @@ class WorkUnits(unittest.TestCase):
         prompt = self.output.read_text(encoding='utf-8')
         self.assertIn('DELIVERED JOB RECEIPTS', prompt)
         self.assertIn('0.78', prompt)
+        self.assertIn('First harvest the measured outcomes with their conditions', prompt)
+        self.assertIn('keep or rewrite your proposed next_task', prompt)
+        self.assertIn('Follow current user guidance and assigned replications', prompt)
+        self.assertIn('In guided mode, return the proposed next move to the user', prompt)
 
     def test_retraction_and_unreadable_warnings_surface_in_prompt(self):
         Path('research-state.yaml').write_text('project:\n  objective: Demo\n', encoding='utf-8')
