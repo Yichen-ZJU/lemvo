@@ -952,6 +952,44 @@ class WorkUnits(unittest.TestCase):
             self.assertTrue(plan_c2['pi_arbiter_invoked'])
             self.assertTrue(plan_c2['pi_arbiter_reused_cached'])
             self.assertEqual(len(Path('.lemvo-pi-verdicts.jsonl').read_text(encoding='utf-8').splitlines()), 1)
+
+            # Once td_c1 has actually executed, negative-clause orthogonal follow-ups must NOT re-trigger PI
+            # or wipe the working session, and even a dormant-matching follow-up must HOLD without fresh-wipe loop
+            # or regressing onto td_c1's already-executed approved_next_action.
+            (td_c1 / 'result.json').write_text(json.dumps({'status': 'completed', 'engine_rc': 0}), encoding='utf-8')
+            Path('.lemvo-context-state.json').write_text(json.dumps({
+                'session_id': 'sid-after-c1', 'engine': 'codex', 'phase': 'experiment',
+                'method_branch': 'visual-value-clipping', 'session_turns': 1, 'total_tokens': 1000,
+                'created_epoch': time.time(),
+            }), encoding='utf-8')
+            Path('.autoloop-session-id').write_text('sid-after-c1', encoding='utf-8')
+            Path('research-state.yaml').write_text(
+                'project:\n  objective: Improve selective contrast quality and speed\n'
+                'research_plan:\n  stage: experiment\n  method_branch: visual-value-clipping\n'
+                'prep:\n  next_min_probe: Investigate orthogonal grounded coverage and normal continuation; keep posthoc branch selection dormant\n',
+                encoding='utf-8',
+            )
+            td_c3 = Path('turns/t_v308_c3')
+            plan_c3 = work.prepare(td_c3, self.input, td_c3 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(plan_c3['pi_arbiter_invoked'])
+            self.assertEqual(plan_c3['session_action'], 'resume')
+
+            # Positive dormant proposal after td_c1 executed holds without wiping session fresh or replaying c1 directive
+            Path('research-state.yaml').write_text(
+                'project:\n  objective: Improve selective contrast quality and speed\n'
+                'research_plan:\n  stage: experiment\n  method_branch: paired-sentence-evidence\n'
+                'prep:\n  next_min_probe: Run CLIP margin recalibration on selected39\n',
+                encoding='utf-8',
+            )
+            td_c4 = Path('turns/t_v308_c4')
+            plan_c4 = work.prepare(td_c4, self.input, td_c4 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertTrue(plan_c4['pi_arbiter_invoked'])
+            self.assertTrue(plan_c4['pi_arbiter_reused_cached'])
+            self.assertNotEqual(plan_c4['reason'], 'pi-arbiter-pivot')
+            wu_c4 = json.loads((td_c4 / 'work-unit.json').read_text(encoding='utf-8'))
+            obj_c4 = wu_c4.get('objective') or (wu_c4.get('previously_suggested_next_task') or {}).get('suggestion') or ''
+            self.assertIn('PI_DORMANT_HOLD', obj_c4)
+            self.assertNotIn('INDEPENDENT_PI_DIRECTIVE', obj_c4)
         finally:
             if old_mock is None:
                 os.environ.pop('LEMVO_PI_MOCK_VERDICT_JSON', None)

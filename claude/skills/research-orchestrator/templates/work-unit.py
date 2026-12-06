@@ -715,9 +715,12 @@ def _update_hypothesis_ledger(smod, verdict, packet, proposal_digest):
     preds = ledger.setdefault('predictions', {})
     pgs = packet.get('prediction_groups') or {}
     decision = verdict.get('decision')
-    dormant_ids = list(verdict.get('dormant_prediction_ids') or [])
-    if decision == 'DORMANT_AND_PIVOT' and verdict.get('target_prediction_id') and verdict['target_prediction_id'] not in dormant_ids:
-        dormant_ids.append(verdict['target_prediction_id'])
+    preserve_ids = set(verdict.get('preserve_prediction_ids') or []) | set(packet.get('promising_bounded_groups') or [])
+    dormant_ids = [pid for pid in (verdict.get('dormant_prediction_ids') or []) if pid and pid not in preserve_ids]
+    if decision == 'DORMANT_AND_PIVOT' and not dormant_ids and verdict.get('target_prediction_id'):
+        tpid = verdict['target_prediction_id']
+        if tpid not in preserve_ids:
+            dormant_ids.append(tpid)
     for dpid in dormant_ids:
         pg = pgs.get(dpid) or {}
         preds[dpid] = {
@@ -741,6 +744,37 @@ def _update_hypothesis_ledger(smod, verdict, packet, proposal_digest):
     atomic(HYPOTHESIS_LEDGER, ledger)
 
 
+def _pi_verdict_already_delivered(verdict, td):
+    """Return True if an executed prior turn already received this same PI verdict."""
+    if not isinstance(verdict, dict):
+        return False
+    turns_root = Path('turns')
+    if not turns_root.is_dir():
+        return False
+    p_dig = verdict.get('proposal_digest')
+    ev_dig = verdict.get('evidence_digests')
+    dec = verdict.get('decision')
+    td_name = Path(td).name if td is not None else ''
+    for child in sorted(turns_root.iterdir(), key=lambda x: x.name, reverse=True)[:40]:
+        if not child.is_dir() or child.name == td_name:
+            continue
+        pv = load(child / 'pi-verdict.json', None)
+        if not isinstance(pv, dict):
+            continue
+        same_verdict = bool(
+            (p_dig and pv.get('proposal_digest') == p_dig)
+            or (dec == 'DORMANT_AND_PIVOT' and ev_dig and pv.get('evidence_digests') == ev_dig and pv.get('decision') == dec)
+        )
+        if not same_verdict:
+            continue
+        res = load(child / 'result.json', None)
+        if isinstance(res, dict) and (res.get('engine_rc') == 0 or res.get('status') in ('completed', 'succeeded', 'waiting')):
+            return True
+        if (child / 'work-result.json').is_file():
+            return True
+    return False
+
+
 def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields, strategy, jobs, pending_receipts, smod, run_pi_arbiter=False):
     if not isinstance(strategy, dict):
         return None
@@ -758,7 +792,9 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
     pgs = strategy.get('prediction_groups') or {}
     matched_obj_pid = None
     if smod is not None and hasattr(smod, 'match_text_to_prediction_group'):
-        matched_obj_pid = smod.match_text_to_prediction_group(objective + ' ' + str(branch or ''), strategy)
+        matched_obj_pid = smod.match_text_to_prediction_group(objective, strategy)
+        if not matched_obj_pid and branch:
+            matched_obj_pid = smod.match_text_to_prediction_group(str(branch), strategy)
 
     triggered = []
     trigger_reasons = []
@@ -797,6 +833,10 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
         ):
             cached = dict(old_v)
             cached['reused_cached'] = True
+            cached['current_trigger_reasons'] = trigger_reasons
+            cached['matched_obj_pid'] = matched_obj_pid
+            if trigger_reasons == ['multi_dormant_plateau'] and _pi_verdict_already_delivered(cached, td):
+                return None
             atomic(td / 'pi-verdict.json', cached)
             return cached
 
@@ -1043,6 +1083,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and diag_churn_ready and not has_pending_receipts
     )
     deferred_objective = None
+    pi_already_delivered = bool(
+        isinstance(pi_verdict, dict)
+        and pi_verdict.get('reused_cached')
+        and _pi_verdict_already_delivered(pi_verdict, td)
+    )
     if macro_review_active:
         deferred_objective = objective
         kind = 'macro_review'
@@ -1079,7 +1124,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 action, reason = 'fresh', 'diagnostic-churn-gate'
         else:
             origin = 'runtime-macro-review-gate'
-            if isinstance(pi_verdict, dict) and pi_verdict.get('decision') in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION') and pi_verdict.get('approved_next_action'):
+            if (
+                isinstance(pi_verdict, dict)
+                and not pi_already_delivered
+                and pi_verdict.get('decision') in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION')
+                and pi_verdict.get('approved_next_action')
+            ):
                 origin = 'independent-pi-arbiter'
                 objective = 'INDEPENDENT_PI_DIRECTIVE (%s): %s' % (
                     pi_verdict.get('decision'),
@@ -1101,14 +1151,25 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and pi_verdict.get('decision') in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION')
         and pi_verdict.get('approved_next_action')
     ):
-        deferred_objective = objective
-        origin = 'independent-pi-arbiter'
-        objective = 'INDEPENDENT_PI_DIRECTIVE (%s): %s' % (
-            pi_verdict.get('decision'),
-            str(pi_verdict.get('approved_next_action'))[:600],
-        )
-        if p['mode'] != 'resume' and pi_verdict.get('decision') == 'DORMANT_AND_PIVOT':
-            action, reason = 'fresh', 'pi-arbiter-pivot'
+        if not pi_already_delivered:
+            deferred_objective = objective
+            origin = 'independent-pi-arbiter'
+            objective = 'INDEPENDENT_PI_DIRECTIVE (%s): %s' % (
+                pi_verdict.get('decision'),
+                str(pi_verdict.get('approved_next_action'))[:600],
+            )
+            if p['mode'] != 'resume' and pi_verdict.get('decision') == 'DORMANT_AND_PIVOT':
+                action, reason = 'fresh', 'pi-arbiter-pivot'
+        else:
+            matched_dorm = pi_verdict.get('matched_obj_pid')
+            if matched_dorm and matched_dorm in (strategy.get('dormant_groups') or []):
+                deferred_objective = objective
+                origin = 'independent-pi-arbiter-hold'
+                if not str(objective).startswith('PI_DORMANT_HOLD ('):
+                    objective = 'PI_DORMANT_HOLD (%s is DORMANT per prior PI verdict; hold unstarted variants and pivot to an unblocked direction): %s' % (
+                        matched_dorm,
+                        str(objective)[:450],
+                    )
     candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                        'research-log.md', 'prompt.txt']
     for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', 'logs/experiments.jsonl', 'results.tsv'):
@@ -1305,7 +1366,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         else:
             rev_g = strategy.get('review_required_groups') or []
             dorm_g = strategy.get('dormant_groups') or []
-            matched_p = smod.match_text_to_prediction_group(objective + ' ' + str(branch or ''), strategy) if (smod and hasattr(smod, 'match_text_to_prediction_group')) else None
+            matched_p = None
+            if smod and hasattr(smod, 'match_text_to_prediction_group'):
+                matched_p = smod.match_text_to_prediction_group(objective, strategy)
+                if not matched_p and branch:
+                    matched_p = smod.match_text_to_prediction_group(str(branch), strategy)
             if (rev_g or dorm_g) and (matched_p in (rev_g + dorm_g) or rev_g):
                 pgs = strategy.get('prediction_groups') or {}
                 hold_lines = [

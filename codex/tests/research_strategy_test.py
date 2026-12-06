@@ -1031,5 +1031,49 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertIsNotNone(vcd_pg)
         self.assertEqual(vcd_pg['status'], 'PROMISING_BOUNDED')
 
+    def test_v308_negative_clause_matching_and_dormant_pivot_target_not_marked_dormant(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'drift_1', 'family_id': 'selective-drift-1', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 45.0, 'outcome': 'NULL'},
+            {'exp_id': 'drift_2', 'family_id': 'selective-drift-2', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 45.1, 'outcome': 'NULL'},
+            {'exp_id': 'drift_3', 'family_id': 'selective-drift-3', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 45.0, 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+            {'exp_id': 'drift_4', 'family_id': 'selective-drift-4', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 44.9, 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+            {'exp_id': 'struct_1', 'family_id': 'structure-shuffle', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 56.2, 'outcome': 'OK'},
+            {'exp_id': 'clip_selected39_a', 'family_id': 'clip-a', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.0, 'outcome': 'NULL'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        # PI marks selective_visual_drift_contrast dormant while pointing target_prediction_id at the pivot destination.
+        verdict = {
+            'decision': 'DORMANT_AND_PIVOT',
+            'target_prediction_id': 'wrong_or_black_image_logit_margin',
+            'dormant_prediction_ids': ['selective_visual_drift_contrast'],
+            'preserve_prediction_ids': [],
+        }
+        (self.root / '.lemvo-pi-verdicts.jsonl').write_text(json.dumps(verdict) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        self.assertIn('selective_visual_drift_contrast', snap['dormant_groups'])
+        self.assertNotIn('wrong_or_black_image_logit_margin', snap['dormant_groups'])
+
+        # Negative / exclusion / defer / generic continuation phrasing must NOT match dormant groups.
+        self.assertIsNone(strategy.match_text_to_prediction_group(
+            'Investigate an orthogonal training-free mechanism against the preserved parent; '
+            'keep selective visual drift dormant and defer shuffle final test until justified.',
+            snap,
+        ))
+        self.assertIsNone(strategy.match_text_to_prediction_group(
+            'Select a distinct mechanism addressing grounded coverage and normal continuation; '
+            'preserve fixed VTS+TKD, dormant branch exclusions, avoid tuning history.',
+            snap,
+        ))
+        # Positive proposal MUST still match its prediction group.
+        self.assertEqual(
+            strategy.match_text_to_prediction_group('Run selective visual drift factor controls on dev', snap),
+            'selective_visual_drift_contrast',
+        )
+        self.assertEqual(
+            strategy.match_text_to_prediction_group('Run CLIP margin recalibration on selected39', snap),
+            'posthoc_continuation_branch_selection',
+        )
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

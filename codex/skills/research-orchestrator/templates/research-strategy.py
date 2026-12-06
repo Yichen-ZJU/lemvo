@@ -1626,13 +1626,59 @@ def infer_prediction_group(record, fam='', explicit_ledger=None, existing_generi
     return pid, str(record.get('hypothesis') or ('Mechanism: ' + ' '.join(core_toks[:4])))
 
 
+def _strip_negative_proposal_clauses(text):
+    """Drop negative, dormancy, avoidance, or deferral clauses before proposal-to-group matching."""
+    raw = str(text or '')
+    if not raw.strip():
+        return ''
+    chunks = re.split(
+        r'(?:[.;,\n。；，]+|\b(?:and|while|but)\s+(?=(?:keep|leave|hold|avoid|defer|skip|drop|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|preserve|run|test|evaluate|validate|proceed|investigate|implement|build|select|pivot|use|focus|pursue)\b))',
+        raw,
+        flags=re.I,
+    )
+    kept = []
+    for ch in chunks:
+        s = ch.strip(' \t\r\n,.;:')
+        if not s:
+            continue
+        s_low = s.lower()
+        if re.match(
+            r'^(?:(?:keep|leave)\b.*\b(?:dormant|paused|inactive|disabled|off|frozen|held)\b|(?:hold|avoid|defer|skip|drop|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|instead\s+of|rather\s+than)\b|不要|别跑|避免|跳过|暂停|停用|放弃)',
+            s_low,
+        ):
+            continue
+        if re.search(r'\b(?:dormant|exclusions?|excluded)\b', s_low) and not re.search(
+            r'\b(?:reopen|reactivate|revive|unfreeze)\b', s_low
+        ):
+            continue
+        s_clean = re.sub(
+            r',?\s*\b(?:without|avoiding|excluding|instead\s+of|rather\s+than|other\s+than|not\s+repeating|not\s+retrying|deferring)\b[^,.;\n]*',
+            '',
+            s,
+            flags=re.I,
+        ).strip(' \t\r\n,.;:')
+        if s_clean:
+            kept.append(s_clean)
+    return ' '.join(kept)
+
+
 def match_text_to_prediction_group(query_text, snapshot):
     """Find the closest prediction_group in snapshot matching an objective/proposal text."""
     pgs = (snapshot or {}).get('prediction_groups') or {}
     if not pgs or not str(query_text or '').strip():
         return None
-    q_low = str(query_text).lower()
-    if re.search(r'(branch|continuation|rollback|sentence[-_\s]+boundary|same[-_\s]+prefix|paired[-_\s]+sentence|selected39|clip[-_\s]+select)', q_low):
+    cleaned = _strip_negative_proposal_clauses(query_text)
+    if not cleaned.strip():
+        return None
+    q_low = cleaned.lower()
+    if re.search(
+        r'(post[-_\s]*hoc|branch[-_\s]*(?:evidence|select\w*|repair|rerank\w*|replay|probe|rollout)|continuation[-_\s]*(?:branch|select\w*|rollback|repair|rerank\w*|replay|probe|scor\w*)|(?:cache[-_\s]*)?rollback|sentence[-_\s]+(?:boundary|select\w*|filter|probe)|same[-_\s]+prefix|paired[-_\s]+sentence|selected39|disjoint5|clip[-_\s]+(?:select\w*|margin|probe|grounding|lookahead|continuation))',
+        q_low,
+    ) or (
+        re.search(r'\b(?:continuation|branch|rollback|clip)\b', re.sub(r'\bnormal[-_\s]+continuation\b', '', q_low))
+        and re.search(r'(?:repair|selector|selection|reselect|replay|hybrid|alternative|rerank|lookahead|grounding|margin)', q_low)
+        and 'consensus' not in q_low and 'rhbench' not in q_low and 'vcd' not in q_low and 'drift' not in q_low
+    ):
         if 'posthoc_continuation_branch_selection' in pgs:
             return 'posthoc_continuation_branch_selection'
     if re.search(r'(black[-_\s]*image|wrong[-_\s]*image|shifted[-_\s]*image|consensus[-_\s]*margin|margin[-_\s]*control|black[-_\s]*contrast)', q_low):
@@ -2796,14 +2842,28 @@ def analyze(root=Path('.')):
     )
 
     verdicts_by_pid = {}
+    dormant_verdict_pids = set()
     for vdoc in pi_verdicts:
         if not isinstance(vdoc, dict):
             continue
+        dec = vdoc.get('decision')
         tpid = vdoc.get('target_prediction_id')
+        dpids = [d for d in (vdoc.get('dormant_prediction_ids') or []) if d]
+        pres_pids = set(d for d in (vdoc.get('preserve_prediction_ids') or []) if d)
+        for dpid in dpids:
+            if dpid not in pres_pids:
+                verdicts_by_pid[dpid] = vdoc
+                dormant_verdict_pids.add(dpid)
         if tpid:
-            verdicts_by_pid[tpid] = vdoc
-        for dpid in (vdoc.get('dormant_prediction_ids') or []):
-            verdicts_by_pid[dpid] = vdoc
+            if dec == 'DORMANT_AND_PIVOT':
+                # Only mark target_prediction_id dormant when dormant_prediction_ids was omitted.
+                if not dpids and tpid not in pres_pids:
+                    verdicts_by_pid[tpid] = vdoc
+                    dormant_verdict_pids.add(tpid)
+            else:
+                verdicts_by_pid[tpid] = vdoc
+                if dec == 'ALLOW_BOUNDED_PROBE':
+                    dormant_verdict_pids.discard(tpid)
     ledger_preds = (ledger_doc.get('predictions') or {}) if isinstance(ledger_doc, dict) else {}
     shared_budget = max(2, int(pol.get('shared_hypothesis_budget') or 4))
 
@@ -2834,13 +2894,7 @@ def analyze(root=Path('.')):
         )
         vdoc = verdicts_by_pid.get(pid)
         lentry = ledger_preds.get(pid) if isinstance(ledger_preds, dict) else None
-        is_dormant_verdict = bool(
-            vdoc and (
-                vdoc.get('decision') == 'DORMANT_AND_PIVOT'
-                or pid in (vdoc.get('dormant_prediction_ids') or [])
-            )
-            and not pg['reopen_approved']
-        )
+        is_dormant_verdict = bool(pid in dormant_verdict_pids and not pg['reopen_approved'])
         is_dormant_ledger = bool(
             isinstance(lentry, dict)
             and str(lentry.get('status') or '').upper() == 'DORMANT'
