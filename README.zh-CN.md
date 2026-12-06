@@ -3,13 +3,13 @@
 <h1 align="center">Lemvo</h1>
 <p align="center"><strong>会思考、会行动的科研 Agent。</strong><br>一套科研体系，两种 CLI 引擎。</p>
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/USAGE.zh-CN.md">指令与 Skill 详细手册</a> · <a href="docs/USAGE.md">Usage Guide (EN)</a></p>
 <p align="center">
-  <a href="https://yichen-zju.github.io/lemvo/?lang=zh">项目主页</a> ·
+  <a href="https://yichen-zju.github.io/lemvo/?lang=zh">网页主页</a> ·
   <a href="#quickstart">快速开始</a> ·
+  <a href="#commands">指令与 Skill 速查</a> ·
   <a href="#run-modes">运行模式</a> ·
-  <a href="demonstration/">实时演示</a> ·
-  <a href="https://github.com/Yichen-ZJU/lemvo/stargazers">Star Lemvo ↗</a>
+  <a href="demonstration/">实时演示</a>
 </p>
 
 <p align="center">
@@ -273,12 +273,30 @@ python3 console/install.py
 
 通过 SSH 端口转发打开页面；监控使用普通程序，不消耗模型调用。[安装、Windows 访问与功能范围](console/README.zh-CN.md)。
 
+<a id="commands"></a>
+## 核心指令与 Skill 速查
+
+完整参数说明、v3.0.7 四重防空转门控、控制台与 Windows 跨端命令以及 114 个技能说明，请查阅 **[详细使用指南（中文）](docs/USAGE.zh-CN.md)** 或 **[Commands & Skills Manual (English)](docs/USAGE.md)**。
+
+| 类别 | 核心命令 / 入口 | 作用 |
+|---|---|---|
+| **安装卸载** | `bash install.sh [--with-mcp]`（`claude/`） · `bash setup.sh install\|uninstall`（`codex/`） | 自动备份后安装 114 个科研技能、指令规范及可选 ArXiv MCP |
+| **自然语言入口** | `“我想研究 X 方向”` · `“继续上次的项目”` · `“把 experiments/ 整理写成 NeurIPS 初稿”` | 自动路由至 `research-orchestrator`、`deep-research`、`autoresearch`、`paper-production` |
+| **常驻控制器** | `bash "$RUN" start\|status\|switch\|advance\|steer\|purge <项目目录>` | 等待 GPU 时零模型调用（15 秒 CPU 心跳）、半/全自动热切换、原子投递人工指导 |
+| **策略门控 (`v3.0.7`)** | `python3 .../research-strategy.py analyze\|check-dup\|log-experiment\|portfolio-set\|record-failure-taxonomy` | `T0`–`T3` 分级与指纹去重；内置平台期、微缩沙盒、`&lt;2B` 小模型升级、反诊断空转四重门控及未记账作业回填 |
+| **文献检索** | `python3 .../paper-search.py search\|read\|similar` + ArXiv MCP | 优先 ArXiv 全文检索与版本号固定，自动落盘 `.provenance.md` 溯源 |
+| **单机监控台** | `~/.local/bin/lemvo-console start [--allow-controls] \| url \| status \| stop` | 同机多对话、作业与显卡浏览器看板（`python3 console/install.py`） |
+| **Windows 跨端调度** | `& "$HOME/.lemvo-desktop/lemvo.ps1" register\|start-worker\|start\|steer\|status\|handoff` | Windows 本地 Codex 负责决策，实验与台账留驻远程 SSH GPU 服务器 |
+
 ## 仓库结构与项目记忆
 
 ```text
 lemvo/
 ├── README.md                英文项目介绍与双端入口
 ├── README.zh-CN.md          中文项目介绍与双端入口
+├── docs/
+│   ├── USAGE.md             完整指令与 Skill 手册（英文）
+│   └── USAGE.zh-CN.md       完整指令与 Skill 手册（简体中文）
 ├── assets/                  共用品牌素材
 ├── claude/                  Claude Code 适配
 │   ├── install.sh

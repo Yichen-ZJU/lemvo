@@ -3,13 +3,13 @@
 <h1 align="center">Lemvo</h1>
 <p align="center"><strong>A research agent that thinks and acts.</strong><br>One research system. Two CLI engines.</p>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USAGE.md">Commands &amp; Skills Manual</a> · <a href="docs/USAGE.zh-CN.md">中文详细手册</a></p>
 <p align="center">
   <a href="https://yichen-zju.github.io/lemvo/?lang=en">Website</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#commands">Commands &amp; Skills</a> ·
   <a href="#run-modes">Run modes</a> ·
-  <a href="demonstration/">Live demo</a> ·
-  <a href="https://github.com/Yichen-ZJU/lemvo/stargazers">Star Lemvo ↗</a>
+  <a href="demonstration/">Live demo</a>
 </p>
 
 <p align="center">
@@ -273,12 +273,30 @@ python3 console/install.py
 
 Open the server's URL through SSH port forwarding. Monitoring uses ordinary code, with no model polling. [Setup, Windows access and coverage](console/README.md).
 
+<a id="commands"></a>
+## Commands & Core Skills Quick Reference
+
+For complete flags, v3.0.7 strategy gates, console & desktop controls, and the full 114-skill directory, read the **[Commands & Skills Manual (English)](docs/USAGE.md)** or **[指令与 Skill 详细手册 (中文)](docs/USAGE.zh-CN.md)**.
+
+| Category | Key Command / Entrypoint | Purpose |
+|---|---|---|
+| **Install** | `bash install.sh [--with-mcp]` (`claude/`) · `bash setup.sh install\|uninstall` (`codex/`) | Install 114 skills, instructions, and optional ArXiv MCP with atomic backup/rollback |
+| **Natural Language** | `"I want to research X"` · `"Continue this project"` · `"Turn experiments/ into a NeurIPS draft"` | Automatically triggers `research-orchestrator`, `deep-research`, `autoresearch`, `paper-production` |
+| **Resident Controller** | `bash "$RUN" start\|status\|switch\|advance\|steer\|purge <proj>` | Zero-LLM CPU polling (`15s`), guided/unattended hot switching, atomic guidance injection |
+| **Strategy Engine (`v3.0.7`)** | `python3 .../research-strategy.py analyze\|check-dup\|log-experiment\|portfolio-set\|record-failure-taxonomy` | `T0`–`T3` tracking, config deduplication, and 4 auto-escalation gates (plateau, toy/micro sandbox, `<2B` model scale, diagnostic churn) + unlogged job backfill |
+| **Literature Search** | `python3 .../paper-search.py search\|read\|similar` + ArXiv MCP | Full-text arXiv retrieval with version pinning and `.provenance.md` sidecars |
+| **Server Console** | `~/.local/bin/lemvo-console start [--allow-controls] \| url \| status \| stop` | Multi-session browser monitor & controller dashboard (`python3 console/install.py`) |
+| **Windows Dispatch** | `& "$HOME/.lemvo-desktop/lemvo.ps1" register\|start-worker\|start\|steer\|status\|handoff` | Run Codex decisions on Windows while keeping GPUs and authoritative state on SSH servers |
+
 ## Repository layout and project memory
 
 ```text
 lemvo/
 ├── README.md                English project guide
 ├── README.zh-CN.md          Chinese project guide
+├── docs/
+│   ├── USAGE.md             Detailed Commands & Skills Manual (English)
+│   └── USAGE.zh-CN.md       Detailed Commands & Skills Manual (Chinese)
 ├── assets/                  Shared brand assets
 ├── claude/                  Claude Code implementation
 │   ├── install.sh

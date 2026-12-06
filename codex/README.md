@@ -2,7 +2,7 @@
 
 <h1 align="center">Lemvo for Codex</h1>
 <p align="center"><strong>会思考、会行动的科研 Agent。<br>A research agent that thinks and acts.</strong><br>一套科研体系，两种 CLI 引擎。 / One research system. Two CLI engines.</p>
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh">Lemvo 中文主页</a> · <a href="https://yichen-zju.github.io/lemvo/?lang=en">Lemvo in English</a> · <a href="#quickstart">Quickstart</a> · <a href="https://github.com/Yichen-ZJU/lemvo-for-claude">Lemvo for Claude Code</a></p>
+<p align="center"><a href="../README.zh-CN.md">简体中文介绍</a> · <a href="../README.md">English README</a> · <a href="../docs/USAGE.zh-CN.md">详细使用手册</a> · <a href="https://yichen-zju.github.io/lemvo/?lang=zh">网页主页</a> · <a href="#quickstart">Quickstart</a></p>
 <p align="center"><img src="https://img.shields.io/badge/skills-114-B7F7D4?style=flat-square&amp;labelColor=101312" alt="114 skills"> <img src="https://img.shields.io/badge/engine-Codex%20CLI-B7F7D4?style=flat-square&amp;labelColor=101312" alt="Codex CLI"> <img src="https://img.shields.io/badge/workflow-research%20%E2%86%92%20experiments%20%E2%86%92%20papers-B7F7D4?style=flat-square&amp;labelColor=101312" alt="Research to experiments to papers"></p>
 
 **Lemvo** 把研究思考与实际行动接在一起：理解问题、读透文献、构建方法、选择实验，再根据结果修订下一步。**Research Orchestrator** 协调 **114 个科研技能**，通过内外双循环推进从构想到发现、再到论文的研究过程。
@@ -199,7 +199,7 @@ Switches take effect at safe handoffs without interrupting running training. Gui
 
 Selecting unattended mode does not itself launch a resident process. The controller above handles cross-turn continuation. It preserves state and pauses on explicit blockers, preparation-stall decisions, authorized limits, or its runner turn limit; inspect the reason with `status`. Do not run interactive execution and the controller concurrently on the same project.
 
-[运行契约 / Runtime contract](skills/research-orchestrator/SKILL.md#运行模式与作业契约lemvo-run-双模式required) · [控制器源码 / Controller source](skills/research-orchestrator/templates/lemvo-run.sh)
+[运行契约 / Runtime contract](skills/research-orchestrator/SKILL.md#运行模式lemvo-mode单一权威来源) · [控制器源码 / Controller source](skills/research-orchestrator/templates/lemvo-run.sh)
 
 </details>
 
