@@ -9,7 +9,10 @@ Python 3.6+ stdlib only.
 """
 import argparse
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import math
@@ -20,23 +23,29 @@ import sys
 import tempfile
 
 
-VERSION = 2
+VERSION = '3.1.0'
+STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
 STRATEGY_POLICY = '.lemvo-strategy-policy.json'
 PORTFOLIO_FILE = '.lemvo-portfolio.json'
 JOBS_HISTORY_FILE = '.lemvo-jobs-history.jsonl'
+HYPOTHESIS_LEDGER_FILE = '.lemvo-hypothesis-ledger.json'
+PI_VERDICTS_FILE = '.lemvo-pi-verdicts.jsonl'
 EXPERIMENTS_LOG = 'logs/experiments.jsonl'
 RESULTS_TSV = 'results.tsv'
 TAXONOMY_LOG = 'logs/failure-taxonomy.jsonl'
 VALID_TIERS = ('T0', 'T1', 'T2', 'T3')
 VALID_REVIEW_MODES = ('advisory', 'gate')
+VALID_PI_MODES = ('on_demand', 'off', 'always')
 DEFAULT_POLICY = {
     'enabled': True,
     'macro_review_threshold': 5,
     'macro_review_mode': 'advisory',
     'incubation_budget': 3,
     'family_saturation_runs': 4,
+    'shared_hypothesis_budget': 4,
+    'pi_arbiter_mode': 'on_demand',
     'max_consecutive_toy_runs': 6,
     'max_consecutive_diagnostic_runs': 8,
     'max_small_model_runs': 5,
@@ -75,7 +84,7 @@ _DIAGNOSTIC_KEYS = frozenset((
 _PRIORITY_METRIC_KEYS = (
     'metric', 'primary_metric', 'four_grid', 'val_score', 'accuracy',
     'change_pair_accuracy', 'all_four_accuracy', 'invariant_pair_accuracy',
-    'f1', 'auroc', 'val_bpb', 'loss', 'score', 'value',
+    'f1', 'auroc', 'composite', 'val_bpb', 'loss', 'score', 'value',
 )
 _METRIC_SUFFIXES = (
     '_accuracy', '_score', '_f1', '_auc', '_auroc', '_bpb',
@@ -172,14 +181,16 @@ def locked_append_jsonl(path, obj):
     lock_path = p.parent / ('.' + p.name + '.lock')
     line = json.dumps(obj, ensure_ascii=False) + '\n'
     with open(str(lock_path), 'a+', encoding='utf-8') as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
             with open(str(p), 'a', encoding='utf-8') as fh:
                 fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
         finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def load_json(path, default=None):
@@ -222,6 +233,13 @@ def _normalize_direction(val):
 def _normalize_review_mode(val):
     s = str(val or '').strip().lower()
     if s in VALID_REVIEW_MODES:
+        return s
+    return None
+
+
+def _normalize_pi_mode(val):
+    s = str(val or '').strip().lower()
+    if s in VALID_PI_MODES:
         return s
     return None
 
@@ -379,10 +397,13 @@ def load_policy(root=Path('.')):
     if isinstance(file_pol, dict):
         if isinstance(file_pol.get('enabled'), bool):
             pol['enabled'] = file_pol['enabled']
-        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('max_consecutive_toy_runs', 1), ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1)):
+        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('shared_hypothesis_budget', 2), ('max_consecutive_toy_runs', 1), ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1)):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
                 pol[int_key] = v
+        pm_mode = _normalize_pi_mode(file_pol.get('pi_arbiter_mode'))
+        if pm_mode:
+            pol['pi_arbiter_mode'] = pm_mode
         if isinstance(file_pol.get('allow_synthetic_campaign'), bool):
             pol['allow_synthetic_campaign'] = file_pol['allow_synthetic_campaign']
         if isinstance(file_pol.get('allow_small_model_campaign'), bool):
@@ -414,6 +435,17 @@ def load_policy(root=Path('.')):
     env_mode = _normalize_review_mode(os.environ.get('LEMVO_MACRO_REVIEW_MODE'))
     if env_mode:
         pol['macro_review_mode'] = env_mode
+    env_sh_budget = os.environ.get('LEMVO_SHARED_HYPOTHESIS_BUDGET')
+    if env_sh_budget is not None and env_sh_budget.strip() != '':
+        try:
+            nb = int(env_sh_budget.strip())
+            if nb >= 2:
+                pol['shared_hypothesis_budget'] = nb
+        except ValueError:
+            pass
+    env_pi = _normalize_pi_mode(os.environ.get('LEMVO_PI_ARBITER_MODE'))
+    if env_pi:
+        pol['pi_arbiter_mode'] = env_pi
     env_toy = os.environ.get('LEMVO_MAX_CONSECUTIVE_TOY_RUNS')
     if env_toy is not None and env_toy.strip() != '':
         try:
@@ -459,6 +491,13 @@ def load_policy(root=Path('.')):
     return pol
 
 
+_TSV_NAMED_ID_COLS = ('run_id', 'exp_id', 'experiment', 'id', 'name', 'trial_id')
+_TSV_AUX_NUMERIC_COLS = frozenset((
+    'captions_at_cap', 'cap', 'caps', 'seed', 'step', 'steps',
+    'iteration', 'cycle', 'n', 'n_eval', 'total', 'aux_count',
+))
+
+
 def _parse_tsv_records(tp, source_label='results.tsv'):
     rows = []
     if not tp.is_file():
@@ -467,6 +506,110 @@ def _parse_tsv_records(tp, source_label='results.tsv'):
         lines = tp.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return rows
+    if not lines:
+        return rows
+
+    first_cols = lines[0].split('\t')
+    h0_norm = [c.strip().lower() for c in first_cols]
+    named_header = (
+        len(h0_norm) >= 2
+        and h0_norm[0] in _TSV_NAMED_ID_COLS
+        and _to_float(first_cols[3] if len(first_cols) > 3 else None) is None
+    )
+    if named_header:
+        headers = [c.strip() for c in first_cols]
+        reserved = frozenset((
+            'run_id', 'exp_id', 'experiment', 'id', 'name', 'trial_id',
+            'split', 'eval_contract', 'family_id', 'family', 'method_family',
+            'intervention_tier', 'tier', 'verdict', 'status', 'outcome',
+            'detail', 'notes', 'description', 'summary', 'timestamp',
+            'move', 'model', 'commit', 'guard', 'comparator', 'baseline',
+        ))
+        for idx, line in enumerate(lines[1:], start=1):
+            if not line.strip():
+                continue
+            cols = line.split('\t')
+            row_map = {
+                h0_norm[i]: (cols[i].strip() if i < len(cols) else '')
+                for i in range(len(h0_norm))
+            }
+            raw_id = (
+                row_map.get('run_id') or row_map.get('exp_id')
+                or row_map.get('experiment') or row_map.get('id')
+                or row_map.get('name') or row_map.get('trial_id')
+                or ('row_%d' % idx)
+            )
+            rec = {
+                'exp_id': raw_id,
+                'outcome': row_map.get('verdict') or row_map.get('status') or row_map.get('outcome') or '',
+                'detail': row_map.get('notes') or row_map.get('description') or row_map.get('detail') or row_map.get('summary') or '',
+                '_source': source_label,
+            }
+            if row_map.get('run_id'):
+                rec['run_id'] = row_map['run_id']
+            if row_map.get('split'):
+                rec['split'] = row_map['split']
+            if row_map.get('eval_contract'):
+                rec['eval_contract'] = row_map['eval_contract']
+            if row_map.get('verdict'):
+                rec['verdict'] = row_map['verdict']
+            if row_map.get('status'):
+                rec['status'] = row_map['status']
+            if row_map.get('timestamp'):
+                rec['timestamp'] = row_map['timestamp']
+            if row_map.get('move'):
+                rec['move'] = row_map['move']
+            if row_map.get('model'):
+                rec['model'] = row_map['model']
+            if row_map.get('comparator') or row_map.get('baseline'):
+                rec['comparator'] = row_map.get('comparator') or row_map.get('baseline')
+            fam_val = row_map.get('family_id') or row_map.get('family') or row_map.get('method_family')
+            if fam_val:
+                rec['family_id'] = fam_val
+            tier_val = (row_map.get('intervention_tier') or row_map.get('tier') or '').upper()
+            if tier_val in VALID_TIERS:
+                rec['intervention_tier'] = tier_val
+            elif rec['detail']:
+                tm = re.search(r'\[(T[0-3])\]', rec['detail'], re.I)
+                if tm:
+                    rec['intervention_tier'] = tm.group(1).upper()
+            if not rec.get('family_id') and rec['detail']:
+                fm = re.search(r'\[family=([^\]]+)\]', rec['detail'], re.I)
+                if fm and fm.group(1).strip():
+                    rec['family_id'] = fm.group(1).strip()
+
+            metrics_map = {}
+            cfg_map = {}
+            for i, col_name in enumerate(headers):
+                hl = h0_norm[i]
+                if hl in reserved or i >= len(cols):
+                    continue
+                v_str = cols[i].strip()
+                if not v_str:
+                    continue
+                val = _to_float(v_str)
+                if val is not None:
+                    if hl in _TSV_AUX_NUMERIC_COLS:
+                        cfg_map[col_name] = int(val) if val.is_integer() else val
+                    else:
+                        metrics_map[col_name] = val
+            if metrics_map:
+                rec['metrics'] = metrics_map
+                for pk in _PRIORITY_METRIC_KEYS:
+                    if pk in metrics_map:
+                        rec['metric_name'] = pk
+                        break
+                    for mk in metrics_map:
+                        if mk.lower() == pk:
+                            rec['metric_name'] = mk
+                            break
+                    if 'metric_name' in rec:
+                        break
+            if cfg_map:
+                rec['config'] = cfg_map
+            rows.append(rec)
+        return rows
+
     for idx, line in enumerate(lines):
         if not line.strip():
             continue
@@ -1173,6 +1316,353 @@ def _is_diagnostic_or_smoke(record):
     return False
 
 
+_ENGINEERING_SMOKE_VERDICTS = frozenset((
+    'functional_smoke', 'functional_off_match', 'pipeline_smoke',
+    'functional_only', 'engineering_check', 'no_trigger_check',
+    'functional_match', 'functional_control_match',
+))
+_PENDING_EVAL_STATES = frozenset((
+    'training_completed', 'trained', 'checkpoint_saved',
+    'awaiting_eval', 'harvest_pending', 'eval_pending',
+))
+_CHARTER_PASS_RE = re.compile(r'\b(?:FINAL_TEST_PASS|CHARTER_PASS|CHARTER_TARGET_MET)\b')
+_QUALITY_FAIL_RE = re.compile(r'\b(?:EXPLORATORY_QUALITY_FAILURE|EXPLORATORY_SELECTOR_FAIL|EXPLORATORY_NO_ACTION_QUALITY_FAILURE)\b')
+_PREDICTION_STOPWORDS = frozenset((
+    'exp', 'run', 'runs', 'trial', 'trials', 'test', 'dev', 'dev500', 'val', 'train',
+    'smoke', 'smoke1', 'smoke5', 'selected39', 'selected', 'disjoint', 'disjoint5',
+    'full', 'main', 'base', 'baseline', 'control', 'ctrl', 'cand', 'candidate',
+    'probe', 'diag', 'diagnostic', 'eval', 'check', 'audit', 'sweep', 'tune',
+    'step', 'steps', 'lr', 'alpha', 'beta', 'gamma', 'delta', 'lambda', 'floor',
+    'thresh', 'threshold', 'weight', 'weights', 'param', 'params', 'config',
+    't0', 't1', 't2', 't3', 'seed', 'seed42', 'seed123', 'seed789', 'seed1011',
+    'vts', 'tkd', 'llava', 'qwen', 'qwen2', 'qwen35', 'pope', 'rhbench',
+    'mhaldetect', 'clevrer', 'milebench', 'chair', 'star6k', 'opd', 'fp16',
+    'random', 'popular', 'adversarial', 'same', 'gpu', 'paired', 'exploratory',
+))
+
+
+def _is_engineering_smoke(record):
+    if _is_diagnostic_or_smoke(record):
+        return True
+    res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    sp = str(record.get('split') or res_d.get('split') or '').strip().lower()
+    if sp in ('smoke', 'smoke1', 'smoke5', 'sanity', 'unit_test', 'functional_smoke'):
+        return True
+    ident = _exp_identifier(record).lower()
+    if re.search(r'(?:^|[-_])(off_smoke|off_001|boundary_off|no_trigger)(?:$|[-_])', ident):
+        return True
+    for k in ('status', 'outcome', 'verdict'):
+        v = str(record.get(k) or '').strip().lower()
+        if not v:
+            continue
+        tok = re.split(r'[\s:;(/]+', v)[0]
+        if tok in _ENGINEERING_SMOKE_VERDICTS or v in _ENGINEERING_SMOKE_VERDICTS:
+            return True
+    return False
+
+
+def _is_pending_eval_milestone(record):
+    if _extract_metric(record) is not None:
+        return False
+    res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    for raw in (record.get('status'), record.get('outcome'), record.get('verdict'), res_d.get('status')):
+        s = str(raw or '').strip().lower()
+        if s in _PENDING_EVAL_STATES:
+            return True
+    return False
+
+
+def _is_historical_unscored_job_row(record, fam):
+    if str(record.get('_source') or '') == 'job-history':
+        return True
+    return str(fam or '').strip().lower() == 'historical_job_harvest'
+
+
+def _extract_charter_and_cost(record):
+    res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    met_d = record.get('metrics') if isinstance(record.get('metrics'), dict) else {}
+    cfg = record.get('config') if isinstance(record.get('config'), dict) else (
+        record.get('params') if isinstance(record.get('params'), dict) else {}
+    )
+    txt = ' '.join(
+        str(x) for x in (
+            record.get('verdict'), record.get('outcome'), record.get('detail'),
+            record.get('summary'), record.get('notes'), record.get('description'),
+            res_d.get('verdict'), met_d.get('conditions'),
+        ) if x
+    )
+    charter_pass = bool(
+        record.get('charter_target_met') is True
+        or record.get('target_met') is True
+        or _CHARTER_PASS_RE.search(txt.upper())
+    )
+    if _has_null_verdict(record):
+        charter_pass = False
+
+    extra_fwds = None
+    for src in (record, met_d, res_d, cfg):
+        for fk in ('extra_forwards', 'auxiliary_forwards', 'blind_forwards', 'extra_blind_forwards', 'extra_forward_passes'):
+            val = _to_float(src.get(fk))
+            if val is not None and val > 0:
+                extra_fwds = int(val)
+                break
+        if extra_fwds is not None:
+            break
+    if extra_fwds is None:
+        mf = re.search(r'([+-]?\d[\d,]*)\s*(?:extra|additional|blind|auxiliary)\s*forwards?', txt, re.I)
+        if not mf:
+            mf = re.search(r'(?:extra|blind|auxiliary)[_\s]*forwards?\s*[:=]\s*(\d[\d,]*)', txt, re.I)
+        if mf:
+            try:
+                extra_fwds = int(mf.group(1).replace(',', ''))
+            except ValueError:
+                extra_fwds = None
+
+    eff_pct = None
+    eff_desc = None
+    for src in (met_d, res_d, record):
+        if not isinstance(src, dict):
+            continue
+        g_s = _to_float(src.get('global_mean_seconds'))
+        s_s = _to_float(src.get('selective_mean_seconds'))
+        if g_s and s_s and g_s > 0 and s_s < g_s:
+            pct = (g_s - s_s) / g_s * 100.0
+            if pct >= 15.0:
+                eff_pct = round(pct, 1)
+                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_s, s_s, eff_pct)
+                break
+        b_l = _to_float(src.get('baseline_latency') or src.get('baseline_seconds') or src.get('baseline_p99_ms'))
+        c_l = _to_float(src.get('latency') or src.get('candidate_seconds') or src.get('p99_ms'))
+        if b_l and c_l and b_l > 0 and c_l < b_l:
+            pct = (b_l - c_l) / b_l * 100.0
+            if pct >= 15.0:
+                eff_pct = round(pct, 1)
+                eff_desc = 'latency %.3g->%.3g (-%.1f%%)' % (b_l, c_l, eff_pct)
+                break
+        red = _to_float(src.get('latency_reduction_pct') or src.get('cost_reduction_pct'))
+        if red is not None and red >= 15.0:
+            eff_pct = round(red, 1)
+            eff_desc = 'cost/latency -%.1f%%' % eff_pct
+            break
+    if eff_pct is None and txt:
+        mt1 = re.search(r'global\s+(\d+(?:\.\d+)?)\s*s\b.*?\bselective\s+(\d+(?:\.\d+)?)\s*s\b', txt, re.I)
+        mt2 = re.search(r'selective\s+(\d+(?:\.\d+)?)\s*s\b.*?\bglobal\s+(\d+(?:\.\d+)?)\s*s\b', txt, re.I)
+        mt3 = re.search(r'(\d+(?:\.\d+)?)\s*(?:s|ms)\s*(?:->|to|down\s+to)\s*(\d+(?:\.\d+)?)\s*(?:s|ms)', txt, re.I)
+        if mt1:
+            g_v, s_v = float(mt1.group(1)), float(mt1.group(2))
+            if g_v > 0 and s_v < g_v and (g_v - s_v) / g_v >= 0.15:
+                eff_pct = round((g_v - s_v) / g_v * 100.0, 1)
+                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_v, s_v, eff_pct)
+        elif mt2:
+            s_v, g_v = float(mt2.group(1)), float(mt2.group(2))
+            if g_v > 0 and s_v < g_v and (g_v - s_v) / g_v >= 0.15:
+                eff_pct = round((g_v - s_v) / g_v * 100.0, 1)
+                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_v, s_v, eff_pct)
+        elif mt3:
+            b_v, c_v = float(mt3.group(1)), float(mt3.group(2))
+            if b_v > 0 and c_v < b_v and (b_v - c_v) / b_v >= 0.15:
+                eff_pct = round((b_v - c_v) / b_v * 100.0, 1)
+                eff_desc = 'latency %.3g->%.3g (-%.1f%%)' % (b_v, c_v, eff_pct)
+        else:
+            mp = re.search(r'(?:latency|p99|runtime|time|cost)[^.\n]{0,30}-(\d+(?:\.\d+)?)%', txt, re.I)
+            if mp and float(mp.group(1)) >= 15.0:
+                eff_pct = round(float(mp.group(1)), 1)
+                eff_desc = 'latency/cost -%.1f%%' % eff_pct
+
+    return {
+        'charter_pass': charter_pass,
+        'extra_forwards': extra_fwds,
+        'efficiency_pct': eff_pct,
+        'efficiency_desc': eff_desc,
+    }
+
+
+def _mechanism_tokens(text):
+    toks = re.findall(r'[a-z]+', str(text or '').lower())
+    out = []
+    for tok in toks:
+        if len(tok) <= 2 or tok in _PREDICTION_STOPWORDS:
+            continue
+        if re.match(r'^v\d+$', tok):
+            continue
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def load_hypothesis_ledger(root=Path('.')):
+    data = load_json(Path(root) / HYPOTHESIS_LEDGER_FILE, None)
+    return data if isinstance(data, dict) else {}
+
+
+def load_pi_verdicts(root=Path('.')):
+    p = Path(root) / PI_VERDICTS_FILE
+    rows = []
+    if not p.is_file():
+        return rows
+    try:
+        for line in p.read_text(encoding='utf-8', errors='replace').splitlines():
+            s = line.strip()
+            if not s or not s.startswith('{'):
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return rows
+
+
+def infer_prediction_group(record, fam='', explicit_ledger=None, existing_generic=None):
+    """Map an experiment/diagnostic to a testable shared-prediction hypothesis cluster."""
+    for k in ('prediction_id', 'shared_assumption_id', 'shared_prediction_id'):
+        v = record.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip(), str(record.get('prediction_claim') or record.get('hypothesis') or v.strip())
+
+    ident = _exp_identifier(record)
+    fam_s = str(fam or '')
+    if isinstance(explicit_ledger, dict):
+        fam_map = explicit_ledger.get('family_to_prediction') or {}
+        if fam_s in fam_map and isinstance(fam_map[fam_s], str):
+            pid = fam_map[fam_s]
+            return pid, str((explicit_ledger.get('predictions') or {}).get(pid, {}).get('claim') or pid)
+
+    cfg = record.get('config') if isinstance(record.get('config'), dict) else {}
+    txt = ' '.join(
+        str(x) for x in (
+            ident, fam_s, record.get('name'), record.get('hypothesis'),
+            record.get('prediction_claim'), record.get('detail'),
+            record.get('summary'), record.get('outcome'), record.get('verdict'),
+            cfg.get('mechanism'), cfg.get('method'), cfg.get('kind'), cfg.get('mode'),
+        ) if x
+    ).lower()
+
+    if re.search(r'\b(vcd|diffusion|gaussian[_\s-]*noise)\b', txt):
+        return (
+            'diffusion_noise_visual_contrast',
+            'Multi-step image-noise diffusion contrast reduces decoding hallucination without hurting recall',
+        )
+
+    if re.search(r'(visual[_\s-]*drift|factor[_\s-]*controls|matched[_\s-]*timing)', txt) or (
+        'selective' in txt and re.search(r'(drift|gate[_\s-]*only|short[_\s-]*prefix|short[_\s-]*context)', txt)
+    ):
+        return (
+            'selective_visual_drift_contrast',
+            'Selective drift-gated blind contrast retains quality gains with lower latency and forward overhead',
+        )
+
+    if re.search(
+        r'(branch[_\s-]*evidence|conditional[_\s-]*repair|complete[_\s-]*repair|paired[_\s-]*sentence|current[_\s-]*prefix[_\s-]*branch|prefix[_\s-]*cross|cache[_\s-]*rollback|overlap[_\s-]*refresh|selected39|disjoint5|article[_\s-]*lookahead|phrase[_\s-]*grounding)',
+        txt,
+    ) or (
+        re.search(r'(continuation|branch|rollback|sentence|clip)', txt)
+        and re.search(r'(repair|select\w*|replay|clip|hybrid|evidence|alternative|score|rerank|lookahead|grounding|margin)', txt)
+        and 'consensus' not in txt and 'rhbench' not in txt and 'vcd' not in txt and 'drift' not in txt
+    ):
+        return (
+            'posthoc_continuation_branch_selection',
+            'Post-hoc branch selection, continuation rollback, or image-swap/CLIP continuation scoring improves caption quality under frozen decoding',
+        )
+
+    if re.search(r'(same[_\s-]*image|grounded[_\s-]*step)', txt) and re.search(r'(verif\w*|step|claim)', txt):
+        return (
+            'same_image_step_verification',
+            'Same-image claim/step verification improves multi-step reasoning faithfulness',
+        )
+
+    if re.search(r'(black|wrong|shift\w*|shuffl\w*|corrupt|blank|multi[_\s-]*view|swap\w*|unrelated[_\s-]*image)', txt) and re.search(
+        r'(contrast|margin|consensus|vote|voting|gate|sensitiv\w*|evidence|answer|reason|rank)',
+        txt,
+    ):
+        return (
+            'wrong_or_black_image_logit_margin',
+            'Image replacement, blackout, or shift logit contrast separates truthful vs hallucinated responses without false-positive collapse',
+        )
+
+    if re.search(r'(refresh[_\s-]*vts|anchor[_\s-]*heavy|direction[_\s-]*drift|representation[_\s-]*refresh)', txt):
+        return (
+            'anchor_direction_refresh',
+            'Refreshing hidden visual direction mid-generation restores grounding without breaking fluency',
+        )
+
+    if 'same_prompt_rank' in txt or 'same-prompt-rank' in txt:
+        return (
+            'same_prompt_rank_evidence',
+            'Within-prompt visual vs text token rank ordering identifies ungrounded tokens',
+        )
+
+    core_toks = _mechanism_tokens(' '.join(str(x or '') for x in (
+        fam_s if not fam_s.startswith(('exp_', 'run_', 'iter_')) else '',
+        ident,
+        cfg.get('mechanism') or '',
+        cfg.get('method') or '',
+        record.get('hypothesis') or '',
+    )))
+    if not core_toks:
+        core_toks = [fam_s.lower() or ident.lower() or 'general']
+    tok_set = set(core_toks[:5])
+    if isinstance(existing_generic, dict):
+        best_pid, best_jac, best_shared = None, 0.0, 0
+        for g_pid, g_meta in existing_generic.items():
+            g_set = g_meta.get('tokens') or set()
+            if not g_set:
+                continue
+            inter = len(tok_set & g_set)
+            union = len(tok_set | g_set)
+            jac = float(inter) / float(union) if union else 0.0
+            if (inter >= 2 and jac >= 0.45) or (len(tok_set) == 1 and tok_set == g_set):
+                if jac > best_jac or (jac == best_jac and inter > best_shared):
+                    best_pid, best_jac, best_shared = g_pid, jac, inter
+        if best_pid:
+            return best_pid, existing_generic[best_pid].get('claim') or best_pid
+    slug = '_'.join(core_toks[:3])
+    pid = 'pred_' + (slug or 'general')
+    if isinstance(existing_generic, dict) and pid not in existing_generic:
+        existing_generic[pid] = {'tokens': tok_set, 'claim': record.get('hypothesis') or ('Mechanism: ' + ' '.join(core_toks[:4]))}
+    return pid, str(record.get('hypothesis') or ('Mechanism: ' + ' '.join(core_toks[:4])))
+
+
+def match_text_to_prediction_group(query_text, snapshot):
+    """Find the closest prediction_group in snapshot matching an objective/proposal text."""
+    pgs = (snapshot or {}).get('prediction_groups') or {}
+    if not pgs or not str(query_text or '').strip():
+        return None
+    q_low = str(query_text).lower()
+    if re.search(r'(branch|continuation|rollback|sentence[-_\s]+boundary|same[-_\s]+prefix|paired[-_\s]+sentence|selected39|clip[-_\s]+select)', q_low):
+        if 'posthoc_continuation_branch_selection' in pgs:
+            return 'posthoc_continuation_branch_selection'
+    if re.search(r'(black[-_\s]*image|wrong[-_\s]*image|shifted[-_\s]*image|consensus[-_\s]*margin|margin[-_\s]*control|black[-_\s]*contrast)', q_low):
+        if 'wrong_or_black_image_logit_margin' in pgs:
+            return 'wrong_or_black_image_logit_margin'
+    if re.search(r'(visual[-_\s]*drift|factor[-_\s]*control|gate[-_\s]*only|short[-_\s]*context)', q_low):
+        if 'selective_visual_drift_contrast' in pgs:
+            return 'selective_visual_drift_contrast'
+    if re.search(r'(\bvcd\b|diffusion[-_\s]*noise)', q_low):
+        if 'diffusion_noise_visual_contrast' in pgs:
+            return 'diffusion_noise_visual_contrast'
+    q_toks = set(_mechanism_tokens(q_low))
+    if not q_toks:
+        return None
+    best_pid, best_score = None, 0.0
+    for pid, pdata in pgs.items():
+        if pid in q_low:
+            return pid
+        ptoks = set(_mechanism_tokens(pid + ' ' + str(pdata.get('claim') or '') + ' ' + ' '.join(pdata.get('families') or [])))
+        if not ptoks:
+            continue
+        inter = len(q_toks & ptoks)
+        if inter < 2:
+            continue
+        score = float(inter) / float(len(ptoks | q_toks))
+        if score >= 0.25 and score > best_score:
+            best_pid, best_score = pid, score
+    return best_pid
+
+
 def _is_diagnostic_record(record, fam=None, fid_cls=None, tier=None):
     """Detect completed diagnostic/factorial/audit/probe/retention churn rows."""
     ident = _exp_identifier(record).lower()
@@ -1379,6 +1869,8 @@ def infer_family(record):
         if isinstance(v, str) and v.strip():
             return v.strip(), 'explicit'
     ident = _exp_identifier(record).lower()
+    if re.match(r'^iter_\d+$', ident):
+        return 'unassigned_tsv', 'unassigned_iter'
     stripped = re.sub(r'(?:_v\d+[a-z]?|_e\d+|_arm[a-z0-9_-]*|_s\d+)(?:_.*|$)', '', ident)
     stripped = stripped.strip('_-')
     if not stripped:
@@ -1552,13 +2044,14 @@ def _comparator_matches_anchor(ci_comparator, anchor_exp_id, anchor_family):
 
 def is_breakthrough(record, best_so_far, noise_band, direction='maximize',
                     declared_metrics=(), anchor_exp_id=None, anchor_family=None):
-    if not is_completed(record) or _is_diagnostic_or_smoke(record) or _is_retracted(record):
+    if not is_completed(record) or _is_engineering_smoke(record) or _is_retracted(record):
         return False
     if _has_duplicate_marker(record):
         return False
     if _has_null_verdict(record):
         return False
 
+    charter_cost = _extract_charter_and_cost(record)
     metric = _extract_metric(record, declared_metrics=declared_metrics)
     delta = None
     if metric is not None and best_so_far is not None:
@@ -1569,6 +2062,9 @@ def is_breakthrough(record, best_so_far, noise_band, direction='maximize',
     sig = record.get('significant')
     if sig is False:
         return False
+
+    if charter_cost['charter_pass'] and (delta is None or delta > 0.0):
+        return True
 
     ci_info = _extract_ci_info(record)
     if ci_info is not None:
@@ -1624,10 +2120,13 @@ def analyze(root=Path('.')):
     job_history = load_job_history(root)
     charter_inv = _charter_model_inventory(root)
 
+    ledger_doc = load_hypothesis_ledger(root)
+    pi_verdicts = load_pi_verdicts(root)
+
     declared_metrics = tuple(pol.get('declared_metrics') or ())
     dirs_by_metric_scope = {}
     for rec in records:
-        if _is_diagnostic_or_smoke(rec):
+        if _is_engineering_smoke(rec):
             continue
         rdir = _normalize_direction(rec.get('direction'))
         if rdir is None and isinstance(rec.get('higher_is_better'), bool):
@@ -1676,12 +2175,83 @@ def analyze(root=Path('.')):
     completed_experiments = 0
     retracted_experiments = 0
     unreadable_experiments = 0
+    engineering_smoke_runs = 0
+    pending_eval_runs = 0
+    historical_unscored_job_rows = 0
+    non_scalar_diagnostics = 0
     incremental_streak = 0
     direction = pol['direction']
     noise_band = pol['noise_band']
 
     anchors_by_scope = {}
     primary_scope_key = None
+    prediction_groups = {}
+    generic_pred_registry = {}
+    seen_logical_attempts = {}
+
+    def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False):
+        pid, pclaim = infer_prediction_group(
+            rec_obj, fam=fam_name, explicit_ledger=ledger_doc, existing_generic=generic_pred_registry
+        )
+        pg = prediction_groups.setdefault(pid, {
+            'prediction_id': pid,
+            'claim': pclaim,
+            'families': [],
+            'exp_ids': [],
+            'logical_exp_ids': [],
+            'logical_attempts': 0,
+            'diagnostic_attempts': 0,
+            'quality_breakthroughs': 0,
+            'charter_target_met': False,
+            'positive_ci_splits': [],
+            'efficiency_gains': [],
+            'cost_notes': [],
+            'quality_or_zero_switch_failures': 0,
+            'status': 'ACTIVE',
+            'evidence_digest': '',
+            'reopen_approved': False,
+        })
+        if fam_name and fam_name not in pg['families']:
+            pg['families'].append(fam_name)
+        if exp_name not in pg['exp_ids']:
+            pg['exp_ids'].append(exp_name)
+        if rec_obj.get('reopen_hypothesis') is True or rec_obj.get('reopen_approved') is True:
+            pg['reopen_approved'] = True
+        raw_base = re.sub(r'[-_](?:v\d+|retry\d*)$', '', str(exp_name).lower())
+        prior_status = seen_logical_attempts.get((pid, raw_base))
+        is_oom_retry = (
+            raw_base != str(exp_name).lower()
+            and prior_status is not None
+            and any(tok in prior_status for tok in ('oom', 'fail', 'crash', 'timeout', 'error'))
+        )
+        rec_st_blob = ' '.join(str(rec_obj.get(k) or '') for k in ('status', 'outcome', 'verdict', 'detail')).lower()
+        if not is_dup and not is_oom_retry and exp_name not in pg['logical_exp_ids']:
+            pg['logical_exp_ids'].append(exp_name)
+            pg['logical_attempts'] += 1
+            if diag_flag:
+                pg['diagnostic_attempts'] += 1
+        seen_logical_attempts[(pid, raw_base)] = rec_st_blob
+        if bt_flag:
+            pg['quality_breakthroughs'] += 1
+        if charter_info.get('charter_pass'):
+            pg['charter_target_met'] = True
+        if charter_info.get('extra_forwards') is not None:
+            pg['cost_notes'].append('%s:+%dfwd' % (exp_name, charter_info['extra_forwards']))
+        if charter_info.get('efficiency_desc'):
+            pg['efficiency_gains'].append('%s:%s' % (exp_name, charter_info['efficiency_desc']))
+        fid_c, _ = classify_fidelity(rec_obj)
+        ci_inf = _extract_ci_info(rec_obj)
+        if ci_inf is not None and not _has_null_verdict(rec_obj) and not diag_flag and fid_c == 'real_or_standard':
+            r_dir = _normalize_direction(rec_obj.get('direction')) or direction
+            fav = (ci_inf[1] < 0.0) if r_dir == 'minimize' else (ci_inf[0] > 0.0)
+            if fav:
+                pg['positive_ci_splits'].append('%s(%s:%.4g)' % (exp_name, split_val, m_val if m_val is not None else 0.0))
+        txt_blob = ' '.join(str(rec_obj.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary')).lower()
+        if (
+            _QUALITY_FAIL_RE.search(txt_blob.upper())
+            or re.search(r'(?:0/\d+\s*(?:switch|select|corr|pairs?)|0\s+of\s+\d+\s*(?:switch|select)|\d+/\d+\s*zero[-_\s]*switch|zero[-_\s]*switch|selected\s+0|no\s+refresh\s+selections?|all\s+fallback|(?<!no\s)(?<!zero\s)(?<!without\s)\bregression\b|strong[-_\s]+negative|collapse|no->yes)', txt_blob)
+        ):
+            pg['quality_or_zero_switch_failures'] += 1
 
     for rec in records:
         exp_id = _exp_identifier(rec)
@@ -1693,7 +2263,8 @@ def analyze(root=Path('.')):
                 logged_job_keys.add(lv)
         tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
-        diag_smoke = _is_diagnostic_or_smoke(rec)
+        eng_smoke = _is_engineering_smoke(rec)
+        diag_smoke = eng_smoke
         retracted = _is_retracted(rec)
         completed = is_completed(rec) and not diag_smoke
 
@@ -1762,10 +2333,17 @@ def analyze(root=Path('.')):
             'completed_runs': 0,
             'retracted_runs': 0,
             'unreadable_runs': 0,
+            'smoke_runs': 0,
+            'pending_eval_runs': 0,
             'tiers': [],
             'best_metric': None,
+            'best_by_scope': {},
             'best_metrics_by_name': {},
             'breakthroughs': 0,
+            'charter_target_met': False,
+            'verified_pass_runs': [],
+            'cost_notes': [],
+            'efficiency_gains': [],
             'recent_outcomes': [],
             'explicit_family_closed': False,
             'status': 'ACTIVE',
@@ -1788,8 +2366,37 @@ def analyze(root=Path('.')):
                 retracted_ids.append(exp_id)
             continue
 
+        if eng_smoke:
+            if is_completed(rec) or metric is not None:
+                engineering_smoke_runs += 1
+                finfo['smoke_runs'] += 1
+                v_up = str(rec.get('outcome') or rec.get('verdict') or '').upper()
+                if _QUALITY_FAIL_RE.search(v_up) and not re.search(r'(?:^|[-_])(off|no_trigger)(?:$|[-_])', exp_id.lower()):
+                    cc_smoke = _extract_charter_and_cost(rec)
+                    _register_prediction_attempt(rec, fam, tier, exp_id, split, metric, m_key, False, True, cc_smoke)
+            continue
+
         if completed:
+            charter_cost = _extract_charter_and_cost(rec)
             if metric is None:
+                if _is_pending_eval_milestone(rec):
+                    pending_eval_runs += 1
+                    finfo['pending_eval_runs'] += 1
+                    continue
+                if _is_historical_unscored_job_row(rec, fam):
+                    historical_unscored_job_rows += 1
+                    continue
+                st_low = ' '.join(str(rec.get(k) or '') for k in ('status', 'outcome', 'verdict')).lower()
+                if _is_diagnostic_record(rec, fam=fam, fid_cls='real_or_standard', tier=tier) or (
+                    'exploratory_diagnostic' in st_low or 'exploratory_timing' in st_low or charter_cost['efficiency_desc']
+                ):
+                    non_scalar_diagnostics += 1
+                    consecutive_diagnostic_runs += 1
+                    diag_reasons_recent.append(exp_id)
+                    if charter_cost['efficiency_desc']:
+                        finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
+                    _register_prediction_attempt(rec, fam, tier, exp_id, split, None, m_key, False, True, charter_cost)
+                    continue
                 unreadable_experiments += 1
                 finfo['unreadable_runs'] += 1
                 unreadable_result_warnings.append({
@@ -1851,6 +2458,31 @@ def analyze(root=Path('.')):
             else:
                 finfo['best_metrics_by_name'][m_key] = max(prev_fbest, metric)
 
+            f_scope_key = '%s|%s|%s' % (eval_contract, split, m_key)
+            prev_scoped = finfo['best_by_scope'].get(f_scope_key)
+            better_scoped = (
+                prev_scoped is None
+                or (metric < prev_scoped['value'] if rec_dir == 'minimize' else metric > prev_scoped['value'])
+            )
+            if better_scoped:
+                finfo['best_by_scope'][f_scope_key] = {
+                    'value': metric,
+                    'exp_id': exp_id,
+                    'eval_contract': eval_contract,
+                    'split': split,
+                    'metric_name': m_key,
+                    'direction': rec_dir,
+                    'fidelity': fid_cls,
+                }
+            if charter_cost['extra_forwards'] is not None:
+                finfo['cost_notes'].append('%s: +%d extra_forwards' % (exp_id, charter_cost['extra_forwards']))
+            if charter_cost['efficiency_desc']:
+                finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
+            if charter_cost['charter_pass']:
+                finfo['charter_target_met'] = True
+                if exp_id not in finfo['verified_pass_runs']:
+                    finfo['verified_pass_runs'].append(exp_id)
+
             if primary_scope_key is None or m_key == pol.get('primary_metric') or m_key == primary_scope_key[2]:
                 if finfo['best_metric'] is None:
                     finfo['best_metric'] = metric
@@ -1875,6 +2507,10 @@ def analyze(root=Path('.')):
                 declared_metrics=declared_metrics,
                 anchor_exp_id=cur_exp,
                 anchor_family=cur_fam,
+            )
+            is_dup_rec = any(d['exp_id'] == exp_id for d in duplicate_warnings)
+            _register_prediction_attempt(
+                rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost, is_dup=is_dup_rec
             )
             slot_for_audit = explore_families.get(fam)
             audit_inc_budget = int(slot_for_audit.get('incubation_budget') or pol['incubation_budget']) if slot_for_audit else pol['incubation_budget']
@@ -1908,6 +2544,9 @@ def analyze(root=Path('.')):
                     else:
                         finfo['breakthroughs'] += 1
                         incremental_streak = 0
+                elif charter_cost['charter_pass'] and bt and fid_cls == 'real_or_standard' and not diag_rec:
+                    finfo['breakthroughs'] += 1
+                    incremental_streak = 0
                 elif tier in ('T2', 'T3'):
                     if fid_cls == 'toy_or_micro' or diag_rec:
                         incremental_streak += 1
@@ -1950,10 +2589,18 @@ def analyze(root=Path('.')):
             'runs': 0,
             'completed_runs': 0,
             'retracted_runs': 0,
+            'unreadable_runs': 0,
+            'smoke_runs': 0,
+            'pending_eval_runs': 0,
             'tiers': [slot.get('tier')] if slot.get('tier') in VALID_TIERS else [],
             'best_metric': None,
+            'best_by_scope': {},
             'best_metrics_by_name': {},
             'breakthroughs': 0,
+            'charter_target_met': False,
+            'verified_pass_runs': [],
+            'cost_notes': [],
+            'efficiency_gains': [],
             'recent_outcomes': [],
             'explicit_family_closed': False,
             'status': 'ACTIVE',
@@ -1963,6 +2610,25 @@ def analyze(root=Path('.')):
     retired_set = {str(x) for x in (portfolio.get('retired_families') or []) if isinstance(x, str) and x.strip()}
     sat_runs = pol['family_saturation_runs']
     for fam, finfo in families.items():
+        bbs = finfo.get('best_by_scope') or {}
+        if bbs:
+            prim_mk = primary_scope_key[2] if primary_scope_key else pol.get('primary_metric')
+            cand_scopes = [v for v in bbs.values() if not prim_mk or v.get('metric_name') == prim_mk]
+            if not cand_scopes:
+                cand_scopes = list(bbs.values())
+            real_scopes = [v for v in cand_scopes if v.get('fidelity') == 'real_or_standard']
+            pool_scopes = real_scopes or cand_scopes
+            prim_scope_str = '%s|%s|%s' % primary_scope_key[:3] if primary_scope_key else None
+            if prim_scope_str and prim_scope_str in bbs and (not real_scopes or bbs[prim_scope_str].get('fidelity') == 'real_or_standard'):
+                finfo['best_metric'] = bbs[prim_scope_str]['value']
+            else:
+                split_prio = {'test': 0, 'dev500': 1, 'dev': 2, 'val': 3, 'default': 4}
+                pool_scopes.sort(key=lambda s: (
+                    split_prio.get(str(s.get('split') or '').lower(), 5),
+                    -s['value'] if s.get('direction') != 'minimize' else s['value'],
+                ))
+                finfo['best_metric'] = pool_scopes[0]['value']
+            finfo['cross_scope_ambiguous'] = len({(v.get('eval_contract'), v.get('split')) for v in cand_scopes}) > 1
         slot = explore_families.get(fam)
         inc_budget = int(slot.get('incubation_budget') or pol['incubation_budget']) if slot else pol['incubation_budget']
         cruns = finfo['completed_runs']
@@ -2129,6 +2795,76 @@ def analyze(root=Path('.')):
         and (last_small_model_gate_count <= 0 or consecutive_small_model_runs >= last_small_model_gate_count + 2)
     )
 
+    verdicts_by_pid = {}
+    for vdoc in pi_verdicts:
+        if not isinstance(vdoc, dict):
+            continue
+        tpid = vdoc.get('target_prediction_id')
+        if tpid:
+            verdicts_by_pid[tpid] = vdoc
+        for dpid in (vdoc.get('dormant_prediction_ids') or []):
+            verdicts_by_pid[dpid] = vdoc
+    ledger_preds = (ledger_doc.get('predictions') or {}) if isinstance(ledger_doc, dict) else {}
+    shared_budget = max(2, int(pol.get('shared_hypothesis_budget') or 4))
+
+    review_required_groups = []
+    dormant_groups = []
+    promising_bounded_groups = []
+    verified_pass_runs = []
+    for finfo in families.values():
+        for vr in (finfo.get('verified_pass_runs') or []):
+            if vr not in verified_pass_runs:
+                verified_pass_runs.append(vr)
+
+    for pid, pg in prediction_groups.items():
+        digest_src = {
+            'attempts': pg['logical_exp_ids'],
+            'positives': len(pg['positive_ci_splits']) + len(pg['efficiency_gains']) + pg['quality_breakthroughs'],
+            'charter_target_met': pg['charter_target_met'],
+            'failures': pg['quality_or_zero_switch_failures'],
+        }
+        pg['evidence_digest'] = hashlib.sha256(
+            json.dumps(digest_src, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        ).hexdigest()[:16]
+        has_positive = bool(
+            pg['quality_breakthroughs'] > 0
+            or pg['charter_target_met']
+            or pg['positive_ci_splits']
+            or pg['efficiency_gains']
+        )
+        vdoc = verdicts_by_pid.get(pid)
+        lentry = ledger_preds.get(pid) if isinstance(ledger_preds, dict) else None
+        is_dormant_verdict = bool(
+            vdoc and (
+                vdoc.get('decision') == 'DORMANT_AND_PIVOT'
+                or pid in (vdoc.get('dormant_prediction_ids') or [])
+            )
+            and not pg['reopen_approved']
+        )
+        is_dormant_ledger = bool(
+            isinstance(lentry, dict)
+            and str(lentry.get('status') or '').upper() == 'DORMANT'
+            and not pg['reopen_approved']
+        )
+        effective_budget = shared_budget
+        if vdoc and vdoc.get('decision') == 'ALLOW_BOUNDED_PROBE':
+            base_att = int(vdoc.get('at_attempts') or pg['logical_attempts'])
+            extra_att = max(1, int(vdoc.get('bounded_extra_attempts') or 2))
+            effective_budget = max(shared_budget, base_att + extra_att)
+        pg['effective_budget'] = effective_budget
+
+        if is_dormant_verdict or is_dormant_ledger:
+            pg['status'] = 'DORMANT'
+            dormant_groups.append(pid)
+        elif pg['logical_attempts'] >= effective_budget and (not has_positive or pg['quality_or_zero_switch_failures'] >= 3):
+            pg['status'] = 'REVIEW_REQUIRED'
+            review_required_groups.append(pid)
+        elif has_positive:
+            pg['status'] = 'PROMISING_BOUNDED'
+            promising_bounded_groups.append(pid)
+        else:
+            pg['status'] = 'ACTIVE'
+
     return {
         'schema': 'lemvo-strategy-snapshot',
         'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
@@ -2137,18 +2873,29 @@ def analyze(root=Path('.')):
         'completed_experiments': completed_experiments,
         'retracted_experiments': retracted_experiments,
         'unreadable_experiments': unreadable_experiments,
+        'engineering_smoke_runs': engineering_smoke_runs,
+        'pending_eval_runs': pending_eval_runs,
+        'historical_unscored_job_rows': historical_unscored_job_rows,
+        'non_scalar_diagnostics': non_scalar_diagnostics,
         'retracted_ids': retracted_ids,
         'tier_counts': tier_counts,
         'incremental_streak': incremental_streak,
         'streak_since_last_review': streak_since_last_review,
         'macro_review_threshold': thr,
         'macro_review_mode': pol['macro_review_mode'],
+        'shared_hypothesis_budget': shared_budget,
+        'pi_arbiter_mode': pol.get('pi_arbiter_mode', 'on_demand'),
         'noise_band_used': noise_band,
         'direction': primary_scope_key[3] if (not pol.get('_explicit_direction') and primary_scope_key) else direction,
         'primary_metric': primary_scope_key[2] if primary_scope_key else pol.get('primary_metric'),
         'anchor_best': anchor_best,
         'anchors_by_scope': anchors_summary,
         'families': families,
+        'prediction_groups': prediction_groups,
+        'review_required_groups': review_required_groups,
+        'dormant_groups': dormant_groups,
+        'promising_bounded_groups': promising_bounded_groups,
+        'verified_pass_runs': verified_pass_runs,
         'portfolio': enriched_portfolio,
         'duplicate_warnings': duplicate_warnings,
         'unreadable_result_warnings': unreadable_result_warnings,
@@ -2222,9 +2969,40 @@ def render_ledger_text(snapshot, max_lines=32):
         for f in fams[:8]:
             bm = '%.4g' % f['best_metric'] if isinstance(f.get('best_metric'), (int, float)) else 'none'
             extra = ' (incubating left=%d)' % f['incubation_remaining'] if f.get('status') == 'INCUBATING' else ''
-            lines.append('  * %s: runs=%d/%d tiers=%s best=%s breakthroughs=%d status=%s%s' % (
+            flags = []
+            if f.get('charter_target_met'):
+                flags.append('CHARTER_PASS=%s' % ','.join(f.get('verified_pass_runs') or []))
+            if f.get('efficiency_gains'):
+                flags.append(f['efficiency_gains'][-1])
+            if f.get('cost_notes'):
+                flags.append(f['cost_notes'][-1])
+            bbs = f.get('best_by_scope') or {}
+            if len(bbs) > 1:
+                sc_str = ', '.join('%s=%.4g' % (sv.get('split'), sv.get('value')) for sv in list(bbs.values())[:3])
+                flags.append('scopes=[%s]' % sc_str)
+            flag_txt = (' | ' + '; '.join(flags)) if flags else ''
+            lines.append('  * %s: runs=%d/%d tiers=%s best=%s breakthroughs=%d status=%s%s%s' % (
                 f['family_id'], f['completed_runs'], f['runs'],
-                ','.join(f.get('tiers') or ['?']), bm, f.get('breakthroughs', 0), f.get('status'), extra
+                ','.join(f.get('tiers') or ['?']), bm, f.get('breakthroughs', 0), f.get('status'), extra, flag_txt
+            ))
+    pgs = list((snapshot.get('prediction_groups') or {}).values())
+    if pgs:
+        prio = {'REVIEW_REQUIRED': 0, 'DORMANT': 1, 'PROMISING_BOUNDED': 2, 'ACTIVE': 3}
+        pgs.sort(key=lambda g: (prio.get(g.get('status'), 4), -g.get('logical_attempts', 0), g.get('prediction_id', '')))
+        lines.append('- Shared-prediction ledger (%d clusters; budget=%s):' % (len(pgs), snapshot.get('shared_hypothesis_budget', 4)))
+        for g in pgs[:6]:
+            sigs = []
+            if g.get('charter_target_met'):
+                sigs.append('CHARTER_MET')
+            if g.get('positive_ci_splits'):
+                sigs.append('pos_ci=%d' % len(g['positive_ci_splits']))
+            if g.get('efficiency_gains'):
+                sigs.append(g['efficiency_gains'][-1])
+            if g.get('quality_or_zero_switch_failures'):
+                sigs.append('qfail/noswitch=%d' % g['quality_or_zero_switch_failures'])
+            sig_txt = (' | ' + ', '.join(sigs)) if sigs else ''
+            lines.append('  * %s [%s]: attempts=%d/%d (diag=%d)%s' % (
+                g['prediction_id'], g['status'], g['logical_attempts'], g.get('effective_budget', 4), g.get('diagnostic_attempts', 0), sig_txt
             ))
     fid = snapshot.get('fidelity_counts') or {}
     unlogged_jobs = int(snapshot.get('unlogged_job_runs') or 0)

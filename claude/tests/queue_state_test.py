@@ -127,5 +127,51 @@ try:
 except ValueError:
     check("Q05 missing name error", True)
 
+# ---- v3.0.8: Cross-project atomic GPU claiming & FIFO fairness ----
+claim_dir = os.path.join(tmp, "claims")
+os.environ["LEMVO_GPU_CLAIM_DIR"] = claim_dir
+clock_f = [100.0]
+real_t_f, real_dt_f = qm.time, qm.datetime
+qm.time = type("T2", (), {"time": staticmethod(lambda: clock_f[0]), "sleep": staticmethod(lambda s: None)})
+qm.screen_exists = lambda n: False
+qm.kill_screen = lambda n: None
+
+man_a = {"project": "projA", "cwd": tmp, "conda": "base", "gpus": [1, 2], "max_parallel": 1,
+         "phases": [{"name": "p1", "depends_on": [], "jobs": [{"id": "jobA", "cmd": "true"}]}]}
+man_b = {"project": "projB", "cwd": tmp, "conda": "base", "gpus": [1, 2], "max_parallel": 1,
+         "phases": [{"name": "p1", "depends_on": [], "jobs": [{"id": "jobB", "cmd": "true"}]}]}
+st_a = qm.load_state(os.path.join(tmp, "sa.json"), man_a); qm.assign_jobs_to_phases(man_a, st_a)
+st_b = qm.load_state(os.path.join(tmp, "sb.json"), man_b); qm.assign_jobs_to_phases(man_b, st_b)
+
+free_pool = []
+qm.free_gpus = lambda a, t=500: list(free_pool)
+launches = []
+def fake_fair_launch(job, gpu, env, cwd, log_dir, hook, meta=None):
+    launches.append((meta["project"], job["id"], gpu))
+    ef = os.path.join(log_dir, f"{job['id']}.exit")
+    open(ef, "w").write("0")
+    job["log_file"] = ef[:-5]; job["exit_file"] = ef
+    return f"EQ_{meta['project']}_{job['id']}", None
+qm.launch_job = fake_fair_launch
+
+# Tick 1 (t=100): A arrives first while 0 GPUs free; Tick 2 (t=110): B arrives later
+qm.step(man_a, st_a, os.path.join(tmp, "sa.json"), tmp)
+clock_f[0] = 110.0
+qm.step(man_b, st_b, os.path.join(tmp, "sb.json"), tmp)
+
+# GPU 1 frees at t=115; B polls FIRST, must yield to earlier waiter A
+clock_f[0] = 115.0
+free_pool[:] = [1]
+qm.step(man_b, st_b, os.path.join(tmp, "sb.json"), tmp)
+check("FIFO fairness yields GPU 1 to earlier waiter A", st_b["jobs"][0]["status"] == "pending" and not launches)
+
+# A polls next and claims + launches on GPU 1; B cannot double-claim GPU 1 in launch window
+clock_f[0] = 116.0
+qm.step(man_a, st_a, os.path.join(tmp, "sa.json"), tmp)
+check("Project A claimed GPU 1", st_a["jobs"][0]["status"] == "running" and st_a["jobs"][0]["gpu"] == 1)
+check("Sibling Project B blocked from claiming GPU 1", qm.try_claim_gpu(1, st_b["jobs"][0], st_b["meta"]) is False)
+os.environ.pop("LEMVO_GPU_CLAIM_DIR", None)
+qm.time, qm.datetime = real_t_f, real_dt_f
+
 print(f"\n{'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)} ({len(fails)} failed)")
 sys.exit(1 if fails else 0)

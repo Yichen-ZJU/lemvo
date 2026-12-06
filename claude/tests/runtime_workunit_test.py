@@ -883,5 +883,80 @@ class WorkUnits(unittest.TestCase):
         self.assertIn('Custom caller guidance must remain verbatim.', calls2[-1])
 
 
+    def test_v308_partial_dag_handoff_and_on_demand_pi_arbiter(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve selective contrast quality and speed\n'
+            'research_plan:\n  stage: experiment\n  method_branch: paired-sentence-evidence\n'
+            'prep:\n  next_min_probe: Run CLIP margin recalibration on selected39\n',
+            encoding='utf-8',
+        )
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        exp_rows = [
+            {'exp_id': 'clip_grounding_selected39', 'family_id': 'clip-phrase-grounding', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'NULL 39/39 zero switch'},
+            {'exp_id': 'clip_article_lookahead_selected39', 'family_id': 'clip-article-lookahead', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE 39/39 zero switch'},
+            {'exp_id': 'clip_continuation_selected39', 'family_id': 'clip-continuation-selector', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.0, 'outcome': 'NULL selected 0 pairs'},
+            {'exp_id': 'paired_sentence_selected39_001', 'family_id': 'paired-sentence-evidence', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE 39/39 zero switch'},
+            {'exp_id': 'visual_drift_v1_dev', 'family_id': 'selective-drift', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 47.11, 'metrics': {'global_mean_seconds': 7.326, 'selective_mean_seconds': 4.695}, 'outcome': 'PROMISING -35.9% latency'},
+        ]
+        Path('logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
+        # Simulate parallel DAG: one running sibling + one pending unstarted job + one unconsumed receipt
+        Path('.lemvo-jobs.json').write_text(json.dumps({
+            'jobs': [
+                {'job_id': 'sibling_running', 'status': 'running', 'pid': os.getpid()},
+                {'job_id': 'downstream_clip_patch', 'status': 'pending'},
+            ]
+        }), encoding='utf-8')
+        Path('.lemvo-receipts').mkdir(parents=True, exist_ok=True)
+        Path('.lemvo-receipts/r1.json').write_text(json.dumps({
+            'job_id': 'paired_sentence_selected39_001',
+            'status': 'succeeded',
+            'consumed': False,
+        }), encoding='utf-8')
+
+        # Mode B (no PI invocation): scoped summary + branch hold + DAG partial handoff rule
+        td_b = Path('turns/t_v308_b')
+        plan_b = work.prepare(td_b, self.input, td_b / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        prompt_b = (td_b / 'prompt.md').read_text(encoding='utf-8')
+        pkt_b = json.loads(prompt_b.splitlines()[1])
+        self.assertIn('previously_suggested_next_task', pkt_b)
+        self.assertIn('PARALLEL DAG HANDOFF RULE', prompt_b)
+        self.assertIn('SCOPED DECISION EVIDENCE SUMMARY', prompt_b)
+        self.assertIn('SHARED HYPOTHESIS BUDGET HOLD', prompt_b)
+        self.assertFalse(plan_b['pi_arbiter_invoked'])
+
+        # Mode C (on_demand PI arbiter with mock verdict): invoke once, persist ledger/verdicts, then reuse cache
+        mock_verdict = json.dumps({
+            'decision': 'DORMANT_AND_PIVOT',
+            'target_prediction_id': 'posthoc_continuation_branch_selection',
+            'dormant_prediction_ids': ['posthoc_continuation_branch_selection'],
+            'preserve_prediction_ids': ['selective_visual_drift_contrast'],
+            'approved_next_action': 'Hold selected39 CLIP selector tweaks and proceed to 2-factor drift isolation.',
+            'rationale': '4 cross-name variants gave 39/39 zero switch while selective_visual_drift_contrast reduced latency by 35.9%.',
+        })
+        old_mock = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
+        os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = mock_verdict
+        try:
+            td_c1 = Path('turns/t_v308_c1')
+            plan_c1 = work.prepare(td_c1, self.input, td_c1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertTrue(plan_c1['pi_arbiter_invoked'])
+            self.assertFalse(plan_c1['pi_arbiter_reused_cached'])
+            self.assertEqual(plan_c1['pi_arbiter_decision'], 'DORMANT_AND_PIVOT')
+            prompt_c1 = (td_c1 / 'prompt.md').read_text(encoding='utf-8')
+            self.assertIn('INDEPENDENT PI ARBITER VERDICT', prompt_c1)
+            self.assertTrue(Path('.lemvo-pi-verdicts.jsonl').is_file())
+            self.assertTrue(Path('.lemvo-hypothesis-ledger.json').is_file())
+
+            # Second turn with identical evidence must reuse cached verdict without re-calling PI
+            td_c2 = Path('turns/t_v308_c2')
+            plan_c2 = work.prepare(td_c2, self.input, td_c2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertTrue(plan_c2['pi_arbiter_invoked'])
+            self.assertTrue(plan_c2['pi_arbiter_reused_cached'])
+            self.assertEqual(len(Path('.lemvo-pi-verdicts.jsonl').read_text(encoding='utf-8').splitlines()), 1)
+        finally:
+            if old_mock is None:
+                os.environ.pop('LEMVO_PI_MOCK_VERDICT_JSON', None)
+            else:
+                os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = old_mock
+
 if __name__ == '__main__':
     unittest.main()

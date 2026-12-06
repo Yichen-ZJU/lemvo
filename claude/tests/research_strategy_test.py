@@ -18,6 +18,7 @@ STRATEGY_PATH = TPL_DIR / 'research-strategy.py'
 WORK_UNIT_PATH = TPL_DIR / 'work-unit.py'
 JOB_EVENTS_PATH = TPL_DIR / 'job-events.py'
 PAPER_SEARCH_PATH = TPL_DIR / 'paper-search.py'
+SUPPORT_PATH = TPL_DIR / 'runtime-support.py'
 
 
 def _load(path, name):
@@ -366,6 +367,14 @@ class StrategyEngineTests(unittest.TestCase):
             src = path.read_text(encoding='utf-8')
             for pat in forbidden:
                 self.assertIsNone(re.search(pat, src), '%s matched forbidden py3.6 pattern %s' % (path.name, pat))
+        support_src = SUPPORT_PATH.read_text(encoding='utf-8')
+        for pat in (
+            r'from __future__ import annotations',
+            r'\bcapture_output\b',
+            r'subprocess\.run\([^)]*\btext\s*=',
+            r'\bfromisoformat\b',
+        ):
+            self.assertIsNone(re.search(pat, support_src), 'runtime-support.py matched forbidden py3.6 pattern %s' % pat)
 
     def test_v22_cross_metric_conditional_close_t2_escalation_and_tsv_consolidation(self):
         (self.root / 'logs').mkdir(parents=True, exist_ok=True)
@@ -952,6 +961,75 @@ class StrategyEngineTests(unittest.TestCase):
         snap_reset = strategy.analyze(self.root)
         self.assertEqual(snap_reset['consecutive_diagnostic_runs'], 0)
         self.assertFalse(snap_reset['diagnostic_churn_detected'])
+
+    def test_v308_scope_bucketed_metrics_and_ledger_hygiene(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        (self.root / 'research-state.yaml').write_text('project:\n  objective: Improve grounded captioning\n', encoding='utf-8')
+        rows = [
+            {'exp_id': 'smoke1_check', 'family_id': 'blind_contrast', 'split': 'smoke1', 'metric_name': 'composite', 'metric': 100.0, 'outcome': 'KEEP smoke sanity'},
+            {'exp_id': 'image_contrast_dev500', 'family_id': 'blind_contrast', 'intervention_tier': 'T2', 'split': 'dev500', 'metric_name': 'composite', 'metric': 56.81, 'paired_ci': [1.2, 5.4], 'outcome': 'KEEP'},
+            {'exp_id': 'image_contrast_a04_test_001', 'family_id': 'blind_contrast', 'intervention_tier': 'T2', 'split': 'test', 'metric_name': 'composite', 'metric': 49.71, 'verdict': 'FINAL_TEST_PASS', 'config': {'extra_forwards': 1}, 'outcome': 'FINAL_TEST_PASS vs 45.66'},
+            {'exp_id': 'adapter_train_ckpt', 'family_id': 'lora_sft', 'status': 'training_completed', 'outcome': 'training_completed'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        tsv = (
+            'id\tfamily\tsplit\tmetric_name\tmetric\tstatus\tdetail\n'
+            'iter_1\tblind_contrast\tdev\tcomposite\t55.20\tKEEP\tvisual contrast dev run\n'
+            'iter_2\tlora_sft\tdev\tcomposite\t52.10\tNULL\twaiting full test eval\n'
+        )
+        (self.root / 'results.tsv').write_text(tsv, encoding='utf-8')
+
+        snap = strategy.analyze(self.root)
+        self.assertGreaterEqual(snap['engineering_smoke_runs'], 1)
+        self.assertEqual(snap['pending_eval_runs'], 1)
+        self.assertEqual(snap['unreadable_result_warnings'], [])
+        self.assertNotIn('iter_1', snap['families'])
+        self.assertNotIn('iter_2', snap['families'])
+
+        bc = snap['families']['blind_contrast']
+        self.assertTrue(bc['charter_target_met'])
+        self.assertIn('image_contrast_a04_test_001', bc['verified_pass_runs'])
+        self.assertTrue(any('extra_forwards' in c for c in bc['cost_notes']))
+        bbs_vals = [v['value'] for v in bc['best_by_scope'].values()]
+        self.assertNotIn(100.0, bbs_vals)
+        self.assertLess(bc['best_metric'], 60.0)
+
+    def test_v308_prediction_groups_and_efficiency_preservation(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'clip_grounding_selected39', 'family_id': 'clip-phrase-grounding', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'NULL 39/39 zero switch'},
+            {'exp_id': 'clip_article_lookahead_selected39', 'family_id': 'clip-article-lookahead', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE 39/39 zero switch'},
+            {'exp_id': 'clip_continuation_selected39', 'family_id': 'clip-continuation-selector', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.0, 'outcome': 'NULL selected 0 pairs'},
+            {'exp_id': 'paired_sentence_selected39_001', 'family_id': 'paired-sentence-evidence', 'intervention_tier': 'T2', 'status': 'oom', 'outcome': 'CUDA out of memory'},
+            {'exp_id': 'paired_sentence_selected39_001_retry', 'family_id': 'paired-sentence-evidence', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE 39/39 zero switch'},
+            {'exp_id': 'visual_drift_v1_dev', 'family_id': 'selective-drift', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 47.11, 'metrics': {'global_mean_seconds': 7.326, 'selective_mean_seconds': 4.695}, 'outcome': 'PROMISING +1.45 composite latency 7.326s->4.695s (-35.9%)'},
+            {'exp_id': 'wrong_img_consensus_v1', 'family_id': 'wrong-img-v1', 'intervention_tier': 'T2', 'split': 'pope', 'metric_name': 'acc', 'metric': 74.0, 'outcome': 'STRONG NEGATIVE -11.98pp 58 No->Yes flips'},
+            {'exp_id': 'multi_view_consensus_v2', 'family_id': 'multi-view-v2', 'intervention_tier': 'T2', 'split': 'pope', 'metric_name': 'acc', 'metric': 75.2, 'outcome': 'collapse -10.5pp'},
+            {'exp_id': 'shifted_image_margin_v3', 'family_id': 'shifted-margin-v3', 'intervention_tier': 'T2', 'split': 'pope', 'metric_name': 'acc', 'metric': 76.1, 'outcome': 'regression'},
+            {'exp_id': 'black_image_consensus_v4', 'family_id': 'black-consensus-v4', 'intervention_tier': 'T2', 'split': 'pope', 'metric_name': 'acc', 'metric': 75.8, 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+            {'exp_id': 'diffusion_vcd_9b_pope', 'family_id': 'vcd-9b', 'intervention_tier': 'T2', 'split': 'pope_random', 'metric_name': 'acc', 'metric': 88.6, 'paired_ci': [0.4, 2.4], 'outcome': 'KEEP +1.40pp on POPE random'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        pgs = snap['prediction_groups']
+
+        clip_pg = pgs.get('posthoc_continuation_branch_selection')
+        self.assertIsNotNone(clip_pg)
+        self.assertEqual(clip_pg['logical_attempts'], 4)
+        self.assertEqual(clip_pg['status'], 'REVIEW_REQUIRED')
+
+        drift_pg = pgs.get('selective_visual_drift_contrast')
+        self.assertIsNotNone(drift_pg)
+        self.assertEqual(drift_pg['status'], 'PROMISING_BOUNDED')
+        self.assertTrue(drift_pg['efficiency_gains'])
+
+        wrong_pg = pgs.get('wrong_or_black_image_logit_margin')
+        self.assertIsNotNone(wrong_pg)
+        self.assertEqual(wrong_pg['status'], 'REVIEW_REQUIRED')
+
+        vcd_pg = pgs.get('diffusion_noise_visual_contrast')
+        self.assertIsNotNone(vcd_pg)
+        self.assertEqual(vcd_pg['status'], 'PROMISING_BOUNDED')
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

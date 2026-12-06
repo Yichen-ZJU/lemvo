@@ -47,15 +47,23 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 
 OOM_RE = re.compile(r"(CUDA out of memory|torch\.OutOfMemoryError)")
 DEFAULT_GPU_FREE_THRESHOLD_MIB = 500
 POLL_INTERVAL_SEC = 60
+CLAIM_TTL_SEC = 120
+WAIT_TICKET_STALE_SEC = 180
 
 # State machine (A4/H1/H4): TERMINAL vs SUCCESS vs WAITING.
 # - TERMINAL-but-not-success (failed_other/stuck/failed_oom-exhausted/
@@ -142,6 +150,217 @@ def free_gpus(allowed, threshold_mib=DEFAULT_GPU_FREE_THRESHOLD_MIB):
     """Return list of GPU indices with memory.used < threshold."""
     used = gpu_memory_used()
     return [i for i in allowed if i < len(used) and used[i] < threshold_mib]
+
+
+def _claim_dir():
+    custom = os.environ.get("LEMVO_GPU_CLAIM_DIR")
+    if custom:
+        return Path(custom)
+    if os.name == "nt":
+        return Path(tempfile.gettempdir()) / "lemvo-gpu-claims"
+    return Path("/tmp/.lemvo-gpu-claims")
+
+
+def _with_claim_lock(fn):
+    """Atomically inspect and mutate cross-project GPU claim/wait registry."""
+    d = _claim_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    lock_path = d / "claim.lock"
+    reg_path = d / "registry.json"
+    with open(lock_path, "a+") as lf:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            registry = {"claims": {}, "wait_queue": {}}
+            if reg_path.exists():
+                try:
+                    loaded = json.loads(reg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        registry["claims"] = loaded.get("claims") if isinstance(loaded.get("claims"), dict) else {}
+                        registry["wait_queue"] = loaded.get("wait_queue") if isinstance(loaded.get("wait_queue"), dict) else {}
+                except Exception:
+                    registry = {"claims": {}, "wait_queue": {}}
+            result = fn(registry)
+            tmp = d / f"registry.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+            tmp.write_text(json.dumps(registry, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, reg_path)
+            return result
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _prune_registry(registry, now_ts):
+    """Drop expired/released GPU claims and stale/empty wait tickets."""
+    claims = registry.setdefault("claims", {})
+    for key in list(claims.keys()):
+        claim = claims.get(key)
+        if not isinstance(claim, dict) or claim.get("released"):
+            claims.pop(key, None)
+            continue
+        try:
+            claimed_ts = float(claim.get("claimed_ts", 0))
+            ttl = float(claim.get("ttl_sec", CLAIM_TTL_SEC))
+        except (TypeError, ValueError):
+            claims.pop(key, None)
+            continue
+        if (now_ts - claimed_ts) > ttl or (claimed_ts - now_ts) > 300:
+            claims.pop(key, None)
+            continue
+        sname = claim.get("screen_name")
+        if sname and (now_ts - claimed_ts) > 5 and not screen_exists(sname):
+            claims.pop(key, None)
+
+    wait_queue = registry.setdefault("wait_queue", {})
+    for rid in list(wait_queue.keys()):
+        ticket = wait_queue.get(rid)
+        if not isinstance(ticket, dict):
+            wait_queue.pop(rid, None)
+            continue
+        try:
+            pending_cnt = int(ticket.get("pending_count", 0))
+            demand_cnt = int(ticket.get("demand", pending_cnt))
+            updated_ts = float(ticket.get("updated_ts", 0))
+        except (TypeError, ValueError):
+            wait_queue.pop(rid, None)
+            continue
+        if pending_cnt <= 0 or demand_cnt <= 0:
+            wait_queue.pop(rid, None)
+            continue
+        if (now_ts - updated_ts) > WAIT_TICKET_STALE_SEC or (updated_ts - now_ts) > 300:
+            wait_queue.pop(rid, None)
+
+
+def release_gpu_claim(gpu, meta=None, job_id=None):
+    """Release an atomic cross-project GPU claim when a job stops running."""
+    if gpu is None:
+        return
+    run_id = str((meta or {}).get("run_id") or "")
+
+    def _op(registry):
+        claims = registry.setdefault("claims", {})
+        key = str(gpu)
+        claim = claims.get(key)
+        if isinstance(claim, dict):
+            same_run = (not run_id) or (claim.get("run_id") == run_id)
+            same_job = (not job_id) or (claim.get("job_id") == job_id)
+            if same_run and same_job:
+                claims.pop(key, None)
+
+    _with_claim_lock(_op)
+
+
+def update_wait_ticket_and_filter_gpus(candidate_free, allowed_gpus, pending_count, max_slots, meta):
+    """Filter candidate free GPUs by cross-project claims and FIFO wait-queue priority."""
+    run_id = str((meta or {}).get("run_id") or "norun")
+    project = str((meta or {}).get("project") or "unknown")
+    demand = min(int(pending_count), max(0, int(max_slots)))
+
+    def _op(registry):
+        now_ts = time.time()
+        _prune_registry(registry, now_ts)
+        claims = registry["claims"]
+        wait_queue = registry["wait_queue"]
+
+        if demand > 0:
+            prev = wait_queue.get(run_id)
+            prev_since = None
+            prev_upd = None
+            if isinstance(prev, dict):
+                try:
+                    prev_since = float(prev.get("waiting_since_ts", now_ts))
+                    prev_upd = float(prev.get("updated_ts", now_ts))
+                except (TypeError, ValueError):
+                    prev_since = None
+            if prev_since is None or prev_since - now_ts > 300 or (prev_upd is not None and (now_ts - prev_upd) > WAIT_TICKET_STALE_SEC):
+                my_since = now_ts
+            else:
+                my_since = prev_since
+            wait_queue[run_id] = {
+                "run_id": run_id,
+                "project": project,
+                "waiting_since_ts": my_since,
+                "updated_ts": now_ts,
+                "pending_count": int(pending_count),
+                "demand": int(demand),
+                "allowed_gpus": [int(g) for g in allowed_gpus],
+            }
+        else:
+            wait_queue.pop(run_id, None)
+            my_since = now_ts
+
+        # Exclude GPUs currently claimed by other projects in their startup window
+        avail = [
+            g for g in candidate_free
+            if not (str(g) in claims and claims[str(g)].get("run_id") != run_id)
+        ]
+        if demand <= 0 or not avail:
+            return []
+
+        # Reserve candidate GPUs for earlier-waiting sibling projects on overlapping GPUs
+        earlier = []
+        for other_id, ticket in wait_queue.items():
+            if other_id == run_id:
+                continue
+            try:
+                other_since = float(ticket.get("waiting_since_ts", now_ts))
+                other_demand = int(ticket.get("demand", 0))
+            except (TypeError, ValueError):
+                continue
+            if other_demand <= 0:
+                continue
+            if (other_since, other_id) < (my_since, run_id):
+                earlier.append((other_since, other_id, ticket))
+        earlier.sort(key=lambda x: (x[0], x[1]))
+
+        remaining = list(avail)
+        for _, _, ticket in earlier:
+            if not remaining:
+                break
+            other_allowed = ticket.get("allowed_gpus")
+            other_set = set(int(g) for g in other_allowed) if other_allowed else None
+            need = int(ticket.get("demand", 1))
+            kept = []
+            for g in remaining:
+                if need > 0 and (other_set is None or g in other_set):
+                    need -= 1
+                else:
+                    kept.append(g)
+            remaining = kept
+        return remaining
+
+    return _with_claim_lock(_op)
+
+
+def try_claim_gpu(gpu, job, meta, ttl_sec=CLAIM_TTL_SEC):
+    """Atomically claim `gpu` for `job` across projects; return False if already claimed."""
+    run_id = str((meta or {}).get("run_id") or "norun")
+    project = str((meta or {}).get("project") or "unknown")
+    try:
+        sname = screen_name_for(meta or {}, job["id"]) if meta else None
+    except ValueError:
+        sname = None
+
+    def _op(registry):
+        now_ts = time.time()
+        _prune_registry(registry, now_ts)
+        claims = registry["claims"]
+        key = str(gpu)
+        existing = claims.get(key)
+        if isinstance(existing, dict) and not existing.get("released") and existing.get("run_id") != run_id:
+            return False
+        claims[key] = {
+            "gpu": int(gpu),
+            "project": project,
+            "run_id": run_id,
+            "job_id": str(job.get("id") or ""),
+            "screen_name": sname,
+            "claimed_ts": now_ts,
+            "ttl_sec": float(ttl_sec),
+        }
+        return True
+
+    return _with_claim_lock(_op)
 
 
 def screen_exists(name):
@@ -257,7 +476,7 @@ def save_state(state, state_file):
     tmp = state_file + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
-    os.rename(tmp, state_file)
+    os.replace(tmp, state_file)
 
 
 def phase_ready(phase_name, state):
@@ -507,6 +726,22 @@ def step(manifest, state, state_file, log_dir):
     oom_delay = manifest.get("oom_retry", {}).get("delay", 120)
     max_oom_attempts = manifest.get("oom_retry", {}).get("max_attempts", 3)
 
+    # 0. Reconcile any pending job whose screen session already exists (restart safety against double-launch)
+    for job in state["jobs"]:
+        if job.get("status") != "pending":
+            continue
+        try:
+            sname = screen_name_for(state["meta"], job["id"])
+        except ValueError:
+            sname = None
+        if sname and screen_exists(sname):
+            job["status"] = "running"
+            job["screen_name"] = sname
+            if not job.get("attempts"):
+                job["attempts"] = 1
+            if not job.get("started"):
+                job["started"] = now()
+
     # 1. Check running jobs
     for job in state["jobs"]:
         if job["status"] != "running":
@@ -515,6 +750,7 @@ def step(manifest, state, state_file, log_dir):
         if new_status == "completed":
             job["status"] = "completed"
             job["completed"] = now()
+            release_gpu_claim(job.get("gpu"), state["meta"], job["id"])
             # Clean up screen
             if job["screen_name"]:
                 kill_screen(job["screen_name"])
@@ -522,18 +758,21 @@ def step(manifest, state, state_file, log_dir):
             job["status"] = "retry_wait"
             job["error"] = err
             job["completed"] = now()
+            release_gpu_claim(job.get("gpu"), state["meta"], job["id"])
             if job["screen_name"]:
                 kill_screen(job["screen_name"])
         elif new_status == "failed_oom":
             job["status"] = "failed_oom"
             job["error"] = err
             job["completed"] = now()
+            release_gpu_claim(job.get("gpu"), state["meta"], job["id"])
             if job["screen_name"]:
                 kill_screen(job["screen_name"])
         elif new_status == "failed_other":
             job["status"] = "failed_other"
             job["error"] = err
             job["completed"] = now()
+            release_gpu_claim(job.get("gpu"), state["meta"], job["id"])
             if job["screen_name"]:
                 kill_screen(job["screen_name"])
 
@@ -553,26 +792,48 @@ def step(manifest, state, state_file, log_dir):
             if elapsed >= oom_delay:
                 job["status"] = "pending"  # Requeue
 
-    # 3. Launch new jobs up to max_parallel
+    # 3. Launch new jobs up to max_parallel with cross-project atomic GPU claims & FIFO fairness
     running = [j for j in state["jobs"] if j["status"] == "running"]
     pending = pending_jobs_in_active_phases(state, manifest)
+    max_slots = max(0, max_parallel - len(running))
     free = free_gpus(allowed_gpus, gpu_free_threshold)
     # Exclude GPUs already assigned to running jobs
     taken = {j["gpu"] for j in running if j.get("gpu") is not None}
     free = [g for g in free if g not in taken]
+    free = update_wait_ticket_and_filter_gpus(free, allowed_gpus, len(pending), max_slots, state["meta"])
 
-    slots = min(max_parallel - len(running), len(free), len(pending))
-    for i in range(slots):
-        job = pending[i]
-        gpu = free[i]
-        screen_name, pid = launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook, state["meta"])
+    launched_count = 0
+    free_idx = 0
+    for job in pending:
+        if launched_count >= max_slots or free_idx >= len(free):
+            break
+        claimed_gpu = None
+        while free_idx < len(free):
+            cand_gpu = free[free_idx]
+            free_idx += 1
+            if try_claim_gpu(cand_gpu, job, state["meta"]):
+                claimed_gpu = cand_gpu
+                break
+        if claimed_gpu is None:
+            break
+        try:
+            screen_name, pid = launch_job(job, claimed_gpu, conda_env, cwd, log_dir, conda_hook, state["meta"])
+        except Exception:
+            release_gpu_claim(claimed_gpu, state["meta"], job["id"])
+            raise
         job["status"] = "running"
-        job["gpu"] = gpu
+        job["gpu"] = claimed_gpu
         job["screen_name"] = screen_name
         job["pid"] = pid
         job["attempts"] += 1
         job["started"] = now()
         job["error"] = None
+        launched_count += 1
+
+    if launched_count > 0:
+        rem_pending = max(0, len(pending) - launched_count)
+        rem_slots = max(0, max_slots - launched_count)
+        update_wait_ticket_and_filter_gpus([], allowed_gpus, rem_pending, rem_slots, state["meta"])
 
     # 4. Block dependents of failed phases (H4): a job whose upstream
     # phase can never succeed must not stay pending forever — mark it

@@ -96,7 +96,8 @@ def prompt(source, target):
     wait_alert=load('.lemvo-wait-alert.json')
     if wait_alert:
         parts.append('Latest wait observation: '+json.dumps(wait_alert)+'. Reassess the actual launch dependency; '
-                     'if waiting continues, record the concrete time/process/heartbeat/memory condition in .lemvo-wait.json. '
+                     'if waiting continues, record the concrete gpu/time/process/heartbeat/memory condition in .lemvo-wait.json '
+                     '(e.g. {"conditions":[{"kind":"gpu","allowed_gpus":[0,1],"min_count":1,"max_used_mib":500}]}). '
                      'A dead launcher is an execution problem, not a failed scientific hypothesis.')
     marker = load('.lemvo-bootstrap.json')
     if marker:
@@ -115,6 +116,116 @@ def prompt(source, target):
     atomic(target, '\n\n'.join(parts))
 
 
+def _active_gpu_claims(now):
+    """Return set of GPU indices currently claimed by another live queue launch."""
+    import tempfile
+    claim_dir = os.environ.get('LEMVO_GPU_CLAIM_DIR')
+    if not claim_dir:
+        claim_dir = os.path.join(tempfile.gettempdir(), 'lemvo-gpu-claims') if os.name == 'nt' else '/tmp/.lemvo-gpu-claims'
+    reg = load(Path(claim_dir) / 'registry.json', {})
+    if not isinstance(reg, dict):
+        return set()
+    claims = reg.get('claims', {})
+    if not isinstance(claims, dict):
+        return set()
+    busy = set()
+    for key, claim in claims.items():
+        if not isinstance(claim, dict) or claim.get('released'):
+            continue
+        try:
+            ttl = float(claim.get('ttl_sec', 120))
+            claimed_ts = float(claim.get('claimed_ts', 0))
+            if (now - claimed_ts) <= ttl:
+                busy.add(int(key))
+        except (ValueError, TypeError):
+            continue
+    return busy
+
+
+def _gpu_wait_observation(item, now):
+    """Evaluate a declarative GPU availability condition on CPU without model wakes."""
+    allowed_raw = item.get('allowed_gpus', item.get('gpus'))
+    allowed = None
+    if allowed_raw is not None:
+        if not isinstance(allowed_raw, (list, tuple)):
+            raise ValueError('allowed_gpus')
+        allowed = set(int(g) for g in allowed_raw)
+    min_count = int(item.get('min_count', item.get('count', item.get('min_free_gpus', 1))))
+    if min_count < 1:
+        raise ValueError('min_count')
+    max_used_mib = float(item.get('max_used_mib', item.get('threshold_mib', 500)))
+    min_free_mib = float(item['min_free_mib']) if item.get('min_free_mib') is not None else None
+    max_util_pct = float(item['max_util_pct']) if item.get('max_util_pct') is not None else None
+    ignore_claims = bool(item.get('ignore_claims', False))
+
+    mock_csv = os.environ.get('LEMVO_MOCK_NVIDIA_SMI_CSV', '').strip()
+    if mock_csv:
+        lines = mock_csv.splitlines()
+    else:
+        try:
+            proc = subprocess.Popen(
+                ['nvidia-smi', '--query-gpu=index,memory.used,memory.free,utilization.gpu',
+                 '--format=csv,noheader,nounits'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            out_b, _ = proc.communicate(timeout=15)
+            if proc.returncode != 0:
+                return False
+            lines = out_b.decode('utf-8', errors='replace').splitlines()
+        except Exception:
+            return False
+
+    claimed = set() if ignore_claims else _active_gpu_claims(now)
+    ready_count = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        cols = [c.strip() for c in line.split(',')]
+        if len(cols) < 2:
+            continue
+        try:
+            idx = int(cols[0])
+            used_mib = float(cols[1])
+            free_mib = float(cols[2]) if len(cols) >= 3 else None
+            util_pct = None
+            if len(cols) >= 4:
+                try:
+                    util_pct = float(cols[3])
+                except ValueError:
+                    util_pct = None
+        except ValueError:
+            continue
+        if allowed is not None and idx not in allowed:
+            continue
+        if idx in claimed:
+            continue
+        if used_mib > max_used_mib:
+            continue
+        if min_free_mib is not None and (free_mib is None or free_mib < min_free_mib):
+            continue
+        if max_util_pct is not None and (util_pct is None or util_pct > max_util_pct):
+            continue
+        ready_count += 1
+    return ready_count >= min_count
+
+
+def _has_active_gpu_wait_contract():
+    """Return True if .lemvo-wait.json declares a GPU resource wait (no 15m LLM recheck spam)."""
+    p = Path('.lemvo-wait.json')
+    if not p.is_file():
+        return False
+    spec = load(p)
+    if not isinstance(spec, dict):
+        return False
+    if spec.get('suppress_periodic_recheck') is True:
+        return True
+    conditions = spec.get('conditions', [])
+    if not isinstance(conditions, list):
+        return False
+    return any(isinstance(c, dict) and c.get('kind') in ('gpu', 'gpu_free', 'gpu_memory') for c in conditions)
+
+
 def wait_check(reason):
     """Persist a recheck deadline across controller restarts, without an LLM poll."""
     path = '.lemvo-resource-wait.json'
@@ -130,20 +241,41 @@ def wait_check(reason):
     interval = max(.05, float(os.environ.get('LEMVO_WAIT_RECHECK_SEC', '900')))
     first = previous.get('since', now) if previous.get('reason') == reason else now
     last = previous.get('checked', first) if previous.get('reason') == reason else first
+    suppressed_rechecks = int(previous.get('suppressed_rechecks', 0)) if previous.get('reason') == reason else 0
     pending = any(Path('.lemvo-steer-queue').glob('q-*.md'))
     receipts = any(not load(p, {}).get('consumed', True) for p in Path('.lemvo-receipts').glob('*.json'))
     condition, identity = wait_condition(now)
     changed = identity != previous.get('condition_identity') or condition != previous.get('condition_state')
-    wake = 'user-steer' if pending else ('job-receipt' if receipts else
-            (condition if condition and changed else ('resource-recheck' if now-last >= interval else '')))
+    gpu_wait = _has_active_gpu_wait_contract()
+    if pending:
+        wake = 'user-steer'
+    elif receipts:
+        wake = 'job-receipt'
+    elif condition and changed:
+        wake = condition
+    elif now - last >= interval:
+        if gpu_wait and condition == '':
+            # Declarative GPU condition is actively polled on CPU; suppress periodic LLM recheck wakes.
+            wake = ''
+            last = now
+            suppressed_rechecks += 1
+        else:
+            wake = 'resource-recheck'
+    else:
+        wake = ''
     ticks = 0 if wake else int(previous.get('ticks', 0)) + 1
     poll = min(float(os.environ.get('LEMVO_WAIT_MAX_POLL_SEC', '900')),
                float(os.environ.get('LEMVO_POLL_SEC', '15')) * (4 ** min(ticks-1, 3)))
-    poll = max(.01, min(poll, interval - (0 if wake else now-last)))
+    if gpu_wait:
+        poll = min(poll, max(.05, float(os.environ.get('LEMVO_GPU_POLL_SEC', '60'))))
+    poll = max(.01, min(poll, interval - (0 if wake else now - last)))
     atomic(path, {'reason': reason, 'since': first, 'checked': now if wake else last,
                   'next_check_epoch': (now if wake else last) + interval,
-                  'ticks':ticks, 'poll_sec':poll, 'condition_state':condition,
-                  'condition_identity':identity, 'adapter_wait':previous.get('adapter_wait', False) and not bool(wake)})
+                  'ticks': ticks, 'poll_sec': poll, 'condition_state': condition,
+                  'condition_identity': identity,
+                  'suppressed_rechecks': suppressed_rechecks,
+                  'gpu_wait': gpu_wait,
+                  'adapter_wait': previous.get('adapter_wait', False) and not bool(wake)})
     if wake:
         alert={'reason':wake,'since':first,'assessed_epoch':now,'condition_identity':identity,
                'action':'reassess-existing-permissions','scientific_verdict':None}
@@ -178,6 +310,8 @@ def wait_condition(now):
             elif kind=='memory':
                 available=next(int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
                 ready.append(available>=int(item['min_available_bytes']))
+            elif kind in ('gpu','gpu_free','gpu_memory'):
+                ready.append(_gpu_wait_observation(item, now))
             else: raise ValueError('unknown wait observation')
         return ('wait-condition-ready' if ready and all(ready) else ''), identity
     except (KeyError,ValueError,TypeError,OSError,StopIteration):

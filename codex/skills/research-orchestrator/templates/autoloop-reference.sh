@@ -558,7 +558,7 @@ if [ -f "$WORK_UNIT" ]; then
   if [ "${LEMVO_MESSAGE_KIND:-}" = user ] && [ -z "${LEMVO_CURRENT_MESSAGE_PATH:-}" ]; then
     export LEMVO_CURRENT_MESSAGE_PATH="${CALLER_MSG:-}"
   fi
-  if python3 "$WORK_UNIT" prepare "$TD" "$MSG_SOURCE" "$UNIT_MSG" --engine "$ENGINE" --session-file "$SID_FILE"; then
+  if python3 "$WORK_UNIT" prepare "$TD" "$MSG_SOURCE" "$UNIT_MSG" --engine "$ENGINE" --session-file "$SID_FILE" --run-pi-arbiter; then
     MSG_SOURCE="$UNIT_MSG"
     SESSION_ACTION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("session_action","resume"))' "$TD/context-plan.json")
   else

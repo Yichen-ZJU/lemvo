@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
@@ -47,10 +48,13 @@ VERSION = 1
 CONTEXT = Path('.lemvo-context.json')
 POLICY = Path('.lemvo-context-policy.json')
 LAST_RESULT = Path('.lemvo-last-work-result.json')
+PI_VERDICTS = Path('.lemvo-pi-verdicts.jsonl')
+HYPOTHESIS_LEDGER = Path('.lemvo-hypothesis-ledger.json')
 DEFAULT_POLICY = {'mode': 'auto', 'max_session_turns': 12,
                   'max_context_tokens': 120000, 'file_excerpt_chars': 5000,
                   'cache_ttl_sec': 1500}
 VALID_STATUS = ('completed', 'partial', 'waiting', 'failed', 'unknown')
+VALID_PI_DECISIONS = ('ALLOW_BOUNDED_PROBE', 'DORMANT_AND_PIVOT', 'WAIT_INFLIGHT', 'REQUEST_USER_DECISION')
 MISSING = object()
 
 
@@ -582,7 +586,360 @@ def next_task(fields, source, last):
     return 'Resolve the concrete research task from the preserved input below, then perform its next useful work.', 'input', 'bootstrap'
 
 
-def prepare(td, source, target, engine='codex', session_file='.autoloop-session-id'):
+def _dag_handoff_override(last, raw_jobs, pending_receipts):
+    """Allow partial-receipt re-planning when unstarted queue items or explicit DAG signals exist."""
+    if not pending_receipts:
+        return False
+    if isinstance(last, dict):
+        nxt = last.get('next_task')
+        if isinstance(nxt, dict) and (nxt.get('dag_independent') or nxt.get('depends_on')):
+            return True
+    if any(str(j.get('status') or '').strip().lower() in ('pending', 'queued') for j in raw_jobs):
+        return True
+    if any(str(r.get('status') or '').strip().lower() in ('failed', 'timeout', 'ended') for r in pending_receipts):
+        return True
+    return False
+
+
+def _decision_evidence_summary(strategy):
+    if not isinstance(strategy, dict) or not strategy:
+        return []
+    lines = []
+    vpass = strategy.get('verified_pass_runs') or []
+    if vpass:
+        pass_costs = []
+        for fid, fdata in (strategy.get('families') or {}).items():
+            if isinstance(fdata, dict) and fdata.get('charter_target_met'):
+                cnotes = fdata.get('cost_notes') or []
+                bbs = fdata.get('best_by_scope') or {}
+                test_vals = [sv.get('value') for sv in bbs.values() if sv.get('split') == 'test']
+                best_s = ('%.4g' % test_vals[0]) if test_vals else str(fdata.get('best_metric'))
+                pass_costs.append('%s(family=%s, best=%s%s)' % (
+                    ','.join(fdata.get('verified_pass_runs') or vpass),
+                    fid, best_s,
+                    (', ' + cnotes[-1]) if cnotes else '',
+                ))
+        if pass_costs:
+            lines.append('- CHARTER_TARGET_MET (preserve passed comparator): ' + '; '.join(pass_costs[:4]))
+    prom = strategy.get('promising_bounded_groups') or []
+    pgs = strategy.get('prediction_groups') or {}
+    if prom:
+        p_strs = []
+        for pid in prom[:4]:
+            pg = pgs.get(pid) or {}
+            det = (pg.get('efficiency_gains') or pg.get('positive_ci_splits') or ['target_met'])[:2]
+            p_strs.append('%s(%s)' % (pid, '; '.join(det)))
+        lines.append('- PROMISING_BOUNDED_SIGNALS (do not discard; distinguish/isolate factors): ' + ' | '.join(p_strs))
+    rev = strategy.get('review_required_groups') or []
+    dorm = strategy.get('dormant_groups') or []
+    if rev or dorm:
+        r_strs = []
+        for pid in (dorm + rev)[:4]:
+            pg = pgs.get(pid) or {}
+            r_strs.append('%s[%s attempts=%d families=%s failures=%d]' % (
+                pid, pg.get('status'), pg.get('logical_attempts', 0),
+                ','.join((pg.get('families') or [])[:4]),
+                pg.get('quality_or_zero_switch_failures', 0),
+            ))
+        lines.append('- STAGNANT/DORMANT_SHARED_PREDICTIONS (cross-name rollup): ' + ' | '.join(r_strs))
+    eng_smokes = int(strategy.get('engineering_smoke_runs') or 0)
+    pend_eval = int(strategy.get('pending_eval_runs') or 0)
+    if eng_smokes or pend_eval:
+        lines.append('- LEDGER_SEPARATION: engineering_smokes=%d (excluded from scientific bests) | training_pending_eval=%d (excluded from unreadable warnings)' % (eng_smokes, pend_eval))
+    return lines
+
+
+def _extract_json_object(raw_text):
+    txt = str(raw_text or '').strip()
+    if not txt:
+        return None
+    fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', txt, re.S)
+    if fenced:
+        try:
+            obj = json.loads(fenced.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    start = txt.find('{')
+    end = txt.rfind('}')
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(txt[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_cli_json_output(engine, stdout_text):
+    usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0}
+    last_msg = ''
+    for line in str(stdout_text or '').splitlines():
+        s = line.strip()
+        if not s or not s.startswith('{'):
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get('type') == 'item.completed' and isinstance(ev.get('item'), dict):
+            it = ev['item']
+            if it.get('type') == 'agent_message' and isinstance(it.get('text'), str):
+                last_msg = it['text']
+        elif ev.get('type') == 'turn.completed' and isinstance(ev.get('usage'), dict):
+            u = ev['usage']
+            for k in ('input_tokens', 'cached_input_tokens', 'output_tokens'):
+                if isinstance(u.get(k), int):
+                    usage[k] += u[k]
+        elif ev.get('type') == 'result':
+            if isinstance(ev.get('result'), str):
+                last_msg = ev['result']
+            if isinstance(ev.get('usage'), dict):
+                u = ev['usage']
+                usage['input_tokens'] += int(u.get('input_tokens') or 0)
+                usage['cached_input_tokens'] += int(u.get('cache_read_input_tokens') or 0)
+                usage['output_tokens'] += int(u.get('output_tokens') or 0)
+    if not last_msg:
+        last_msg = stdout_text
+    return _extract_json_object(last_msg), usage
+
+
+def _update_hypothesis_ledger(smod, verdict, packet, proposal_digest):
+    ledger = load(HYPOTHESIS_LEDGER, {})
+    if not isinstance(ledger, dict):
+        ledger = {}
+    preds = ledger.setdefault('predictions', {})
+    pgs = packet.get('prediction_groups') or {}
+    decision = verdict.get('decision')
+    dormant_ids = list(verdict.get('dormant_prediction_ids') or [])
+    if decision == 'DORMANT_AND_PIVOT' and verdict.get('target_prediction_id') and verdict['target_prediction_id'] not in dormant_ids:
+        dormant_ids.append(verdict['target_prediction_id'])
+    for dpid in dormant_ids:
+        pg = pgs.get(dpid) or {}
+        preds[dpid] = {
+            'status': 'DORMANT',
+            'claim': pg.get('claim') or dpid,
+            'evidence_digest': pg.get('evidence_digest') or '',
+            'proposal_digest': proposal_digest,
+            'rationale': str(verdict.get('rationale') or '')[:500],
+            'updated_utc': now(),
+        }
+    for ppid in (verdict.get('preserve_prediction_ids') or []):
+        pg = pgs.get(ppid) or {}
+        if ppid not in dormant_ids:
+            preds[ppid] = {
+                'status': 'PROMISING_BOUNDED' if ppid in (packet.get('promising_bounded_groups') or []) else 'ACTIVE',
+                'claim': pg.get('claim') or ppid,
+                'evidence_digest': pg.get('evidence_digest') or '',
+                'updated_utc': now(),
+            }
+    ledger['updated_utc'] = now()
+    atomic(HYPOTHESIS_LEDGER, ledger)
+
+
+def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields, strategy, jobs, pending_receipts, smod, run_pi_arbiter=False):
+    if not isinstance(strategy, dict):
+        return None
+    pi_mode = str(strategy.get('pi_arbiter_mode') or os.environ.get('LEMVO_PI_ARBITER_MODE') or 'on_demand').lower()
+    if pi_mode == 'off':
+        return None
+    mock_spec = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
+    if not run_pi_arbiter and not mock_spec:
+        return None
+    if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
+        return None
+
+    rev = list(strategy.get('review_required_groups') or [])
+    dorm = list(strategy.get('dormant_groups') or [])
+    pgs = strategy.get('prediction_groups') or {}
+    matched_obj_pid = None
+    if smod is not None and hasattr(smod, 'match_text_to_prediction_group'):
+        matched_obj_pid = smod.match_text_to_prediction_group(objective + ' ' + str(branch or ''), strategy)
+
+    triggered = []
+    trigger_reasons = []
+    if rev:
+        triggered.extend(rev)
+        trigger_reasons.append('review_required:' + ','.join(rev))
+    if matched_obj_pid and matched_obj_pid in dorm:
+        if matched_obj_pid not in triggered:
+            triggered.append(matched_obj_pid)
+        trigger_reasons.append('proposed_hits_dormant:' + matched_obj_pid)
+    if len(dorm) >= 2 and int(strategy.get('incremental_streak') or 0) >= 10:
+        for dp in dorm:
+            if dp not in triggered:
+                triggered.append(dp)
+        trigger_reasons.append('multi_dormant_plateau')
+    if pi_mode == 'always' and not triggered and pgs:
+        triggered = sorted(pgs.keys())[:3]
+        trigger_reasons.append('always_mode')
+    if not triggered:
+        return None
+
+    ev_digests = {pid: (pgs.get(pid) or {}).get('evidence_digest', '') for pid in sorted(triggered)}
+    prop_src = {
+        'triggered': sorted(triggered),
+        'evidence_digests': ev_digests,
+        'proposed_objective': str(objective or '')[:400],
+    }
+    proposal_digest = hashlib.sha256(
+        json.dumps(prop_src, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()[:16]
+
+    existing_verdicts = smod.load_pi_verdicts(Path('.')) if (smod is not None and hasattr(smod, 'load_pi_verdicts')) else []
+    for old_v in reversed(existing_verdicts):
+        if old_v.get('proposal_digest') == proposal_digest or (
+            old_v.get('evidence_digests') == ev_digests and old_v.get('decision') in VALID_PI_DECISIONS
+        ):
+            cached = dict(old_v)
+            cached['reused_cached'] = True
+            atomic(td / 'pi-verdict.json', cached)
+            return cached
+
+    charter_raw = text('CHARTER.md', '')
+    charter_excerpt, _ = excerpt(charter_raw, 3500) if charter_raw else ('(no CHARTER.md)', False)
+    scoped_fams = {}
+    for fid, fdata in (strategy.get('families') or {}).items():
+        if not isinstance(fdata, dict):
+            continue
+        scoped_fams[fid] = {
+            'status': fdata.get('status'),
+            'completed_runs': fdata.get('completed_runs'),
+            'best_metric': fdata.get('best_metric'),
+            'best_by_scope': fdata.get('best_by_scope'),
+            'charter_target_met': fdata.get('charter_target_met'),
+            'verified_pass_runs': fdata.get('verified_pass_runs'),
+            'cost_notes': fdata.get('cost_notes'),
+            'efficiency_gains': fdata.get('efficiency_gains'),
+        }
+    packet = {
+        'turn_id': td.name,
+        'proposal_digest': proposal_digest,
+        'trigger_reasons': trigger_reasons,
+        'project_objective': first(fields, ['project.objective', 'project.question', 'objective', 'question']),
+        'charter_excerpt': charter_excerpt,
+        'proposed_next_task': {'kind': branch_kind, 'objective': objective, 'matched_prediction': matched_obj_pid},
+        'verified_pass_runs': strategy.get('verified_pass_runs') or [],
+        'promising_bounded_groups': strategy.get('promising_bounded_groups') or [],
+        'review_required_groups': rev,
+        'dormant_groups': dorm,
+        'prediction_groups': {
+            pid: {
+                'status': g.get('status'),
+                'claim': g.get('claim'),
+                'logical_attempts': g.get('logical_attempts'),
+                'effective_budget': g.get('effective_budget'),
+                'logical_exp_ids': g.get('logical_exp_ids'),
+                'positive_ci_splits': g.get('positive_ci_splits'),
+                'efficiency_gains': g.get('efficiency_gains'),
+                'cost_notes': g.get('cost_notes'),
+                'quality_or_zero_switch_failures': g.get('quality_or_zero_switch_failures'),
+                'evidence_digest': g.get('evidence_digest'),
+            }
+            for pid, g in pgs.items()
+        },
+        'scoped_families': scoped_fams,
+        'active_jobs': jobs,
+        'pending_receipts': pending_receipts,
+    }
+    atomic(td / 'pi-arbiter-packet.json', packet)
+    prompt_txt = (
+        'You are the Independent Research PI Second-Opinion Arbiter. You have NO prior conversation baggage.\n'
+        'Inspect ONLY the verified scoped evidence packet below and make an unbiased budget-allocation judgment.\n\n'
+        'Rules:\n'
+        '1. Never discard or dormant a sibling prediction that already has verified charter passes, positive paired CI splits, or >=15% measured latency/cost gains (e.g. promising_bounded_groups).\n'
+        '2. Do mark `dormant_prediction_ids` as DORMANT_AND_PIVOT when multiple cross-name attempts (>=4 logical variants/diagnostics) repeated the same underlying prediction with zero quality breakthroughs, zero efficiency gains, or zero-switch / quality failures.\n'
+        '3. If choosing ALLOW_BOUNDED_PROBE, specify a concrete falsifiable end-condition; if fixed CHARTER constraints appear exhausted across multiple independent predictions, choose REQUEST_USER_DECISION with concrete relaxation options.\n'
+        '4. Reply with STRICT JSON ONLY (no markdown prose outside JSON) matching:\n'
+        '{"decision":"ALLOW_BOUNDED_PROBE|DORMANT_AND_PIVOT|WAIT_INFLIGHT|REQUEST_USER_DECISION",'
+        '"target_prediction_id":"<id>","dormant_prediction_ids":["..."],"preserve_prediction_ids":["..."],'
+        '"bounded_extra_attempts":2,"approved_next_action":"<concrete single action>","rationale":"<concise justification>",'
+        '"user_escalation_options":["..."]}\n\n'
+        'PACKET_JSON:\n' + json.dumps(packet, ensure_ascii=False, indent=2)
+    )
+    atomic(td / 'pi-arbiter-prompt.md', prompt_txt)
+
+    verdict = None
+    usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0}
+    t0 = time.time()
+    if mock_spec:
+        ms = str(mock_spec).strip()
+        if ms.startswith('{'):
+            try:
+                verdict = json.loads(ms)
+            except ValueError:
+                verdict = None
+        else:
+            mp = Path(ms)
+            try:
+                is_f = len(ms) < 240 and mp.is_file()
+            except OSError:
+                is_f = False
+            if is_f:
+                verdict = load(mp, None)
+            else:
+                try:
+                    verdict = json.loads(ms)
+                except ValueError:
+                    verdict = None
+    else:
+        timeout_sec = max(15, int(os.environ.get('LEMVO_PI_TIMEOUT_SEC') or 180))
+        if engine == 'claude':
+            cmd = ['claude', '-p', prompt_txt, '--output-format', 'json']
+        else:
+            cmd = ['codex', 'exec', '--skip-git-repo-check', '--json', '-s', 'read-only', prompt_txt]
+        try:
+            devnull_f = open(os.devnull, 'r')
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=devnull_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
+            finally:
+                devnull_f.close()
+            out_s, err_s = proc.communicate(timeout=timeout_sec)
+            if proc.returncode == 0 and out_s:
+                verdict, usage = _parse_cli_json_output(engine, out_s)
+            else:
+                atomic(td / 'pi-error.log', 'rc=%s\nstderr:\n%s\nstdout:\n%s\n' % (proc.returncode, err_s[:2000], out_s[:2000]))
+        except Exception as exc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            atomic(td / 'pi-error.log', 'exception=%s\n' % exc)
+
+    if not isinstance(verdict, dict) or verdict.get('decision') not in VALID_PI_DECISIONS:
+        return None
+    verdict = dict(verdict)
+    verdict['proposal_digest'] = proposal_digest
+    verdict['evidence_digests'] = ev_digests
+    verdict['trigger_reasons'] = trigger_reasons
+    target_pid = verdict.get('target_prediction_id') or (triggered[0] if triggered else '')
+    verdict['target_prediction_id'] = target_pid
+    verdict['at_attempts'] = int((pgs.get(target_pid) or {}).get('logical_attempts') or 0)
+    verdict['recorded_utc'] = now()
+    verdict['elapsed_sec'] = round(time.time() - t0, 2)
+    verdict['reused_cached'] = False
+    usage['elapsed_sec'] = verdict['elapsed_sec']
+    usage['engine'] = engine
+    usage['called_model'] = not bool(mock_spec)
+    atomic(td / 'pi-usage.json', usage)
+    atomic(td / 'pi-verdict.json', verdict)
+    if smod is not None and hasattr(smod, 'locked_append_jsonl'):
+        smod.locked_append_jsonl(PI_VERDICTS, verdict)
+    else:
+        with PI_VERDICTS.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(verdict, ensure_ascii=False) + '\n')
+    _update_hypothesis_ledger(smod, verdict, packet, proposal_digest)
+    return verdict
+
+
+def prepare(td, source, target, engine='codex', session_file='.autoloop-session-id', run_pi_arbiter=False):
     td = Path(td)
     td.mkdir(parents=True, exist_ok=True)
     current_sid = text(session_file).strip()
@@ -614,13 +971,28 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     has_strategy_data = bool(strategy and (
         strategy.get('total_experiments', 0) > 0
         or strategy.get('job_history_runs', 0) >= 3
+        or strategy.get('engineering_smoke_runs', 0) > 0
+        or bool(strategy.get('prediction_groups'))
         or (strategy.get('portfolio') or {}).get('slots')
         or strategy.get('latest_failure_taxonomy')
     ))
     jobs = jobs_context()
     pending_receipts = pending_receipts_context()
     has_pending_receipts = bool(pending_receipts)
-    active_job_running = _has_active_job(_raw_jobs_list())
+    raw_jobs = _raw_jobs_list()
+    active_job_running = _has_active_job(raw_jobs)
+    dag_handoff_override = bool(active_job_running and _dag_handoff_override(last, raw_jobs, pending_receipts))
+    pi_verdict = None
+    if has_strategy_data:
+        pi_verdict = _run_pi_arbiter_if_needed(
+            td, engine, objective, branch, kind, fields, strategy, jobs,
+            pending_receipts, smod, run_pi_arbiter=run_pi_arbiter,
+        )
+        if pi_verdict and not pi_verdict.get('reused_cached') and smod is not None:
+            try:
+                strategy = smod.analyze(Path('.'))
+            except Exception:
+                pass
     strategy_mode = str((strategy or {}).get('macro_review_mode') or 'advisory').lower()
     plateau_ready = bool(
         strategy
@@ -707,14 +1079,36 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 action, reason = 'fresh', 'diagnostic-churn-gate'
         else:
             origin = 'runtime-macro-review-gate'
-            objective = (
-                'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
-                'Use the existing evidence to explain the plateau and choose a test that separates '
-                'plausible causes. For example, inspect counterexamples, benchmark failures or execution '
-                'traces as appropriate. Continue, revise or replace the method on that basis.'
-            )
+            if isinstance(pi_verdict, dict) and pi_verdict.get('decision') in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION') and pi_verdict.get('approved_next_action'):
+                origin = 'independent-pi-arbiter'
+                objective = 'INDEPENDENT_PI_DIRECTIVE (%s): %s' % (
+                    pi_verdict.get('decision'),
+                    str(pi_verdict.get('approved_next_action'))[:600],
+                )
+            else:
+                objective = (
+                    'OUTER_MACRO_REVIEW (incremental streak plateau gate): '
+                    'Assess what new capability the sequence of recent changes actually added toward the project objective. '
+                    'Preserve verified target-passing or efficiency-improving branches; stop repeating minor variations '
+                    'on stagnant predictions; and execute one decisive target-condition intervention, an orthogonal mechanism, '
+                    'or WAITING_USER if blocked by charter constraints.'
+                )
             if p['mode'] != 'resume':
                 action, reason = 'fresh', 'macro-review-plateau'
+    elif (
+        isinstance(pi_verdict, dict)
+        and not fixed_protocol_task
+        and pi_verdict.get('decision') in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION')
+        and pi_verdict.get('approved_next_action')
+    ):
+        deferred_objective = objective
+        origin = 'independent-pi-arbiter'
+        objective = 'INDEPENDENT_PI_DIRECTIVE (%s): %s' % (
+            pi_verdict.get('decision'),
+            str(pi_verdict.get('approved_next_action'))[:600],
+        )
+        if p['mode'] != 'resume' and pi_verdict.get('decision') == 'DORMANT_AND_PIVOT':
+            action, reason = 'fresh', 'pi-arbiter-pivot'
     candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                        'research-log.md', 'prompt.txt']
     for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', 'logs/experiments.jsonl', 'results.tsv'):
@@ -796,6 +1190,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'diagnostic_churn_detected': bool(strategy.get('diagnostic_churn_detected')),
             'consecutive_diagnostic_runs': int(strategy.get('consecutive_diagnostic_runs') or 0),
             'distinct_metric_scopes_count': int(strategy.get('distinct_metric_scopes_count') or 0),
+            'review_required_groups': strategy.get('review_required_groups') or [],
+            'dormant_groups': strategy.get('dormant_groups') or [],
+            'promising_bounded_groups': strategy.get('promising_bounded_groups') or [],
+            'verified_pass_runs': strategy.get('verified_pass_runs') or [],
+            'pi_arbiter_decision': pi_verdict.get('decision') if isinstance(pi_verdict, dict) else None,
             'tier_counts': strategy.get('tier_counts', {}),
             'duplicate_warnings_count': len(strategy.get('duplicate_warnings') or []),
             'unreadable_result_warnings_count': len(strategy.get('unreadable_result_warnings') or []),
@@ -822,6 +1221,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'small_model_gate_count': int((strategy or {}).get('consecutive_small_model_runs') or 0),
             'diagnostic_churn_triggered': diagnostic_churn_triggered,
             'diagnostic_gate_count': int((strategy or {}).get('consecutive_diagnostic_runs') or 0),
+            'pi_arbiter_invoked': bool(isinstance(pi_verdict, dict)),
+            'pi_arbiter_reused_cached': bool(isinstance(pi_verdict, dict) and pi_verdict.get('reused_cached')),
+            'pi_arbiter_decision': pi_verdict.get('decision') if isinstance(pi_verdict, dict) else None,
             'literature_inspiration_surfaced': literature_trigger,
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
@@ -832,7 +1234,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         or origin.startswith('runtime-event+research-state.yaml')
     )
     open_handoff = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
-                    and not active_job_running and phase.lower() != 'confirmation'
+                    and (not active_job_running or dag_handoff_override)
+                    and phase.lower() != 'confirmation'
                     and kind_low not in ('confirmation', 'replication', 'reproduction'))
     open_choice = (open_handoff and not has_pending_receipts
                    and not (isinstance(last, dict) and last.get('status') == 'waiting'))
@@ -864,11 +1267,59 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'Read original files when needed; fingerprints identify unchanged sources, not a prohibition on reading. '
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
-    if pending_receipts:
+    if has_pending_receipts:
         parts.append('DELIVERED JOB RECEIPTS: First harvest the measured outcomes with their conditions. '
                      'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
                      'Follow current user guidance and assigned replications. In guided mode, return the proposed next move to the user.\n' +
                      json.dumps(pending_receipts, ensure_ascii=False)[:6000])
+    if active_job_running and has_pending_receipts:
+        parts.append(
+            'PARALLEL DAG HANDOFF RULE: Sibling job(s) remain running in the background. Keep healthy running siblings '
+            'undisturbed; immediately update or cancel any unstarted queued downstream runs whose prerequisite or viability '
+            'was resolved by the delivered receipt above, and wait (status="waiting") only if the decision strictly requires '
+            'pairing with a still-running sibling.'
+        )
+    if has_strategy_data:
+        delta_lines = _decision_evidence_summary(strategy)
+        if delta_lines:
+            parts.append('SCOPED DECISION EVIDENCE SUMMARY:\n' + '\n'.join(delta_lines))
+        if isinstance(pi_verdict, dict):
+            dorm_ids = pi_verdict.get('dormant_prediction_ids') or []
+            pres_ids = pi_verdict.get('preserve_prediction_ids') or []
+            pi_lines = [
+                'INDEPENDENT PI ARBITER VERDICT (clean-context second opinion; digest=%s): decision=%s' % (
+                    pi_verdict.get('proposal_digest', '?'), pi_verdict.get('decision', '?'),
+                ),
+            ]
+            if dorm_ids:
+                pi_lines.append('- DORMANT / HOLD UNSTARTED RUNS ON: %s (do NOT launch minor variants, scoring/threshold tweaks, or micro-repairs on these branches).' % ', '.join(dorm_ids))
+            if pres_ids:
+                pi_lines.append('- PRESERVE / CONTINUE ELIGIBLE BRANCHES: %s (measured quality/CI/efficiency signal must be retained).' % ', '.join(pres_ids))
+            if pi_verdict.get('approved_next_action'):
+                pi_lines.append('- APPROVED NEXT ACTION: ' + str(pi_verdict['approved_next_action']))
+            if pi_verdict.get('rationale'):
+                pi_lines.append('- RATIONALE: ' + str(pi_verdict['rationale']))
+            if pi_verdict.get('user_escalation_options'):
+                pi_lines.append('- USER ESCALATION OPTIONS: ' + json.dumps(pi_verdict['user_escalation_options'], ensure_ascii=False))
+            parts.append('\n'.join(pi_lines))
+        else:
+            rev_g = strategy.get('review_required_groups') or []
+            dorm_g = strategy.get('dormant_groups') or []
+            matched_p = smod.match_text_to_prediction_group(objective + ' ' + str(branch or ''), strategy) if (smod and hasattr(smod, 'match_text_to_prediction_group')) else None
+            if (rev_g or dorm_g) and (matched_p in (rev_g + dorm_g) or rev_g):
+                pgs = strategy.get('prediction_groups') or {}
+                hold_lines = [
+                    'SHARED HYPOTHESIS BUDGET HOLD (branch-scoped non-prosecution rule; do NOT self-renew via renaming):',
+                ]
+                for pid in (dorm_g + rev_g)[:3]:
+                    pg = pgs.get(pid) or {}
+                    hold_lines.append('- %s [%s attempts=%d/%d | prior_ids=%s | qfail/noswitch=%d]: hold unstarted variants/minor patches on this prediction unless preconditions fundamentally change; preserve healthy promising siblings (%s).' % (
+                        pid, pg.get('status'), pg.get('logical_attempts', 0), pg.get('effective_budget', 4),
+                        ','.join((pg.get('logical_exp_ids') or [])[:6]),
+                        pg.get('quality_or_zero_switch_failures', 0),
+                        ','.join(strategy.get('promising_bounded_groups') or []) or 'none',
+                    ))
+                parts.append('\n'.join(hold_lines))
     if action == 'fresh':
         for f in files:
             parts.append('PROJECT SOURCE %s [fingerprint %s; %s; %s]\n%s' %
@@ -972,7 +1423,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         elif macro_review_active:
             parts.append(
                 'MACRO REVIEW GATE TRIGGERED (streak_since_last_review=%d/%d, total_streak=%d): '
-                'Tactical next_task deferred (%s). Use the evidence behind the plateau to select the next discriminating test.' % (
+                'Tactical next_task deferred (%s). Assess capability gained toward the objective; retire stagnant predictions and execute an orthogonal intervention or WAITING_USER.' % (
                     strategy.get('streak_since_last_review', 0),
                     strategy.get('macro_review_threshold', 0),
                     strategy.get('incremental_streak', 0),
@@ -1330,6 +1781,7 @@ def main(argv=None):
     p.add_argument('turn_dir'); p.add_argument('input'); p.add_argument('output')
     p.add_argument('--engine', default='codex', choices=('codex', 'claude'))
     p.add_argument('--session-file', default='.autoloop-session-id')
+    p.add_argument('--run-pi-arbiter', action='store_true')
     p = sub.add_parser('settle')
     p.add_argument('turn_dir'); p.add_argument('--rc', type=int, default=0)
     p.add_argument('--session-file', default='.autoloop-session-id')
@@ -1342,7 +1794,7 @@ def main(argv=None):
     p.add_argument('--family')
     a = parser.parse_args(argv)
     if a.command == 'prepare':
-        prepare(a.turn_dir, a.input, a.output, a.engine, a.session_file)
+        prepare(a.turn_dir, a.input, a.output, a.engine, a.session_file, run_pi_arbiter=bool(a.run_pi_arbiter))
         print('WORK_UNIT_PLAN=' + str(Path(a.turn_dir)/'context-plan.json'))
     elif a.command == 'settle':
         result = settle(a.turn_dir, a.rc, a.session_file)

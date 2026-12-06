@@ -77,6 +77,35 @@ class Scalability(unittest.TestCase):
         self.invoke(support.recovery_plan)
         self.assertEqual(support.load('.lemvo-recovery-status.json')['inspected'],0)
         self.assertEqual(support.load('.lemvo-recovery-status.json')['discovered_names'],0)
+    def test_declarative_gpu_wait_suppresses_redundant_llm_wakes(self):
+        self.state()
+        Path('.lemvo-wait.json').write_text(json.dumps({
+            'conditions': [{'kind': 'gpu', 'allowed_gpus': [1, 2], 'min_count': 1, 'max_used_mib': 500}]
+        }))
+        busy_csv = '0, 100, 80000, 0\n1, 42000, 38000, 95\n2, 41000, 39000, 92\n'
+        free_csv = '0, 100, 80000, 0\n1, 42000, 38000, 95\n2, 120, 79880, 0\n'
+        with patch.dict(os.environ, {'LEMVO_MOCK_NVIDIA_SMI_CSV': busy_csv, 'LEMVO_GPU_CLAIM_DIR': self.tmp.name + '/claims'}):
+            with patch.object(support.time, 'time', return_value=100):
+                self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'wait')
+            with patch.object(support.time, 'time', return_value=1001):
+                self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'wait')
+            with patch.object(support.time, 'time', return_value=1905):
+                self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'wait')
+            wstate = support.load('.lemvo-resource-wait.json')
+            self.assertEqual(wstate['suppressed_rechecks'], 2)
+            self.assertTrue(wstate['gpu_wait'])
+        with patch.dict(os.environ, {'LEMVO_MOCK_NVIDIA_SMI_CSV': free_csv, 'LEMVO_GPU_CLAIM_DIR': self.tmp.name + '/claims'}):
+            with patch.object(support.time, 'time', return_value=1920):
+                self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'wait-condition-ready')
+        # Steer and job receipts still wake immediately even while GPUs are busy
+        with patch.dict(os.environ, {'LEMVO_MOCK_NVIDIA_SMI_CSV': busy_csv, 'LEMVO_GPU_CLAIM_DIR': self.tmp.name + '/claims'}):
+            Path('.lemvo-receipts').mkdir(exist_ok=True)
+            (Path('.lemvo-receipts') / 'r1.json').write_text(json.dumps({'job_id': 'j1', 'consumed': False}))
+            self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'job-receipt')
+            (Path('.lemvo-receipts') / 'r1.json').write_text(json.dumps({'job_id': 'j1', 'consumed': True}))
+            Path('.lemvo-steer-queue').mkdir(exist_ok=True)
+            (Path('.lemvo-steer-queue') / 'q-1.md').write_text('steer')
+            self.assertEqual(self.invoke(support.wait_check, 'WAITING_RESOURCE'), 'user-steer')
     def test_recovery_failure_is_not_retried_until_requested(self):
         p=self.turn('t-bad'); (p/'engine.json').write_text('{}'); (p/'engine-stdout.jsonl').write_text('{"type":"result","is_error":false}')
         self.assertIn('recover|turns/t-bad',self.invoke(support.recovery_plan))
