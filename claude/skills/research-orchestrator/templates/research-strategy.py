@@ -83,12 +83,36 @@ _DIAGNOSTIC_KEYS = frozenset((
 ))
 _PRIORITY_METRIC_KEYS = (
     'metric', 'primary_metric', 'four_grid', 'val_score', 'accuracy',
+    'balanced_accuracy', 'image_accuracy', 'accuracy_all', 'both_correct',
     'change_pair_accuracy', 'all_four_accuracy', 'invariant_pair_accuracy',
     'f1', 'auroc', 'composite', 'val_bpb', 'loss', 'score', 'value',
 )
 _METRIC_SUFFIXES = (
     '_accuracy', '_score', '_f1', '_auc', '_auroc', '_bpb',
     '_rmse', '_mae', '_rate', '_pass_rate', '_acc',
+)
+_METRIC_KEY_RE = re.compile(
+    r'(?:^|[._-])(?:accuracy(?:_[a-z0-9_]+)?|balanced_accuracy|image_accuracy|'
+    r'both_correct|composite|f1(?:_[a-z0-9_]+)?|auroc|auc|val_bpb|bpb|rmse|mae|pass_rate|exact_match)$',
+    re.I,
+)
+_NON_METRIC_TAIL_RE = re.compile(
+    r'(?:_delta|_ci|_lo|_hi|_std|_err|_count|_n|_tokens|_seconds|_ms|_latency|_time|'
+    r'_changes|_corrections|_regressions|_parsed|_terminated|_mapped)$',
+    re.I,
+)
+_CONTROL_ARM_RE = re.compile(
+    r'(?:^|[._-])(black|wrong|empty|blank|shuffled|teacher|baseline|greedy|zero|position|all)(?:$|[._-])',
+    re.I,
+)
+_SKIP_NESTED_METRIC_KEYS = frozenset((
+    'paired_vs_base', 'paired_vs_sft', 'bootstrap', 'paired_ci', 'ci_95', 'ci',
+    'metadata', 'exclusions', 'provenance', 'skipped', 'config', 'params',
+))
+_PREFERRED_NESTED_KEYS = (
+    'overall', 'summary', 'metrics', 'result', 'primary', 'opd', 'crossworld',
+    'verified_endpoints', 'student', 'vcd', 'candidate', 'filtered', 'consensus',
+    'modes', 'conditions', 'splits', 'categories',
 )
 _T0_KEYWORDS = (
     'baseline', 'seedvar', 'seed_var', 'seed2', 'seed_match', 'replicate',
@@ -1178,7 +1202,116 @@ def load_experiments(root=Path('.')):
     return _consolidate_records(records)
 
 
-def _extract_from_mapping(d, declared_metrics=(), collected=None):
+def _is_control_metric_key(k):
+    return bool(_CONTROL_ARM_RE.search(str(k or '')))
+
+
+def _flatten_numeric_entries(d, prefix='', depth=0, max_depth=4):
+    """Yield (dotted_key, float_val) for scalar values in flat-dotted or nested dicts."""
+    if not isinstance(d, dict) or depth > max_depth:
+        return []
+    out = []
+    for k, v in d.items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl in _SKIP_NESTED_METRIC_KEYS or kl in _DIAGNOSTIC_KEYS:
+            continue
+        fk = (prefix + '.' + ks) if prefix else ks
+        f = _to_float(v)
+        if f is not None:
+            out.append((fk, f))
+        elif isinstance(v, dict):
+            if 'value' in v:
+                fv = _to_float(v.get('value'))
+                if fv is not None:
+                    out.append((fk, fv))
+            out.extend(_flatten_numeric_entries(v, prefix=fk, depth=depth + 1, max_depth=max_depth))
+    return out
+
+
+def _extract_derived_ratio_metrics(d, collected=None):
+    """Derive accuracy ratios from verified count/confusion-matrix blocks without inventing denominators."""
+    flat = _flatten_numeric_entries(d)
+    if not flat:
+        return None, None
+    flat_map = {}
+    for fk, fv in flat:
+        flat_map[fk.lower()] = (fk, fv)
+
+    derived = []
+    # Case A: <prefix>.correct paired with <prefix>.n
+    for fk_low, (fk_orig, corr_v) in flat_map.items():
+        if fk_low.endswith('.correct'):
+            pref = fk_low[:-8]
+            n_pair = flat_map.get(pref + '.n')
+            if n_pair is not None and n_pair[1] > 0 and 0.0 <= corr_v <= n_pair[1]:
+                ratio = float(corr_v) / float(n_pair[1])
+                mname = fk_orig[:-8] + '.accuracy'
+                derived.append((mname, ratio))
+
+    # Case B: top-level denominator n/total/common_n paired with *_correct
+    denom = None
+    for dk in ('n', 'total', 'common_n'):
+        if dk in flat_map and flat_map[dk][1] > 0:
+            denom = flat_map[dk][1]
+            break
+    if denom is not None:
+        for fk_low, (fk_orig, corr_v) in flat_map.items():
+            if fk_low.endswith('_correct') and 0.0 <= corr_v <= denom:
+                ratio = float(corr_v) / float(denom)
+                mname = fk_orig[:-8] + '_accuracy'
+                derived.append((mname, ratio))
+
+    # Case C: confusion matrix <prefix>.{tp,fp,fn,tn} or flat {tp,fp,fn,tn}
+    conf_prefixes = set()
+    for fk_low in flat_map:
+        for cf in ('.tp', '.fp', '.fn', '.tn'):
+            if fk_low.endswith(cf):
+                conf_prefixes.add(fk_low[:-len(cf)])
+    if all(k in flat_map for k in ('tp', 'fp', 'fn', 'tn')):
+        conf_prefixes.add('')
+    for pref in sorted(conf_prefixes):
+        sep = (pref + '.') if pref else ''
+        if all((sep + c) in flat_map for c in ('tp', 'fp', 'fn', 'tn')):
+            tp = flat_map[sep + 'tp'][1]
+            fp = flat_map[sep + 'fp'][1]
+            fn = flat_map[sep + 'fn'][1]
+            tn = flat_map[sep + 'tn'][1]
+            tot = tp + fp + fn + tn
+            if tot > 0:
+                acc = float(tp + tn) / float(tot)
+                mname = (flat_map[sep + 'tp'][0][:-3] + '.accuracy') if pref else 'accuracy'
+                derived.append((mname, acc))
+
+    if derived:
+        for mname, val in derived:
+            if collected is not None and mname not in collected:
+                collected[mname] = val
+        # Prefer non-control derived ratio first
+        for mname, val in derived:
+            if not _is_control_metric_key(mname):
+                return val, mname
+        return derived[0][1], derived[0][0]
+
+    # Case D: standalone *_correct counts when no denominator exists anywhere
+    correct_counts = [
+        (fk_orig, corr_v)
+        for fk_low, (fk_orig, corr_v) in flat_map.items()
+        if fk_low.endswith('_correct') and corr_v >= 0.0
+    ]
+    if correct_counts:
+        for fk_orig, corr_v in correct_counts:
+            if collected is not None and fk_orig not in collected:
+                collected[fk_orig] = corr_v
+        for fk_orig, corr_v in correct_counts:
+            if not _is_control_metric_key(fk_orig):
+                return corr_v, fk_orig
+        return correct_counts[0][1], correct_counts[0][0]
+
+    return None, None
+
+
+def _extract_from_mapping(d, declared_metrics=(), collected=None, _prefix='', _depth=0):
     if not isinstance(d, dict):
         return None, None
     ordered_keys = []
@@ -1189,6 +1322,9 @@ def _extract_from_mapping(d, declared_metrics=(), collected=None):
     primary_val = None
     primary_name = None
 
+    def _full_key(k):
+        return (_prefix + '.' + str(k)) if _prefix else str(k)
+
     def _read_scalar_or_nested_val(v):
         f = _to_float(v)
         if f is not None:
@@ -1197,29 +1333,80 @@ def _extract_from_mapping(d, declared_metrics=(), collected=None):
             return _to_float(v.get('value'))
         return None
 
+    def _set_primary(val, fk, allow_control=False):
+        nonlocal primary_val, primary_name
+        if primary_val is None and val is not None:
+            if allow_control or not _is_control_metric_key(fk):
+                primary_val = val
+                primary_name = fk
+
+    control_fallback = None
     for k in ordered_keys:
         if k in d and k.lower() not in _DIAGNOSTIC_KEYS:
             val = _read_scalar_or_nested_val(d.get(k))
             if val is not None:
-                if collected is not None and k not in collected:
-                    collected[k] = val
-                if primary_val is None:
-                    primary_val = val
-                    primary_name = k
+                fk = _full_key(k)
+                if collected is not None and fk not in collected:
+                    collected[fk] = val
+                if not _is_control_metric_key(fk):
+                    _set_primary(val, fk)
+                elif control_fallback is None:
+                    control_fallback = (val, fk)
 
     for k, v in d.items():
-        kl = str(k).lower()
-        if kl in _DIAGNOSTIC_KEYS:
-            continue
-        if kl in ('paired_vs_base', 'paired_vs_sft', 'bootstrap', 'paired_ci', 'ci_95', 'ci'):
+        ks = str(k)
+        kl = ks.lower()
+        if kl in _DIAGNOSTIC_KEYS or kl in _SKIP_NESTED_METRIC_KEYS:
             continue
         val = _read_scalar_or_nested_val(v)
-        if val is not None and (k in ordered_keys or kl.endswith(_METRIC_SUFFIXES)):
-            if collected is not None and k not in collected:
-                collected[k] = val
-            if primary_val is None:
-                primary_val = val
-                primary_name = k
+        if val is not None:
+            fk = _full_key(ks)
+            is_metric_key = bool(
+                k in ordered_keys
+                or (
+                    not _NON_METRIC_TAIL_RE.search(kl)
+                    and (kl.endswith(_METRIC_SUFFIXES) or _METRIC_KEY_RE.search(kl))
+                )
+            )
+            if is_metric_key:
+                if collected is not None and fk not in collected:
+                    collected[fk] = val
+                if not _is_control_metric_key(fk):
+                    _set_primary(val, fk)
+                elif control_fallback is None:
+                    control_fallback = (val, fk)
+
+    if _depth < 3:
+        pref_idx = {pk: i for i, pk in enumerate(_PREFERRED_NESTED_KEYS)}
+        dict_items = []
+        for k, v in d.items():
+            if not isinstance(v, dict):
+                continue
+            kl = str(k).lower()
+            if kl in _SKIP_NESTED_METRIC_KEYS or kl in _DIAGNOSTIC_KEYS:
+                continue
+            p_rank = pref_idx.get(kl, len(_PREFERRED_NESTED_KEYS))
+            ctrl_rank = 1 if _is_control_metric_key(_full_key(k)) else 0
+            dict_items.append((ctrl_rank, p_rank, str(k), v))
+        dict_items.sort(key=lambda item: (item[0], item[1], item[2]))
+        for ctrl_rank, _, ks, sub_d in dict_items:
+            sub_val, sub_name = _extract_from_mapping(
+                sub_d, declared_metrics=declared_metrics, collected=collected,
+                _prefix=_full_key(ks), _depth=_depth + 1,
+            )
+            if sub_val is not None:
+                if ctrl_rank == 0 and not _is_control_metric_key(sub_name):
+                    _set_primary(sub_val, sub_name)
+                elif control_fallback is None:
+                    control_fallback = (sub_val, sub_name)
+
+    if primary_val is None and control_fallback is not None:
+        primary_val, primary_name = control_fallback
+
+    if _depth == 0 and primary_val is None:
+        d_val, d_name = _extract_derived_ratio_metrics(d, collected=collected)
+        if d_val is not None:
+            primary_val, primary_name = d_val, d_name
 
     return primary_val, primary_name
 
@@ -1341,6 +1528,20 @@ _PREDICTION_STOPWORDS = frozenset((
 ))
 
 
+_PENDING_EVAL_ATTR_STATES = frozenset((
+    'pending', 'queued', 'running', 'not_started', 'awaiting', 'awaiting_eval', 'unstarted',
+))
+_DATA_PREP_FAM_RE = re.compile(
+    r'(?:^|[-_])(scaled_data|data_prep|dataset|data_build|download|prepare)(?:$|[-_])',
+    re.I,
+)
+_DATA_PREP_METRIC_KEYS = frozenset((
+    'processed_scenes', 'selected_train_pairs', 'unique_scenes',
+    'certified_pixel_preserving_padding', 'reserved_endpoint_dev_test_scene_overlap',
+    'shards', 'n_scenes', 'train_pairs', 'pair_count', 'scenes', 'selected_pairs',
+))
+
+
 def _is_engineering_smoke(record):
     if _is_diagnostic_or_smoke(record):
         return True
@@ -1349,7 +1550,7 @@ def _is_engineering_smoke(record):
     if sp in ('smoke', 'smoke1', 'smoke5', 'sanity', 'unit_test', 'functional_smoke'):
         return True
     ident = _exp_identifier(record).lower()
-    if re.search(r'(?:^|[-_])(off_smoke|off_001|boundary_off|no_trigger)(?:$|[-_])', ident):
+    if re.search(r'(?:^|[-_])(off_smoke|off_001|boundary_off|no_trigger|cache[-_]?parity|gate[-_]?parity|parity)(?:$|[-_])', ident):
         return True
     for k in ('status', 'outcome', 'verdict'):
         v = str(record.get(k) or '').strip().lower()
@@ -1365,9 +1566,28 @@ def _is_pending_eval_milestone(record):
     if _extract_metric(record) is not None:
         return False
     res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    if record.get('evaluation_pending') is True or res_d.get('evaluation_pending') is True:
+        return True
+    for raw_ev in (record.get('evaluation_status'), res_d.get('evaluation_status')):
+        es = str(raw_ev or '').strip().lower()
+        if es in _PENDING_EVAL_ATTR_STATES:
+            return True
+    if str(record.get('training_status') or res_d.get('training_status') or '').strip().lower() == 'completed':
+        return True
     for raw in (record.get('status'), record.get('outcome'), record.get('verdict'), res_d.get('status')):
         s = str(raw or '').strip().lower()
         if s in _PENDING_EVAL_STATES:
+            return True
+    return False
+
+
+def _is_data_prep_milestone(record, fam):
+    if _DATA_PREP_FAM_RE.search(str(fam or '').strip()):
+        return True
+    met = record.get('metrics')
+    if isinstance(met, dict) and met:
+        keys = set(str(k).strip().lower() for k in met.keys())
+        if keys and keys.issubset(_DATA_PREP_METRIC_KEYS):
             return True
     return False
 
@@ -1865,7 +2085,7 @@ def infer_tier(record):
                         'BASELINE_CALIBRATED', 'EXPLORATORY_TRAIN_FOLD_MEMBER',
                         'FIXED_FOLD_COMPLETED',
                     )
-                    or re.search(r'(?:^|[-_])(seed\d+|seedvar|seed_var|seed_match|replicate|fold[1-9]\d*)(?:$|[-_])', ident)
+                    or re.search(r'(?:^|[-_])(seed[2-9]|seedvar|seed_var|seed_match|replicate|fold[1-9]\d*)(?:$|[-_])', ident)
                     or 'same-config replicate' in detail
                 ):
                     return 'T0', 'audited_from_' + claimed
@@ -2206,6 +2426,7 @@ def analyze(root=Path('.')):
     consecutive_toy_runs = 0
     effective_toy_streak = 0
     consecutive_non_diag_real = 0
+    consecutive_real_non_diag_evals = 0
     recent_fidelity_window = []
     toy_reasons_recent = []
     eval_contracts_seen = []
@@ -2432,6 +2653,8 @@ def analyze(root=Path('.')):
                 if _is_historical_unscored_job_row(rec, fam):
                     historical_unscored_job_rows += 1
                     continue
+                if _is_data_prep_milestone(rec, fam):
+                    continue
                 st_low = ' '.join(str(rec.get(k) or '') for k in ('status', 'outcome', 'verdict')).lower()
                 if _is_diagnostic_record(rec, fam=fam, fid_cls='real_or_standard', tier=tier) or (
                     'exploratory_diagnostic' in st_low or 'exploratory_timing' in st_low or charter_cost['efficiency_desc']
@@ -2472,18 +2695,30 @@ def analyze(root=Path('.')):
                 consecutive_toy_runs += 1
                 effective_toy_streak += 1
                 consecutive_non_diag_real = 0
+                consecutive_real_non_diag_evals = 0
                 toy_reasons_recent.append('%s(%s)' % (exp_id, fid_reason))
             else:
                 consecutive_toy_runs = 0
-                if not diag_rec and tier != 'T0':
-                    consecutive_non_diag_real += 1
-                if not diag_rec and (tier in ('T2', 'T3') or consecutive_non_diag_real >= 2):
+                if not diag_rec:
+                    if tier != 'T0':
+                        consecutive_non_diag_real += 1
+                    if (
+                        str(rec.get('move') or '').strip().lower() != 'baseline'
+                        and 'baseline' not in exp_id.lower()
+                        and 'baseline' not in str(rec.get('outcome') or '').lower()
+                    ):
+                        consecutive_real_non_diag_evals += 1
+                else:
+                    consecutive_real_non_diag_evals = 0
+                if not diag_rec and (
+                    tier in ('T2', 'T3') or consecutive_non_diag_real >= 2 or consecutive_real_non_diag_evals >= 2
+                ):
                     effective_toy_streak = 0
                     recent_fidelity_window = []
             if diag_rec:
                 consecutive_diagnostic_runs += 1
                 diag_reasons_recent.append(exp_id)
-            elif fid_cls == 'real_or_standard' and tier in ('T1', 'T2', 'T3'):
+            elif fid_cls == 'real_or_standard' and (tier in ('T1', 'T2', 'T3') or consecutive_real_non_diag_evals >= 2):
                 consecutive_diagnostic_runs = 0
             rec_sizes_b = _record_model_sizes_b(rec)
             if rec_sizes_b:

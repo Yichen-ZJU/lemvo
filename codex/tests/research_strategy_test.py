@@ -1075,5 +1075,163 @@ class StrategyEngineTests(unittest.TestCase):
             'posthoc_continuation_branch_selection',
         )
 
+    def test_v3082_nested_and_ratio_metrics_pending_eval_and_real_eval_reset(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            # Nested Visual-OPD / POPE style dicts + dotted keys + derived ratio / confusion matrix + parity check
+            {
+                'exp_id': 'opd_student_nested',
+                'family_id': 'opd_pilot',
+                'intervention_tier': 'T2',
+                'status': 'completed',
+                'metrics': {
+                    'student': {'metrics': {'image_accuracy': 0.55}},
+                    'teacher': {'metrics': {'image_accuracy': 0.70}},
+                },
+            },
+            {
+                'exp_id': 'pope_overall_nested',
+                'family_id': 'pope_eval',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {'overall': {'accuracy': 0.872}, 'webqa': {'accuracy': 0.668}},
+            },
+            {
+                'exp_id': 'rhbench_dotted_modes',
+                'family_id': 'rh_option',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {
+                    'modes.factual.n': 181,
+                    'modes.factual.accuracy_counting_unparsed_wrong': 0.414,
+                    'modes.black.accuracy_counting_unparsed_wrong': 0.300,
+                },
+            },
+            {
+                'exp_id': 'rhbench_ratio_counts',
+                'family_id': 'rh_filter',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {
+                    'counts.filtered.n': 181,
+                    'counts.filtered.correct': 74,
+                    'counts.empty.n': 181,
+                    'counts.empty.correct': 20,
+                },
+            },
+            {
+                'exp_id': 'rhbench_black_denom',
+                'family_id': 'rh_evidence',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {
+                    'n': 181,
+                    'counts.black_evidence_correct': 69,
+                    'counts.factual_evidence_correct': 74,
+                },
+            },
+            {
+                'exp_id': 'mhaldetect_confusion_matrix',
+                'family_id': 'mhal_ctx',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {
+                    'total': 100,
+                    'on_common.context.shift1.tp': 40,
+                    'on_common.context.shift1.fp': 10,
+                    'on_common.context.shift1.fn': 10,
+                    'on_common.context.shift1.tn': 40,
+                },
+            },
+            {
+                'exp_id': 'rhbench_optionlikelihood_counts_only',
+                'family_id': 'rh_optlik',
+                'intervention_tier': 'T1',
+                'status': 'completed',
+                'metrics': {'counts.greedy_correct': 78, 'counts.contrast_option_correct': 79},
+            },
+            {
+                'exp_id': 'rhbench-qwen35-08b-reason-cache-parity-v1',
+                'family_id': 'rh_parity',
+                'status': 'completed',
+                'metrics': {'matching_argmax': 32, 'n_probes': 32},
+            },
+            # Pending eval + data prep milestones must NOT trigger unreadable_result_warnings
+            {
+                'exp_id': 'ckpt_eval_pending_flag',
+                'family_id': 'train_ckpt',
+                'status': 'completed',
+                'evaluation_pending': True,
+            },
+            {
+                'exp_id': 'ckpt_eval_pending_attr',
+                'family_id': 'train_ckpt',
+                'status': 'completed',
+                'training_status': 'completed',
+                'evaluation_status': 'pending',
+            },
+            {
+                'exp_id': 'clevrer_scale1200_frames_v1',
+                'family_id': 'scaled_data',
+                'status': 'completed',
+                'metrics': {'processed_scenes': 1200, 'selected_train_pairs': 1200},
+            },
+            # Primary T2 seed42 run must NOT be downgraded to T0 (whereas seed2 replicate must)
+            {
+                'exp_id': 'target_motion_pertarget_rank07_seed42_v1',
+                'family_id': 'pertarget_rank',
+                'intervention_tier': 'T2',
+                'status': 'completed',
+                'metric_name': 'MovingDirection_accuracy',
+                'metric': 0.42,
+            },
+            {
+                'exp_id': 'dt-w4b-seed2',
+                'family_id': 'dt_rep',
+                'intervention_tier': 'T2',
+                'status': 'completed',
+                'metric': 0.50,
+            },
+            # Simulate prior toy/diag streak followed by 2 real non-diag T0 benchmark evals -> resets both streaks
+            {
+                'exp_id': 'micro_probe_diag',
+                'family_id': 'probe_fam',
+                'intervention_tier': 'T0',
+                'config': {'scenes': 13},
+                'metric': 0.50,
+            },
+            {
+                'exp_id': 'balanced_target_broad_sft_full_benchmark_seed42_v1',
+                'family_id': 'balanced_eval',
+                'intervention_tier': 'T0',
+                'move': 'harvest',
+                'metric_name': 'MovingDirection_accuracy',
+                'metric': 0.40,
+            },
+            {
+                'exp_id': 'scaled_target_pertarget_full_benchmark_seed42_v1',
+                'family_id': 'pertarget_eval',
+                'intervention_tier': 'T0',
+                'move': 'harvest',
+                'metric_name': 'MovingDirection_accuracy',
+                'metric': 0.415,
+            },
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['unreadable_result_warnings'], [])
+        self.assertGreaterEqual(snap['pending_eval_runs'], 2)
+        self.assertGreaterEqual(snap['engineering_smoke_runs'], 1)
+        self.assertEqual(snap['effective_toy_streak'], 0)
+        self.assertEqual(snap['consecutive_diagnostic_runs'], 0)
+        self.assertFalse(snap['sandbox_retention_detected'])
+        self.assertFalse(snap['diagnostic_churn_detected'])
+        audits = {w['exp_id']: w['audited_tier'] for w in snap['tier_audit_warnings']}
+        self.assertNotIn('target_motion_pertarget_rank07_seed42_v1', audits)
+        self.assertEqual(audits.get('dt-w4b-seed2'), 'T0')
+        # Check derived & preferred metrics
+        self.assertAlmostEqual(snap['families']['rh_filter']['best_metric'], 74.0 / 181.0)
+        self.assertAlmostEqual(snap['families']['mhal_ctx']['best_metric'], 0.8)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
