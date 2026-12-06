@@ -1418,7 +1418,11 @@ def _extract_observations(record, declared_metrics=()):
     collected = {}
     hint_name = str(record.get('metric_name') or '').strip()
     top_declared = tuple(declared_metrics)
-    top_priority = ('metric', 'primary_metric', 'four_grid', 'val_score', 'score', 'value') + top_declared
+    top_priority = []
+    for k in ('metric', 'primary_metric', 'four_grid', 'val_score', 'score', 'value') + top_declared + _PRIORITY_METRIC_KEYS:
+        if k not in top_priority:
+            top_priority.append(k)
+    top_priority = tuple(top_priority)
 
     primary_val = None
     primary_name = None
@@ -1500,6 +1504,9 @@ def _is_diagnostic_or_smoke(record):
         return True
     if purpose and ('validation' in purpose or 'root-cause' in purpose or 'correct ' in purpose) and _extract_metric(record) is None:
         return True
+    sp_low = str(record.get('split') or '').strip().lower()
+    if (re.search(r'(?:^|[-_])guard(?:$|[-_])', ident) or 'one-image' in sp_low) and _extract_metric(record) is None:
+        return True
     return False
 
 
@@ -1566,8 +1573,11 @@ def _is_pending_eval_milestone(record):
     if _extract_metric(record) is not None:
         return False
     res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
-    if record.get('evaluation_pending') is True or res_d.get('evaluation_pending') is True:
-        return True
+    for evp in (record.get('evaluation_pending'), res_d.get('evaluation_pending')):
+        if evp is True:
+            return True
+        if isinstance(evp, str) and evp.strip() and evp.strip().lower() not in ('false', 'no', '0', 'none', 'null'):
+            return True
     for raw_ev in (record.get('evaluation_status'), res_d.get('evaluation_status')):
         es = str(raw_ev or '').strip().lower()
         if es in _PENDING_EVAL_ATTR_STATES:

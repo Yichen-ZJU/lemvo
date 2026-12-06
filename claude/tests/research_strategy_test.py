@@ -1164,6 +1164,20 @@ class StrategyEngineTests(unittest.TestCase):
                 'evaluation_pending': True,
             },
             {
+                'exp_id': 'ckpt_eval_pending_str_target',
+                'family_id': 'train_ckpt',
+                'status': 'completed',
+                'evaluation_pending': 'ckpt_full_eval_seed42',
+            },
+            {
+                'exp_id': 'top_level_composite_row',
+                'family_id': 'branch_ev',
+                'intervention_tier': 'T2',
+                'split': 'dev500-selected39',
+                'metric': None,
+                'composite': 40.63,
+            },
+            {
                 'exp_id': 'ckpt_eval_pending_attr',
                 'family_id': 'train_ckpt',
                 'status': 'completed',
