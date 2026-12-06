@@ -48,12 +48,12 @@ BOOTSTRAP（轻量，一次）
 
 INNER LOOP（快速、分层记录、防重）
   前置检查：先核 RESEARCH STRATEGY LEDGER 与 check-dup（禁止重复 config_fingerprint）
-  选步执行：标注 intervention_tier (T0/T1/T2/T3) 与 family_id → 运行 → 按对比口径测量
-  结果记账：logs/experiments.jsonl + results.tsv；小正信号按 r29 A7 留证但不重置平台期计数
-  成长期保护：新家族可继续发展。已有证据若支持更有价值的问题，也可马上转向。
+  选步执行：标注 intervention_tier (T0/T1/T2/T3)、family_id、model 与锁定 eval_contract → 运行 → 按对比口径测量
+  结果记账：每轮已结束训练/评测必须结构化写入 logs/experiments.jsonl + results.tsv（严禁只留 .lemvo-jobs-history.jsonl 不记台账）；小正信号按 r29 A7 留证，微缩试点/诊断/换指标不得清零平台期计数
+  成长期保护：新家族可继续发展；若 CHARTER.md 已有显存可容纳的 >=2B/4B/7B+ 目标模型，禁止长期滞留 <2B 代理模型或无限循环诊断实验
 
-OUTER_MACRO_REVIEW（平台期提醒 / 可选强制门控 + 错例第一性原理驱动）
-  派发：平台期默认附带 PLATEAU ADVISORY。配置 gate、平台期自动升级或沙盒滞留触发时，可派发 macro_review。
+OUTER_MACRO_REVIEW（平台期提醒 / 四重自动升级门控 + 错例第一性原理驱动）
+  派发：平台期默认附带 PLATEAU ADVISORY；配置 gate、平台期自动升级，或触发 SANDBOX_GRADUATION_GATE / MODEL_SCALE_GRADUATION_GATE / DIAGNOSTIC_CHURN_GATE 时，自动派发 fresh macro_review。
         用户消息与在途作业优先。待结算的回执先收取。计数与触发细则见 references/macro-strategy.md。
   探索建议：从足以改变研究判断的观察出发，区分现象与原因，再选择深化、区分解释或转向。
            保存旧结果及适用范围。问题改变时可换操作、比较对象和评估方法，无须重跑无关历史对照。
@@ -86,7 +86,7 @@ FINALIZE
 
 **裁决范围与双门制纪律**（完整细则、阴性标签表、近邻 `delta` 声明与计量公平细则见 [verdict-and-gates.md](references/verdict-and-gates.md) 与 [measurement-fairness.md](references/measurement-fairness.md)）：
 - 阴性/排除记录必须带具体标签（`IMPLEMENTATION_INVALID` / `MEASUREMENT_INCONCLUSIVE` / `EXPLORATORY_*` / `CONFIRMATION_NOT_ESTABLISHED` / `NOVELTY_OVERLAP` / `UNTESTED`）并严格限定在对应配方/条件；**禁止整族泛化禁令**，**论文确认门永不倒灌为探索准入门**。
-- 诊断消耗预算前须写明它如何改变下一项方法决策；可修工程问题直接改码重测。
+- **反无休止诊断与小模型滞留纪律**：每次独立诊断/探针/因子实验前必须写明它将改变哪项 `T2`/`T3` 方法决策；可修工程问题直接改码重测。`CHARTER.md` 有显存可容纳的 `>=2B`/`4B`/`7B+` 目标模型时，微缩/小模型仅作首轮打通验证，确认可用后须立即升级至目标规模与主基准评测契约。
 
 ## 进展报告与收尾标准
 

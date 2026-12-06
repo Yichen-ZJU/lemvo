@@ -25,6 +25,7 @@ LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
 STRATEGY_POLICY = '.lemvo-strategy-policy.json'
 PORTFOLIO_FILE = '.lemvo-portfolio.json'
+JOBS_HISTORY_FILE = '.lemvo-jobs-history.jsonl'
 EXPERIMENTS_LOG = 'logs/experiments.jsonl'
 RESULTS_TSV = 'results.tsv'
 TAXONOMY_LOG = 'logs/failure-taxonomy.jsonl'
@@ -37,7 +38,11 @@ DEFAULT_POLICY = {
     'incubation_budget': 3,
     'family_saturation_runs': 4,
     'max_consecutive_toy_runs': 6,
+    'max_consecutive_diagnostic_runs': 8,
+    'max_small_model_runs': 5,
     'allow_synthetic_campaign': False,
+    'allow_small_model_campaign': False,
+    'target_min_model_b': None,
     'noise_band': None,
     'direction': 'maximize',
 }
@@ -105,7 +110,26 @@ _FROZEN_PROBE_RE = re.compile(
     r'(cached[-_](?:spatial[-_]|prefix[-_]|branch[-_])?(?:readout|replay)|frozen[-_](?:feature[-_]|parent[-_])?(?:readout|legend|probe)|linear[-_]probe|program[-_]readout[-_]cv)'
 )
 _MICRO_SPLIT_RE = re.compile(
-    r'(?:^|[^a-z0-9])(?:dev|val|test|train|pilot|limit|first|last)(?:8|12|16|20|24|32|48|64)(?:$|[^a-z0-9])'
+    r'(?:^|[^a-z0-9])(?:dev|val|test|train|pilot|limit|first|last)(?:8|12|16|20|24|32|40|42|48|64)(?:$|[^a-z0-9])'
+)
+_MICRO_STEP_TAG_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:one|two|four|1|2|4|8|10|12|16|20)[-_]?steps?(?:$|[^a-z0-9])'
+)
+_MICRO_SCOPE_COUNT_RE = re.compile(
+    r'(?:^|[^a-z0-9])(\d{1,2})\s*(?:-\s*)?(?:dev[-\s]+|train[-\s]+|fresh[-\s]+|selected[-\s]+|reviewed[-\s]+|visibility[-\s]+selected[-\s]+|scene[-\s]+disjoint[-\s]+|balanced[-\s]+|star[- ]?6k[-\s]+|additional[-\s]+)*(?:scenes?|pairs?|targets?)(?:$|[^a-z0-9])'
+)
+_DIAGNOSTIC_MARKER_RE = re.compile(
+    r'(?:^|[^a-z0-9])(diag|diagnos\w*|factorial|audit|smoke|probe|retention|wording|sensitivity|margin[-_]?dist\w*|outline[-_]?smoke|check)(?:$|[^a-z0-9])'
+)
+_MODEL_FAMILY_RE = re.compile(
+    r'(?:^|[^a-z0-9])(qwen[\d.]*|llama[\d.-]*|gemma[\d.-]*|mistral|mixtral|internvl[\d.-]*|llava|phi[\d.-]*|deepseek|glm[\d.-]*|minicpm|smolvlm|yi|baichuan|molmo|paligemma|pixtral|mllm|vlm|llm|instruct|student|teacher|backbone)(?:$|[^a-z0-9])',
+    re.I,
+)
+_DECIMAL_MODEL_B_RE = re.compile(r'(?<![a-z0-9.])(\d+\.\d+)b(?![a-z0-9])', re.I)
+_SHORTHAND_SUB1B_RE = re.compile(r'(?<![a-z0-9.])0([1-9])b(?![a-z0-9])', re.I)
+_INT_MODEL_B_RE = re.compile(
+    r'(?<![a-z0-9.])(1|2|3|4|7|8|9|10|11|12|13|14|20|24|27|30|32|34|70|72)b(?![a-z0-9])',
+    re.I,
 )
 _FIDELITY_CFG_STR_KEYS = (
     'kind', 'mode', 'data', 'dataset', 'train', 'dev', 'val', 'test', 'split',
@@ -114,8 +138,11 @@ _FIDELITY_CFG_STR_KEYS = (
 _MICRO_SAMPLE_KEYS = (
     'n', 'limit', 'n_eval', 'eval_limit', 'dev_limit', 'n_per_split',
     'n_scenes', 'n_questions', 'n_samples', 'n_train', 'train_limit',
+    'scenes', 'train_scenes', 'dev_scenes', 'eval_scenes',
+    'pairs', 'n_pairs', 'pair_count', 'train_pairs', 'dev_pairs',
+    'reviewed_targets', 'provisional_visual_pass_scenes', 'examples',
 )
-_MICRO_STEP_KEYS = ('updates', 'max_steps', 'train_steps', 'optimizer_steps')
+_MICRO_STEP_KEYS = ('updates', 'max_steps', 'train_steps', 'optimizer_steps', 'steps')
 
 
 def now_utc():
@@ -308,11 +335,30 @@ def _state_strategy_hints(root):
                     hints['max_consecutive_toy_runs'] = max(1, int(v))
                 except ValueError:
                     pass
+            elif k == 'max_consecutive_diagnostic_runs' and in_strategy:
+                try:
+                    hints['max_consecutive_diagnostic_runs'] = max(1, int(v))
+                except ValueError:
+                    pass
+            elif k == 'max_small_model_runs' and in_strategy:
+                try:
+                    hints['max_small_model_runs'] = max(1, int(v))
+                except ValueError:
+                    pass
             elif k == 'allow_synthetic_campaign' and in_strategy:
                 try:
                     hints['allow_synthetic_campaign'] = _parse_bool(v)
                 except ValueError:
                     pass
+            elif k == 'allow_small_model_campaign' and in_strategy:
+                try:
+                    hints['allow_small_model_campaign'] = _parse_bool(v)
+                except ValueError:
+                    pass
+            elif k == 'target_min_model_b' and in_strategy:
+                f = _to_float(v)
+                if f is not None and f > 0:
+                    hints['target_min_model_b'] = f
         if declared:
             hints['declared_metrics'] = declared
             hints.setdefault('primary_metric', declared[0])
@@ -333,12 +379,17 @@ def load_policy(root=Path('.')):
     if isinstance(file_pol, dict):
         if isinstance(file_pol.get('enabled'), bool):
             pol['enabled'] = file_pol['enabled']
-        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('max_consecutive_toy_runs', 1)):
+        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('max_consecutive_toy_runs', 1), ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1)):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
                 pol[int_key] = v
         if isinstance(file_pol.get('allow_synthetic_campaign'), bool):
             pol['allow_synthetic_campaign'] = file_pol['allow_synthetic_campaign']
+        if isinstance(file_pol.get('allow_small_model_campaign'), bool):
+            pol['allow_small_model_campaign'] = file_pol['allow_small_model_campaign']
+        tmb = _to_float(file_pol.get('target_min_model_b'))
+        if tmb is not None and tmb > 0:
+            pol['target_min_model_b'] = tmb
         nb = _to_float(file_pol.get('noise_band'))
         if nb is not None and nb >= 0:
             pol['noise_band'] = nb
@@ -377,6 +428,33 @@ def load_policy(root=Path('.')):
             pol['allow_synthetic_campaign'] = _parse_bool(env_synth)
         except ValueError:
             pass
+    env_diag = os.environ.get('LEMVO_MAX_CONSECUTIVE_DIAGNOSTIC_RUNS')
+    if env_diag is not None and env_diag.strip() != '':
+        try:
+            nd = int(env_diag.strip())
+            if nd >= 1:
+                pol['max_consecutive_diagnostic_runs'] = nd
+        except ValueError:
+            pass
+    env_small = os.environ.get('LEMVO_MAX_SMALL_MODEL_RUNS')
+    if env_small is not None and env_small.strip() != '':
+        try:
+            ns = int(env_small.strip())
+            if ns >= 1:
+                pol['max_small_model_runs'] = ns
+        except ValueError:
+            pass
+    env_allow_small = os.environ.get('LEMVO_ALLOW_SMALL_MODEL_CAMPAIGN')
+    if env_allow_small is not None and env_allow_small.strip() != '':
+        try:
+            pol['allow_small_model_campaign'] = _parse_bool(env_allow_small)
+        except ValueError:
+            pass
+    env_min_b = os.environ.get('LEMVO_TARGET_MIN_MODEL_B')
+    if env_min_b is not None and env_min_b.strip() != '':
+        tmb = _to_float(env_min_b)
+        if tmb is not None and tmb > 0:
+            pol['target_min_model_b'] = tmb
     pol['_explicit_direction'] = explicit_direction
     return pol
 
@@ -713,6 +791,215 @@ def _discover_arbor_trees(root):
     return sorted(found)
 
 
+def _extract_model_sizes_b(text):
+    """Extract parameter sizes in billions while ignoring git/hex digests like f5d60fb."""
+    s = str(text or '')
+    if not s:
+        return []
+    sizes = []
+    for m in _DECIMAL_MODEL_B_RE.finditer(s):
+        try:
+            v = float(m.group(1))
+            if 0.1 <= v <= 200.0:
+                sizes.append(v)
+        except ValueError:
+            pass
+    for m in _SHORTHAND_SUB1B_RE.finditer(s):
+        try:
+            v = round(0.1 * int(m.group(1)), 2)
+            if 0.1 <= v < 1.0:
+                sizes.append(v)
+        except ValueError:
+            pass
+    if _MODEL_FAMILY_RE.search(s):
+        for m in _INT_MODEL_B_RE.finditer(s):
+            try:
+                v = float(int(m.group(1)))
+                sizes.append(v)
+            except ValueError:
+                pass
+    return sorted(set(sizes))
+
+
+def _record_model_sizes_b(record):
+    cfg = record.get('config') if isinstance(record.get('config'), dict) else (
+        record.get('params') if isinstance(record.get('params'), dict) else {}
+    )
+    res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    fields = [
+        record.get('exp_id'),
+        record.get('name'),
+        record.get('run_id'),
+        record.get('model'),
+        res_d.get('model'),
+    ]
+    for k in ('model', 'student_model', 'teacher_model', 'backbone', 'base_model'):
+        if k in cfg:
+            fields.append(cfg.get(k))
+    sizes = []
+    for raw in fields:
+        if raw is not None and str(raw).strip():
+            sizes.extend(_extract_model_sizes_b(str(raw)))
+    return sorted(set(sizes))
+
+
+def _charter_model_inventory(root=Path('.')):
+    """Scan CHARTER.md and research-state.yaml for locally declared model sizes and GPU VRAM budget."""
+    root = Path(root)
+    texts = []
+    for rel in ('CHARTER.md', 'research-state.yaml'):
+        p = root / rel
+        if p.is_file():
+            try:
+                texts.append(p.read_text(encoding='utf-8', errors='replace'))
+            except OSError:
+                pass
+    if not texts:
+        return {'available_models_b': [], 'feasible_models_b': [], 'gpu_vram_gb': None, 'feasible_max_b': 14.0}
+    combined = '\n'.join(texts)
+    vram_gb = None
+    for line in combined.splitlines():
+        low = line.lower()
+        if any(tok in low for tok in ('gpu', 'vram', 'rtx', 'a5000', 'a6000', '4090', '3090', 'a100', 'h100', 'v100', 'l40')):
+            m = re.search(r'(\d+)\s*gb\b', low)
+            if m:
+                val = int(m.group(1))
+                if 4 <= val <= 512:
+                    vram_gb = val if vram_gb is None else max(vram_gb, val)
+    if vram_gb is None or vram_gb <= 28:
+        feasible_max_b = 14.0
+    elif vram_gb <= 52:
+        feasible_max_b = 34.0
+    else:
+        feasible_max_b = 72.0
+
+    avail = set()
+    for line in combined.splitlines():
+        low = line.lower()
+        if _MODEL_FAMILY_RE.search(line) or any(tok in low for tok in ('/models', '/llm', 'hf', 'local model', 'checkpoint')):
+            for b in _extract_model_sizes_b(line):
+                avail.add(b)
+    available = sorted(avail)
+    feasible = [b for b in available if b <= feasible_max_b]
+    return {
+        'available_models_b': available,
+        'feasible_models_b': feasible,
+        'gpu_vram_gb': vram_gb,
+        'feasible_max_b': feasible_max_b,
+    }
+
+
+def _leading_int(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return int(val)
+    if isinstance(val, str):
+        m = re.match(r'^\s*(\d+)\b', val)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _safe_read_small_json_inside(root, rel_or_abs, max_bytes=65536):
+    if not isinstance(rel_or_abs, str) or not rel_or_abs.strip().lower().endswith('.json'):
+        return None
+    try:
+        root_res = Path(root).resolve()
+        cand = Path(rel_or_abs)
+        if not cand.is_absolute():
+            cand = root_res / cand
+        cand_res = cand.resolve()
+        # Python 3.6 compatible containment check (no Path.is_relative_to)
+        cand_str = os.path.normcase(str(cand_res))
+        root_str = os.path.normcase(str(root_res))
+        if cand_str != root_str and not cand_str.startswith(root_str + os.sep):
+            return None
+        st = cand_res.stat()
+        if not cand_res.is_file() or st.st_size > max_bytes:
+            return None
+        obj = json.loads(cand_res.read_text(encoding='utf-8', errors='replace'))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def load_job_history(root=Path('.')):
+    """Read deduplicated succeeded terminal jobs from .lemvo-jobs-history.jsonl."""
+    root = Path(root)
+    jp = root / JOBS_HISTORY_FILE
+    if not jp.is_file():
+        return []
+    ordered = []
+    idx_by_key = {}
+    try:
+        with jp.open('r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or not s.startswith('{'):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if str(obj.get('event') or '').strip().lower() != 'terminal':
+                    continue
+                if str(obj.get('status') or '').strip().lower() != 'succeeded':
+                    continue
+                key = str(obj.get('run_id') or obj.get('name') or '').strip()
+                if not key:
+                    continue
+                if key in idx_by_key:
+                    ordered[idx_by_key[key]] = obj
+                else:
+                    idx_by_key[key] = len(ordered)
+                    ordered.append(obj)
+    except OSError:
+        return []
+    return ordered
+
+
+def _job_to_telemetry_record(root, job):
+    rid = str(job.get('run_id') or job.get('name') or 'job').strip()
+    name = str(job.get('name') or rid).strip()
+    cfg = {}
+    metrics = {}
+    extra = _safe_read_small_json_inside(root, job.get('result_file')) or _safe_read_small_json_inside(root, job.get('done_file'))
+    copy_keys = (
+        'model', 'student_model', 'teacher_model', 'backbone', 'base_model',
+        'split', 'dataset', 'scenes', 'pairs', 'n_pairs', 'pair_count',
+        'reviewed_targets', 'n', 'limit', 'steps', 'optimizer_steps', 'max_steps',
+    )
+    if extra:
+        if isinstance(extra.get('config'), dict):
+            cfg.update(extra['config'])
+        for k in copy_keys:
+            if k in extra and extra.get(k) is not None and k not in cfg:
+                cfg[k] = extra[k]
+        if isinstance(extra.get('candidate_metadata'), dict):
+            for k in ('model', 'split', 'selected', 'n_annotation'):
+                if k in extra['candidate_metadata'] and k not in cfg:
+                    cfg[k] = extra['candidate_metadata'][k]
+        if isinstance(extra.get('conditions'), str):
+            metrics['conditions'] = extra['conditions']
+    for k in copy_keys:
+        if k in job and job.get(k) is not None and k not in cfg:
+            cfg[k] = job[k]
+    return {
+        'exp_id': rid,
+        'name': name,
+        'run_id': rid,
+        'family_id': re.sub(r'[-_](?:v\d+|20\d{6}|seed\d+).*$', '', rid).strip('_-') or rid,
+        'config': cfg,
+        'metrics': metrics,
+        'status': 'succeeded',
+        '_source': 'job-history',
+    }
+
+
 def load_experiments(root=Path('.')):
     root = Path(root)
     records = []
@@ -886,6 +1173,32 @@ def _is_diagnostic_or_smoke(record):
     return False
 
 
+def _is_diagnostic_record(record, fam=None, fid_cls=None, tier=None):
+    """Detect completed diagnostic/factorial/audit/probe/retention churn rows."""
+    ident = _exp_identifier(record).lower()
+    name = str(record.get('name') or '').strip().lower()
+    move = str(record.get('move') or '').strip().lower()
+    if move == 'diagnose':
+        return True
+    cfg = record.get('config') if isinstance(record.get('config'), dict) else (
+        record.get('params') if isinstance(record.get('params'), dict) else {}
+    )
+    parts = [
+        ident,
+        name,
+        str(fam or '').strip().lower(),
+        str(record.get('purpose') or '').strip().lower(),
+        str(record.get('eval_contract') or '').strip().lower(),
+        str(cfg.get('kind') or '').strip().lower(),
+        str(cfg.get('mode') or '').strip().lower(),
+    ]
+    if _DIAGNOSTIC_MARKER_RE.search(' '.join(p for p in parts if p)):
+        return True
+    if fid_cls == 'toy_or_micro' and tier == 'T0':
+        return True
+    return False
+
+
 def _is_retracted(record):
     if record.get('retracted') is True or record.get('invalidated') is True or record.get('implementation_invalid') is True:
         return True
@@ -929,18 +1242,22 @@ def classify_fidelity(record):
     """Classify whether a record uses synthetic/toy/frozen-probe/micro-scale setup vs standard/real benchmark."""
     ident = _exp_identifier(record).lower()
     res_d = record.get('result') if isinstance(record.get('result'), dict) else {}
+    met_d = record.get('metrics') if isinstance(record.get('metrics'), dict) else {}
     cfg = record.get('config') if isinstance(record.get('config'), dict) else (
         record.get('params') if isinstance(record.get('params'), dict) else {}
     )
     tokens = []
     for raw_v in (
         ident,
+        record.get('name'),
         record.get('split'),
         res_d.get('split'),
         record.get('eval_contract'),
         record.get('eval_contract_ref'),
         res_d.get('eval_contract'),
         record.get('metric_name'),
+        met_d.get('conditions'),
+        res_d.get('conditions'),
     ):
         if isinstance(raw_v, str) and raw_v.strip():
             tokens.append(raw_v.strip().lower())
@@ -960,19 +1277,27 @@ def classify_fidelity(record):
     if _MICRO_SPLIT_RE.search(meta_blob):
         return 'toy_or_micro', 'micro_split_tag'
 
+    m_step = _MICRO_STEP_TAG_RE.search(meta_blob)
+    if m_step:
+        return 'toy_or_micro', 'micro_step_tag:' + m_step.group(0).strip()
+
+    m_scope = _MICRO_SCOPE_COUNT_RE.search(meta_blob)
+    if m_scope:
+        cnt = int(m_scope.group(1))
+        if 1 <= cnt <= 64:
+            return 'toy_or_micro', 'micro_scope_count:%d' % cnt
+
     for k in _MICRO_SAMPLE_KEYS:
         for src_map in (cfg, record):
-            v = src_map.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-                if 1 <= v <= 64:
-                    return 'toy_or_micro', 'micro_sample_cap:%s=%d' % (k, int(v))
+            iv = _leading_int(src_map.get(k))
+            if iv is not None and 1 <= iv <= 64:
+                return 'toy_or_micro', 'micro_sample_cap:%s=%d' % (k, iv)
 
     for k in _MICRO_STEP_KEYS:
         for src_map in (cfg, record):
-            v = src_map.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-                if 1 <= v <= 10:
-                    return 'toy_or_micro', 'micro_step_cap:%s=%d' % (k, int(v))
+            iv = _leading_int(src_map.get(k))
+            if iv is not None and 1 <= iv <= 20:
+                return 'toy_or_micro', 'micro_step_cap:%s=%d' % (k, iv)
 
     return 'real_or_standard', 'unspecified_or_standard'
 
@@ -998,7 +1323,7 @@ def infer_tier(record):
                 cfg_method = str(cfg_raw.get('method') or '').strip().lower()
                 probe_blob = ' '.join((ident, cfg_kind, cfg_method, str(record.get('metric_name') or '').lower()))
                 if (
-                    move == 'baseline'
+                    move in ('baseline', 'diagnose')
                     or out_upper in (
                         'BASELINE', 'BASELINE_CONTROL', 'CONTROL',
                         'BASELINE_CALIBRATED', 'EXPLORATORY_TRAIN_FOLD_MEMBER',
@@ -1296,6 +1621,8 @@ def analyze(root=Path('.')):
     if not isinstance(state, dict):
         state = {}
     taxonomies = load_failure_taxonomies(root)
+    job_history = load_job_history(root)
+    charter_inv = _charter_model_inventory(root)
 
     declared_metrics = tuple(pol.get('declared_metrics') or ())
     dirs_by_metric_scope = {}
@@ -1332,8 +1659,19 @@ def analyze(root=Path('.')):
     retracted_ids = []
     fidelity_counts = {'real_or_standard': 0, 'toy_or_micro': 0}
     consecutive_toy_runs = 0
+    effective_toy_streak = 0
+    consecutive_non_diag_real = 0
+    recent_fidelity_window = []
     toy_reasons_recent = []
     eval_contracts_seen = []
+    metric_scopes_seen = []
+    consecutive_diagnostic_runs = 0
+    diag_reasons_recent = []
+    min_target_b = float(pol['target_min_model_b']) if pol.get('target_min_model_b') else 2.0
+    observed_models_b_set = set()
+    consecutive_small_model_runs = 0
+    small_model_reasons_recent = []
+    logged_job_keys = set()
     total_experiments = len(records)
     completed_experiments = 0
     retracted_experiments = 0
@@ -1347,6 +1685,12 @@ def analyze(root=Path('.')):
 
     for rec in records:
         exp_id = _exp_identifier(rec)
+        if exp_id and exp_id != 'unnamed':
+            logged_job_keys.add(exp_id.lower())
+        for lk in ('run_id', 'name'):
+            lv = str(rec.get(lk) or '').strip().lower()
+            if lv:
+                logged_job_keys.add(lv)
         tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
         diag_smoke = _is_diagnostic_or_smoke(rec)
@@ -1462,13 +1806,42 @@ def analyze(root=Path('.')):
             ec_label = str(rec.get('eval_contract') or res_dict.get('eval_contract') or rec.get('eval_contract_ref') or '').strip()
             if ec_label and ec_label.lower() != 'default' and ec_label not in eval_contracts_seen:
                 eval_contracts_seen.append(ec_label)
+            scope_tag = '%s|%s' % (ec_label.lower() or 'default', str(m_key or 'metric').lower())
+            if scope_tag != 'default|metric' and scope_tag not in metric_scopes_seen:
+                metric_scopes_seen.append(scope_tag)
             fid_cls, fid_reason = classify_fidelity(rec)
+            diag_rec = _is_diagnostic_record(rec, fam=fam, fid_cls=fid_cls, tier=tier)
             fidelity_counts[fid_cls] = fidelity_counts.get(fid_cls, 0) + 1
+            recent_fidelity_window.append(fid_cls)
+            if len(recent_fidelity_window) > 8:
+                recent_fidelity_window = recent_fidelity_window[-8:]
             if fid_cls == 'toy_or_micro':
                 consecutive_toy_runs += 1
+                effective_toy_streak += 1
+                consecutive_non_diag_real = 0
                 toy_reasons_recent.append('%s(%s)' % (exp_id, fid_reason))
             else:
                 consecutive_toy_runs = 0
+                if not diag_rec and tier != 'T0':
+                    consecutive_non_diag_real += 1
+                if not diag_rec and (tier in ('T2', 'T3') or consecutive_non_diag_real >= 2):
+                    effective_toy_streak = 0
+                    recent_fidelity_window = []
+            if diag_rec:
+                consecutive_diagnostic_runs += 1
+                diag_reasons_recent.append(exp_id)
+            elif fid_cls == 'real_or_standard' and tier in ('T1', 'T2', 'T3'):
+                consecutive_diagnostic_runs = 0
+            rec_sizes_b = _record_model_sizes_b(rec)
+            if rec_sizes_b:
+                for bval in rec_sizes_b:
+                    observed_models_b_set.add(bval)
+                max_b = max(rec_sizes_b)
+                if max_b < min_target_b:
+                    consecutive_small_model_runs += 1
+                    small_model_reasons_recent.append('%s(%.4gb)' % (exp_id, max_b))
+                else:
+                    consecutive_small_model_runs = 0
 
             prev_fbest = finfo['best_metrics_by_name'].get(m_key)
             if prev_fbest is None:
@@ -1530,12 +1903,20 @@ def analyze(root=Path('.')):
                 if not _is_rejected_or_invalid_baseline(rec):
                     anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
                 if tier in ('T2', 'T3') and bt:
-                    finfo['breakthroughs'] += 1
-                    incremental_streak = 0
+                    if fid_cls == 'toy_or_micro' or diag_rec:
+                        incremental_streak += 1
+                    else:
+                        finfo['breakthroughs'] += 1
+                        incremental_streak = 0
                 elif tier in ('T2', 'T3'):
-                    incremental_streak = 0
+                    if fid_cls == 'toy_or_micro' or diag_rec:
+                        incremental_streak += 1
+                    elif (primary_scope_key is not None and scope_key == primary_scope_key) or len(anchors_by_scope) <= 1:
+                        incremental_streak = 0
+                    else:
+                        incremental_streak += 1
                 elif not (tier == 'T0' and ('baseline' in exp_id.lower() or exp_id == 'base') and completed_experiments <= 2):
-                    if _is_rejected_or_invalid_baseline(rec):
+                    if _is_rejected_or_invalid_baseline(rec) or (len(anchors_by_scope) > 1 and (fid_cls == 'toy_or_micro' or diag_rec)):
                         incremental_streak += 1
             elif bt:
                 finfo['breakthroughs'] += 1
@@ -1545,7 +1926,9 @@ def analyze(root=Path('.')):
                 if tier in ('T2', 'T3'):
                     slot = explore_families.get(fam)
                     fam_inc_budget = int(slot.get('incubation_budget') or pol['incubation_budget']) if slot else pol['incubation_budget']
-                    if finfo['completed_runs'] == 1:
+                    if fid_cls == 'toy_or_micro' or diag_rec:
+                        incremental_streak += 1
+                    elif finfo['completed_runs'] == 1:
                         incremental_streak = 0
                     elif finfo['completed_runs'] <= fam_inc_budget:
                         pass
@@ -1642,16 +2025,108 @@ def analyze(root=Path('.')):
         and thr > 0
         and streak_since_last_review >= thr
     )
+    job_history_runs = len(job_history)
+    unmatched_jobs = [
+        j for j in job_history
+        if str(j.get('run_id') or '').strip().lower() not in logged_job_keys
+        and str(j.get('name') or '').strip().lower() not in logged_job_keys
+    ]
+    if completed_experiments == 0:
+        unlogged_job_runs = job_history_runs
+    elif job_history_runs > completed_experiments:
+        unlogged_job_runs = min(len(unmatched_jobs), job_history_runs - completed_experiments)
+    else:
+        unlogged_job_runs = 0
+
+    telemetry_source = 'experiments'
+    backfill_jobs = []
+    if completed_experiments == 0 and job_history_runs > 0:
+        telemetry_source = 'job_history'
+        backfill_jobs = list(job_history)
+    elif completed_experiments > 0 and unlogged_job_runs >= 3 and job_history_runs >= completed_experiments * 2:
+        telemetry_source = 'experiments+job_history'
+        backfill_jobs = list(unmatched_jobs[-unlogged_job_runs:])
+
+    if backfill_jobs:
+        for job in backfill_jobs:
+            jrec = _job_to_telemetry_record(root, job)
+            j_exp_id = _exp_identifier(jrec)
+            j_tier, _ = infer_tier(jrec)
+            j_fam, _ = infer_family(jrec)
+            j_fid_cls, j_fid_reason = classify_fidelity(jrec)
+            j_diag = _is_diagnostic_record(jrec, fam=j_fam, fid_cls=j_fid_cls, tier=j_tier)
+            fidelity_counts[j_fid_cls] = fidelity_counts.get(j_fid_cls, 0) + 1
+            recent_fidelity_window.append(j_fid_cls)
+            if len(recent_fidelity_window) > 8:
+                recent_fidelity_window = recent_fidelity_window[-8:]
+            if j_fid_cls == 'toy_or_micro':
+                consecutive_toy_runs += 1
+                effective_toy_streak += 1
+                consecutive_non_diag_real = 0
+                toy_reasons_recent.append('%s(%s)' % (j_exp_id, j_fid_reason))
+            else:
+                consecutive_toy_runs = 0
+                if not j_diag and j_tier != 'T0':
+                    consecutive_non_diag_real += 1
+                if not j_diag and (j_tier in ('T2', 'T3') or consecutive_non_diag_real >= 2):
+                    effective_toy_streak = 0
+                    recent_fidelity_window = []
+            if j_diag:
+                consecutive_diagnostic_runs += 1
+                diag_reasons_recent.append(j_exp_id)
+            elif j_fid_cls == 'real_or_standard' and j_tier in ('T1', 'T2', 'T3'):
+                consecutive_diagnostic_runs = 0
+            jsizes = _record_model_sizes_b(jrec)
+            if jsizes:
+                for bval in jsizes:
+                    observed_models_b_set.add(bval)
+                max_b = max(jsizes)
+                if max_b < min_target_b:
+                    consecutive_small_model_runs += 1
+                    small_model_reasons_recent.append('%s(%.4gb)' % (j_exp_id, max_b))
+                else:
+                    consecutive_small_model_runs = 0
+
     max_toy = max(1, int(pol.get('max_consecutive_toy_runs') or 6))
     allow_synth = bool(pol.get('allow_synthetic_campaign'))
+    toy_streak_signal = max(consecutive_toy_runs, effective_toy_streak)
     raw_last_toy_gate = int(state.get('last_sandbox_gate_toy_count') or 0)
-    last_sandbox_gate_toy_count = 0 if consecutive_toy_runs < raw_last_toy_gate else raw_last_toy_gate
+    last_sandbox_gate_toy_count = 0 if toy_streak_signal < raw_last_toy_gate else raw_last_toy_gate
     sandbox_retention_detected = bool(
-        pol['enabled'] and not allow_synth and consecutive_toy_runs >= max_toy
+        pol['enabled'] and not allow_synth and toy_streak_signal >= max_toy
     )
     sandbox_graduation_armed = bool(
         sandbox_retention_detected
-        and (last_sandbox_gate_toy_count <= 0 or consecutive_toy_runs >= last_sandbox_gate_toy_count + 2)
+        and (last_sandbox_gate_toy_count <= 0 or toy_streak_signal >= last_sandbox_gate_toy_count + 2)
+    )
+
+    max_diag = max(1, int(pol.get('max_consecutive_diagnostic_runs') or 8))
+    raw_last_diag_gate = int(state.get('last_diagnostic_gate_count') or 0)
+    last_diagnostic_gate_count = 0 if consecutive_diagnostic_runs < raw_last_diag_gate else raw_last_diag_gate
+    diagnostic_churn_detected = bool(pol['enabled'] and consecutive_diagnostic_runs >= max_diag)
+    diagnostic_churn_armed = bool(
+        diagnostic_churn_detected
+        and (last_diagnostic_gate_count <= 0 or consecutive_diagnostic_runs >= last_diagnostic_gate_count + 2)
+    )
+
+    max_small = max(1, int(pol.get('max_small_model_runs') or 5))
+    allow_small = bool(pol.get('allow_small_model_campaign'))
+    charter_avail = charter_inv.get('available_models_b') or []
+    charter_feas = charter_inv.get('feasible_models_b') or []
+    gpu_vram_gb = charter_inv.get('gpu_vram_gb')
+    larger_feasible_available = bool(
+        [b for b in charter_feas if b >= min_target_b]
+        or pol.get('target_min_model_b')
+        or (not charter_avail and (gpu_vram_gb is None or gpu_vram_gb >= 12))
+    )
+    raw_last_small_gate = int(state.get('last_small_model_gate_count') or 0)
+    last_small_model_gate_count = 0 if consecutive_small_model_runs < raw_last_small_gate else raw_last_small_gate
+    small_model_retention_detected = bool(
+        pol['enabled'] and not allow_small and larger_feasible_available and consecutive_small_model_runs >= max_small
+    )
+    model_scale_graduation_armed = bool(
+        small_model_retention_detected
+        and (last_small_model_gate_count <= 0 or consecutive_small_model_runs >= last_small_model_gate_count + 2)
     )
 
     return {
@@ -1691,6 +2166,30 @@ def analyze(root=Path('.')):
         'last_sandbox_gate_toy_count': last_sandbox_gate_toy_count,
         'sandbox_retention_detected': sandbox_retention_detected,
         'sandbox_graduation_armed': sandbox_graduation_armed,
+        'effective_toy_streak': effective_toy_streak,
+        'recent_fidelity_window': recent_fidelity_window[-8:],
+        'job_history_runs': job_history_runs,
+        'unlogged_job_runs': unlogged_job_runs,
+        'telemetry_source': telemetry_source,
+        'distinct_metric_scopes_count': len(metric_scopes_seen),
+        'consecutive_diagnostic_runs': consecutive_diagnostic_runs,
+        'max_consecutive_diagnostic_runs': max_diag,
+        'diagnostic_reasons_recent': diag_reasons_recent[-5:],
+        'last_diagnostic_gate_count': last_diagnostic_gate_count,
+        'diagnostic_churn_detected': diagnostic_churn_detected,
+        'diagnostic_churn_armed': diagnostic_churn_armed,
+        'observed_models_b': sorted(observed_models_b_set),
+        'charter_available_models_b': charter_avail,
+        'charter_feasible_models_b': charter_feas,
+        'charter_gpu_vram_gb': gpu_vram_gb,
+        'min_target_model_b': min_target_b,
+        'consecutive_small_model_runs': consecutive_small_model_runs,
+        'max_small_model_runs': max_small,
+        'allow_small_model_campaign': allow_small,
+        'small_model_reasons_recent': small_model_reasons_recent[-5:],
+        'last_small_model_gate_count': last_small_model_gate_count,
+        'small_model_retention_detected': small_model_retention_detected,
+        'model_scale_graduation_armed': model_scale_graduation_armed,
     }
 
 
@@ -1728,20 +2227,49 @@ def render_ledger_text(snapshot, max_lines=32):
                 ','.join(f.get('tiers') or ['?']), bm, f.get('breakthroughs', 0), f.get('status'), extra
             ))
     fid = snapshot.get('fidelity_counts') or {}
-    if fid.get('toy_or_micro', 0) > 0:
+    unlogged_jobs = int(snapshot.get('unlogged_job_runs') or 0)
+    if unlogged_jobs >= 3 or (snapshot.get('completed_experiments', 0) == 0 and int(snapshot.get('job_history_runs') or 0) > 0):
+        lines.append('- UNLOGGED JOB TELEMETRY WARNING: unlogged_jobs=%d total_succeeded_jobs=%d formal_completed=%d (telemetry_source=%s; log completed runs to logs/experiments.jsonl)' % (
+            unlogged_jobs,
+            int(snapshot.get('job_history_runs') or 0),
+            int(snapshot.get('completed_experiments') or 0),
+            snapshot.get('telemetry_source', 'experiments'),
+        ))
+    if fid.get('toy_or_micro', 0) > 0 or snapshot.get('sandbox_retention_detected'):
         recent_toy = ', '.join((snapshot.get('toy_reasons_recent') or [])[-3:])
         recent_note = (' | recent=' + recent_toy) if recent_toy else ''
-        lines.append('- Fidelity & scale audit: real_scale=%d toy_or_micro=%d | consecutive_toy_streak=%d/%d | sandbox_graduation_armed=%s%s' % (
+        eff_toy = int(snapshot.get('effective_toy_streak') or snapshot.get('consecutive_toy_runs', 0))
+        eff_note = (' | effective_streak=%d' % eff_toy) if eff_toy != int(snapshot.get('consecutive_toy_runs') or 0) else ''
+        lines.append('- Fidelity & scale audit: real_scale=%d toy_or_micro=%d | consecutive_toy_streak=%d/%d%s | sandbox_graduation_armed=%s%s' % (
             fid.get('real_or_standard', 0),
             fid.get('toy_or_micro', 0),
             snapshot.get('consecutive_toy_runs', 0),
             snapshot.get('max_consecutive_toy_runs', 6),
+            eff_note,
             'YES' if snapshot.get('sandbox_graduation_armed') else 'no',
             recent_note,
         ))
+    if int(snapshot.get('consecutive_small_model_runs') or 0) > 0 or snapshot.get('small_model_retention_detected'):
+        lines.append('- Model scale audit: observed_B=%s charter_feasible_B=%s | consecutive_small_model_streak=%d/%d | model_scale_graduation_armed=%s' % (
+            snapshot.get('observed_models_b') or [],
+            snapshot.get('charter_feasible_models_b') or [],
+            snapshot.get('consecutive_small_model_runs', 0),
+            snapshot.get('max_small_model_runs', 5),
+            'YES' if snapshot.get('model_scale_graduation_armed') else 'no',
+        ))
+    if int(snapshot.get('consecutive_diagnostic_runs') or 0) >= 4 or snapshot.get('diagnostic_churn_detected'):
+        lines.append('- Diagnostic churn audit: consecutive_diagnostic_runs=%d/%d | diagnostic_churn_armed=%s | metric_scopes=%d' % (
+            snapshot.get('consecutive_diagnostic_runs', 0),
+            snapshot.get('max_consecutive_diagnostic_runs', 8),
+            'YES' if snapshot.get('diagnostic_churn_armed') else 'no',
+            int(snapshot.get('distinct_metric_scopes_count') or 0),
+        ))
     ec_count = int(snapshot.get('distinct_eval_contracts_count') or 0)
+    ms_count = int(snapshot.get('distinct_metric_scopes_count') or 0)
     if ec_count >= 4:
         lines.append('- Eval-contract fragmentation warning: distinct_eval_contracts=%d (lock a fixed real-benchmark contract instead of rotating synthetic contracts)' % ec_count)
+    elif ms_count >= 6:
+        lines.append('- Metric-scope fragmentation warning: distinct_metric_scopes=%d (lock a fixed primary benchmark metric instead of rotating ad-hoc endpoints)' % ms_count)
     slots = (snapshot.get('portfolio') or {}).get('slots') or {}
     if slots:
         slot_strs = []
@@ -1780,20 +2308,41 @@ def render_ledger_text(snapshot, max_lines=32):
     return '\n'.join(lines)
 
 
-def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, toy_count=None):
+def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, toy_count=None,
+                      model_scale_gate_fired=False, small_model_count=None,
+                      diagnostic_gate_fired=False, diagnostic_count=None):
     root = Path(root)
     snap = analyze(root)
     old_state = load_json(root / STRATEGY_STATE, {})
     if not isinstance(old_state, dict):
         old_state = {}
     prev_toy = int(old_state.get('last_sandbox_gate_toy_count') or 0)
-    cur_toy = int(snap.get('consecutive_toy_runs') or 0)
+    cur_toy = max(int(snap.get('consecutive_toy_runs') or 0), int(snap.get('effective_toy_streak') or 0))
     if cur_toy == 0:
         saved_toy_gate = 0
     elif sandbox_gate_fired:
         saved_toy_gate = int(toy_count) if toy_count is not None else cur_toy
     else:
         saved_toy_gate = 0 if cur_toy < prev_toy else prev_toy
+
+    prev_small = int(old_state.get('last_small_model_gate_count') or 0)
+    cur_small = int(snap.get('consecutive_small_model_runs') or 0)
+    if cur_small == 0:
+        saved_small_gate = 0
+    elif model_scale_gate_fired:
+        saved_small_gate = int(small_model_count) if small_model_count is not None else cur_small
+    else:
+        saved_small_gate = 0 if cur_small < prev_small else prev_small
+
+    prev_diag = int(old_state.get('last_diagnostic_gate_count') or 0)
+    cur_diag = int(snap.get('consecutive_diagnostic_runs') or 0)
+    if cur_diag == 0:
+        saved_diag_gate = 0
+    elif diagnostic_gate_fired:
+        saved_diag_gate = int(diagnostic_count) if diagnostic_count is not None else cur_diag
+    else:
+        saved_diag_gate = 0 if cur_diag < prev_diag else prev_diag
+
     count = int(exp_count) if exp_count is not None else snap['completed_experiments']
     doc = {
         'schema': 'lemvo-strategy-state',
@@ -1803,7 +2352,12 @@ def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, t
         'incremental_streak': snap['incremental_streak'],
         'streak_since_last_review': max(0, snap['completed_experiments'] - count),
         'last_sandbox_gate_toy_count': saved_toy_gate,
-        'consecutive_toy_runs': cur_toy,
+        'consecutive_toy_runs': int(snap.get('consecutive_toy_runs') or 0),
+        'effective_toy_streak': cur_toy,
+        'last_small_model_gate_count': saved_small_gate,
+        'consecutive_small_model_runs': cur_small,
+        'last_diagnostic_gate_count': saved_diag_gate,
+        'consecutive_diagnostic_runs': cur_diag,
         'macro_review_armed': False,
         'macro_review_mode': snap.get('macro_review_mode', 'advisory'),
         'tier_counts': snap['tier_counts'],
@@ -1981,6 +2535,10 @@ def main(argv=None):
     p.add_argument('--exp-count', type=int)
     p.add_argument('--sandbox-gate-fired', action='store_true')
     p.add_argument('--toy-count', type=int)
+    p.add_argument('--model-scale-gate-fired', action='store_true')
+    p.add_argument('--small-model-count', type=int)
+    p.add_argument('--diagnostic-gate-fired', action='store_true')
+    p.add_argument('--diagnostic-count', type=int)
 
     a = parser.parse_args(argv)
     if a.command == 'analyze':
@@ -2003,6 +2561,10 @@ def main(argv=None):
             a.root, a.turn_id, a.exp_count,
             sandbox_gate_fired=bool(a.sandbox_gate_fired),
             toy_count=a.toy_count,
+            model_scale_gate_fired=bool(a.model_scale_gate_fired),
+            small_model_count=a.small_model_count,
+            diagnostic_gate_fired=bool(a.diagnostic_gate_fired),
+            diagnostic_count=a.diagnostic_count,
         )
         print(json.dumps(doc, ensure_ascii=False))
         return 0

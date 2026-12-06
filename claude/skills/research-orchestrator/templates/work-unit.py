@@ -613,6 +613,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             strategy = None
     has_strategy_data = bool(strategy and (
         strategy.get('total_experiments', 0) > 0
+        or strategy.get('job_history_runs', 0) >= 3
         or (strategy.get('portfolio') or {}).get('slots')
         or strategy.get('latest_failure_taxonomy')
     ))
@@ -640,26 +641,35 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         int(((strategy or {}).get('tier_counts') or {}).get(t) or 0) > 0
         for t in ('T1', 'T2', 'T3')
     )
-    sandbox_grad_ready = bool(
+    base_gate_eligible = bool(
         strategy
-        and strategy.get('sandbox_graduation_armed') is True
         and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
         and not active_job_running
         and not fixed_protocol_task
     )
+    sandbox_grad_ready = bool(base_gate_eligible and strategy.get('sandbox_graduation_armed') is True)
+    model_scale_grad_ready = bool(base_gate_eligible and strategy.get('model_scale_graduation_armed') is True)
+    diag_churn_ready = bool(base_gate_eligible and strategy.get('diagnostic_churn_armed') is True)
     plateau_auto_escalated = bool(
         plateau_ready and strategy_mode != 'gate' and (
             (has_sat_non_t0 and (streak_rev >= max(8, 2 * thr_val) or total_streak >= max(8, 2 * thr_val)))
             or (has_non_t0_runs and total_streak >= max(12, 3 * thr_val))
         )
     )
-    auto_escalated = bool(plateau_auto_escalated or sandbox_grad_ready)
+    auto_escalated = bool(plateau_auto_escalated or sandbox_grad_ready or model_scale_grad_ready or diag_churn_ready)
     effective_strategy_mode = 'gate' if (strategy_mode == 'gate' or auto_escalated) else strategy_mode
-    gate_ready = bool(plateau_ready or sandbox_grad_ready)
+    gate_ready = bool(plateau_ready or sandbox_grad_ready or model_scale_grad_ready or diag_churn_ready)
     macro_review_active = bool(gate_ready and effective_strategy_mode == 'gate' and not has_pending_receipts)
     macro_review_harvest_gate = bool(gate_ready and effective_strategy_mode == 'gate' and has_pending_receipts)
     macro_review_advisory = bool(plateau_ready and effective_strategy_mode != 'gate')
     sandbox_graduation_triggered = bool(sandbox_grad_ready and not has_pending_receipts)
+    model_scale_graduation_triggered = bool(
+        not sandbox_graduation_triggered and model_scale_grad_ready and not has_pending_receipts
+    )
+    diagnostic_churn_triggered = bool(
+        not sandbox_graduation_triggered and not model_scale_graduation_triggered
+        and diag_churn_ready and not has_pending_receipts
+    )
     deferred_objective = None
     if macro_review_active:
         deferred_objective = objective
@@ -674,6 +684,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             )
             if p['mode'] != 'resume':
                 action, reason = 'fresh', 'sandbox-graduation-gate'
+        elif model_scale_graduation_triggered:
+            origin = 'runtime-model-scale-graduation-gate'
+            objective = (
+                'MODEL_SCALE_GRADUATION_GATE (sub-2B proxy retention break): '
+                'Stop launching further sub-2B proxy runs when larger feasible charter target models exist. '
+                'Promote the leading intervention to the charter target-scale model (>=2B/4B/7B+ fitting VRAM) '
+                'under the locked benchmark contract, OR record allow_small_model_campaign=true in '
+                '.lemvo-strategy-policy.json if sub-2B is genuinely the final target.'
+            )
+            if p['mode'] != 'resume':
+                action, reason = 'fresh', 'model-scale-graduation-gate'
+        elif diagnostic_churn_triggered:
+            origin = 'runtime-diagnostic-churn-gate'
+            objective = (
+                'DIAGNOSTIC_CHURN_GATE (diagnostic/factorial/probe loop break): '
+                'Stop launching standalone diagnostic, factorial, sensitivity, retention, or smoke probes. '
+                'Synthesize existing evidence into a single falsifiable substantive T2/T3 intervention or '
+                'controlled full-benchmark run on the locked primary metric, or enter WAITING_USER if blocked.'
+            )
+            if p['mode'] != 'resume':
+                action, reason = 'fresh', 'diagnostic-churn-gate'
         else:
             origin = 'runtime-macro-review-gate'
             objective = (
@@ -753,6 +784,18 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'sandbox_graduation_triggered': sandbox_graduation_triggered,
             'sandbox_retention_detected': bool(strategy.get('sandbox_retention_detected')),
             'consecutive_toy_runs': int(strategy.get('consecutive_toy_runs') or 0),
+            'effective_toy_streak': int(strategy.get('effective_toy_streak') or strategy.get('consecutive_toy_runs') or 0),
+            'job_history_runs': int(strategy.get('job_history_runs') or 0),
+            'unlogged_job_runs': int(strategy.get('unlogged_job_runs') or 0),
+            'model_scale_graduation_triggered': model_scale_graduation_triggered,
+            'small_model_retention_detected': bool(strategy.get('small_model_retention_detected')),
+            'consecutive_small_model_runs': int(strategy.get('consecutive_small_model_runs') or 0),
+            'observed_models_b': strategy.get('observed_models_b') or [],
+            'charter_feasible_models_b': strategy.get('charter_feasible_models_b') or [],
+            'diagnostic_churn_triggered': diagnostic_churn_triggered,
+            'diagnostic_churn_detected': bool(strategy.get('diagnostic_churn_detected')),
+            'consecutive_diagnostic_runs': int(strategy.get('consecutive_diagnostic_runs') or 0),
+            'distinct_metric_scopes_count': int(strategy.get('distinct_metric_scopes_count') or 0),
             'tier_counts': strategy.get('tier_counts', {}),
             'duplicate_warnings_count': len(strategy.get('duplicate_warnings') or []),
             'unreadable_result_warnings_count': len(strategy.get('unreadable_result_warnings') or []),
@@ -771,7 +814,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_auto_escalated': auto_escalated,
             'macro_review_advisory': macro_review_advisory,
             'sandbox_graduation_triggered': sandbox_graduation_triggered,
-            'sandbox_gate_toy_count': int((strategy or {}).get('consecutive_toy_runs') or 0),
+            'sandbox_gate_toy_count': max(
+                int((strategy or {}).get('consecutive_toy_runs') or 0),
+                int((strategy or {}).get('effective_toy_streak') or 0),
+            ),
+            'model_scale_graduation_triggered': model_scale_graduation_triggered,
+            'small_model_gate_count': int((strategy or {}).get('consecutive_small_model_runs') or 0),
+            'diagnostic_churn_triggered': diagnostic_churn_triggered,
+            'diagnostic_gate_count': int((strategy or {}).get('consecutive_diagnostic_runs') or 0),
             'literature_inspiration_surfaced': literature_trigger,
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
@@ -861,6 +911,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         retracted = strategy.get('retracted_ids') or []
         if retracted:
             parts.append('RETRACTION SYNC NOTICE: The following runs are marked retracted/invalidated in the ledger and must NOT be cited as settled mechanism negatives: %s' % ', '.join(retracted))
+        if int(strategy.get('unlogged_job_runs') or 0) >= 3 or (
+            strategy.get('completed_experiments', 0) == 0 and int(strategy.get('job_history_runs') or 0) >= 3
+        ):
+            parts.append(
+                'UNLOGGED JOB TELEMETRY WARNING (unlogged_jobs=%d, succeeded_jobs=%d, formal_completed=%d): '
+                'Recent completed GPU runs were NOT logged to logs/experiments.jsonl. '
+                'Log structured results (exp_id, family_id, intervention_tier, model, eval_contract, metrics) '
+                'to logs/experiments.jsonl before launching the next job.' % (
+                    int(strategy.get('unlogged_job_runs') or 0),
+                    int(strategy.get('job_history_runs') or 0),
+                    int(strategy.get('completed_experiments') or 0),
+                )
+            )
         if sandbox_graduation_triggered:
             recent_toy = ', '.join((strategy.get('toy_reasons_recent') or [])[-4:]) or 'see strategy ledger'
             parts.append(
@@ -872,6 +935,37 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     strategy.get('max_consecutive_toy_runs', 6),
                     (strategy.get('fidelity_counts') or {}).get('real_or_standard', 0),
                     recent_toy,
+                    str(deferred_objective or '')[:300],
+                )
+            )
+        elif model_scale_graduation_triggered:
+            recent_sm = ', '.join((strategy.get('small_model_reasons_recent') or [])[-4:]) or 'see strategy ledger'
+            parts.append(
+                'MODEL SCALE GRADUATION GATE TRIGGERED (consecutive_small_model_runs=%d/%d, observed_B=%s, charter_feasible_B=%s, recent=%s): '
+                'Tactical next_task deferred (%s). '
+                'Larger charter target models fit available VRAM; stop launching sub-%.4gB proxy runs and promote '
+                'to the charter target-scale model (>=%.4gB/4B/7B+) under the agreed benchmark contract.' % (
+                    strategy.get('consecutive_small_model_runs', 0),
+                    strategy.get('max_small_model_runs', 5),
+                    strategy.get('observed_models_b') or [],
+                    strategy.get('charter_feasible_models_b') or [],
+                    recent_sm,
+                    str(deferred_objective or '')[:300],
+                    float(strategy.get('min_target_model_b') or 2.0),
+                    float(strategy.get('min_target_model_b') or 2.0),
+                )
+            )
+        elif diagnostic_churn_triggered:
+            recent_dg = ', '.join((strategy.get('diagnostic_reasons_recent') or [])[-4:]) or 'see strategy ledger'
+            parts.append(
+                'DIAGNOSTIC CHURN GATE TRIGGERED (consecutive_diagnostic_runs=%d/%d, metric_scopes=%d, recent=%s): '
+                'Tactical next_task deferred (%s). '
+                'Stop running standalone diagnostic, factorial, probe, sensitivity, or smoke jobs; '
+                'promote to one falsifiable substantive T2/T3 intervention or controlled full-benchmark run on the locked primary metric.' % (
+                    strategy.get('consecutive_diagnostic_runs', 0),
+                    strategy.get('max_consecutive_diagnostic_runs', 8),
+                    int(strategy.get('distinct_metric_scopes_count') or 0),
+                    recent_dg,
                     str(deferred_objective or '')[:300],
                 )
             )
@@ -888,7 +982,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         elif macro_review_harvest_gate:
             extra_sbx = ''
             if strategy.get('sandbox_graduation_armed'):
-                extra_sbx = ' Use those results to select a test under the target conditions in the charter.'
+                extra_sbx += ' Use those results to select a test under the target conditions in the charter.'
+            if strategy.get('model_scale_graduation_armed'):
+                extra_sbx += ' Promote next runs to charter target-scale models instead of sub-2B proxies.'
+            if strategy.get('diagnostic_churn_armed'):
+                extra_sbx += ' Stop launching further diagnostic probes and lock the primary benchmark intervention.'
             parts.append(
                 'MACRO REVIEW HARVEST GATE (streak_since_last_review=%d/%d, total_streak=%d): '
                 'First harvest and log the delivered job receipts into the experiment ledger. '
@@ -921,6 +1019,25 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'Logging >=2 more toy/synthetic/micro-scale runs will re-trigger the hard gate.' % (
                     strategy.get('consecutive_toy_runs', 0),
                     strategy.get('max_consecutive_toy_runs', 6),
+                )
+            )
+        if strategy.get('small_model_retention_detected') and not model_scale_graduation_triggered:
+            parts.append(
+                'MODEL SCALE GRADUATION IN PROGRESS (consecutive_small_model_runs=%d/%d, charter_feasible_B=%s): '
+                'Move directly to >=%.4gB charter target models. Logging >=2 more sub-threshold runs will re-trigger the hard gate.' % (
+                    strategy.get('consecutive_small_model_runs', 0),
+                    strategy.get('max_small_model_runs', 5),
+                    strategy.get('charter_feasible_models_b') or [],
+                    float(strategy.get('min_target_model_b') or 2.0),
+                )
+            )
+        if strategy.get('diagnostic_churn_detected') and not diagnostic_churn_triggered:
+            parts.append(
+                'DIAGNOSTIC CHURN MITIGATION IN PROGRESS (consecutive_diagnostic_runs=%d/%d): '
+                'Synthesize findings into a substantive T2/T3 intervention on the locked primary benchmark. '
+                'Logging >=2 more diagnostic runs will re-trigger the hard gate.' % (
+                    strategy.get('consecutive_diagnostic_runs', 0),
+                    strategy.get('max_consecutive_diagnostic_runs', 8),
                 )
             )
         sat_explore = strategy.get('saturated_explore_families') or []
@@ -1178,6 +1295,10 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                         plan.get('macro_review_exp_count'),
                         sandbox_gate_fired=bool(plan.get('sandbox_graduation_triggered')),
                         toy_count=plan.get('sandbox_gate_toy_count'),
+                        model_scale_gate_fired=bool(plan.get('model_scale_graduation_triggered')),
+                        small_model_count=plan.get('small_model_gate_count'),
+                        diagnostic_gate_fired=bool(plan.get('diagnostic_churn_triggered')),
+                        diagnostic_count=plan.get('diagnostic_gate_count'),
                     )
                 except Exception:
                     pass

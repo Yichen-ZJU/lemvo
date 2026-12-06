@@ -553,5 +553,405 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertTrue(plan2['macro_review_triggered'])
         self.assertIn('OUTER_MACRO_REVIEW', (td2 / 'out.md').read_text(encoding='utf-8'))
 
+    def test_multi_turn_advisory_then_auto_escalates_via_cumulative_streak(self):
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'macro_review_threshold': 3, 'macro_review_mode': 'advisory', 'noise_band': 0.05}),
+            encoding='utf-8',
+        )
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve grounding\nprep:\n  next_min_probe: tweak lambda\n',
+            encoding='utf-8',
+        )
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'base_0', 'family_id': 'sft', 'intervention_tier': 'T0', 'metric': 0.50, 'outcome': 'baseline'},
+            {'exp_id': 'sft_t1_1', 'family_id': 'sft', 'intervention_tier': 'T1', 'metric': 0.50, 'outcome': 'NULL'},
+            {'exp_id': 'sft_t1_2', 'family_id': 'sft', 'intervention_tier': 'T1', 'metric': 0.50, 'outcome': 'NULL'},
+            {'exp_id': 'sft_t1_3', 'family_id': 'sft', 'intervention_tier': 'T1', 'metric': 0.50, 'outcome': 'NULL'},
+            {'exp_id': 'sft_t1_4', 'family_id': 'sft', 'intervention_tier': 'T1', 'metric': 0.50, 'outcome': 'NULL'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text(
+            '\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8'
+        )
+        td1 = Path('turns/t_esc_1')
+        td1.mkdir(parents=True)
+        plan1 = work.prepare(td1, 'inp.md', td1 / 'out.md', 'claude')
+        self.assertTrue(plan1['macro_review_advisory'])
+        self.assertFalse(plan1['macro_review_auto_escalated'])
+        self.assertFalse(plan1['macro_review_triggered'])
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td1, 'completed', 'First advisory handled')
+        work.settle(td1, 0)
+
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            for i in range(5, 9):
+                fh.write(json.dumps({
+                    'exp_id': 'sft_t1_%d' % i, 'family_id': 'sft',
+                    'intervention_tier': 'T1', 'metric': 0.50, 'outcome': 'NULL',
+                }) + '\n')
+
+        td2 = Path('turns/t_esc_2')
+        td2.mkdir(parents=True)
+        plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'claude')
+        self.assertTrue(plan2['macro_review_auto_escalated'])
+        self.assertTrue(plan2['macro_review_triggered'])
+        self.assertEqual(plan2['session_action'], 'fresh')
+        self.assertEqual(work.load(td2 / 'work-unit.json')['kind'], 'macro_review')
+        self.assertIn('OUTER_MACRO_REVIEW', (td2 / 'out.md').read_text(encoding='utf-8'))
+
+    def test_sandbox_graduation_gate_and_real_benchmark_reset_and_opt_out(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve real VLM benchmarks\nprep:\n  next_min_probe: continue dev24 tuning\n',
+            encoding='utf-8',
+        )
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, str(STRATEGY_PATH), 'portfolio-set', '--root', str(self.root),
+             '--slot', 'explore', '--family', 'opd', '--tier', 'T2',
+             '--incubation-budget', '3', '--hypothesis', 'OPD synthetic probe'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+        )
+        toy_rows = [
+            {'exp_id': 'grid8-program-readout-cv', 'family_id': 'grid_fam', 'intervention_tier': 'T2', 'metric': 0.92, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-red-circle-v1', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'train_limit': 24, 'updates': 6}, 'intervention_tier': 'T2', 'metric': 0.70, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-red-circle-v2', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'train_limit': 24, 'updates': 6}, 'intervention_tier': 'T2', 'metric': 0.71, 'outcome': 'KEEP'},
+            {'exp_id': 'opd-cached-spatial-readout-v3', 'family_id': 'opd', 'intervention_tier': 'T2', 'metric': 0.72, 'outcome': 'NULL'},
+            {'exp_id': 'opd-dev24-v4', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'config': {'n_eval': 24, 'max_steps': 6}, 'intervention_tier': 'T2', 'metric': 0.73, 'outcome': 'NULL'},
+            {'exp_id': 'opd-frozen-v5', 'family_id': 'opd', 'config': {'kind': 'frozen_probe', 'n': 32}, 'intervention_tier': 'T2', 'metric': 0.74, 'outcome': 'NULL'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text(
+            '\n'.join(json.dumps(r) for r in toy_rows) + '\n', encoding='utf-8'
+        )
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['consecutive_toy_runs'], 6)
+        self.assertTrue(snap['sandbox_retention_detected'])
+        self.assertTrue(snap['sandbox_graduation_armed'])
+        self.assertIn('opd', snap['saturated_explore_families'])
+        audits = {w['exp_id']: w['audited_tier'] for w in snap['tier_audit_warnings']}
+        self.assertEqual(audits.get('grid8-program-readout-cv'), 'T1')
+        self.assertEqual(audits.get('opd-frozen-v5'), 'T1')
+        ledger = strategy.render_ledger_text(snap)
+        self.assertIn('SATURATED_EXPLORE_SLOT', ledger)
+        self.assertIn('Fidelity & scale audit', ledger)
+
+        td1 = Path('turns/t_sbx_1')
+        td1.mkdir(parents=True)
+        plan1 = work.prepare(td1, 'inp.md', td1 / 'out.md', 'codex')
+        self.assertTrue(plan1['sandbox_graduation_triggered'])
+        self.assertTrue(plan1['macro_review_triggered'])
+        self.assertEqual(plan1['session_action'], 'fresh')
+        self.assertEqual(plan1['reason'], 'sandbox-graduation-gate')
+        prompt1 = (td1 / 'out.md').read_text(encoding='utf-8')
+        self.assertIn('SANDBOX GRADUATION & REAL-BENCHMARK GATE TRIGGERED', prompt1)
+        self.assertIn('PORTFOLIO SLOT WARNING', prompt1)
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td1, 'partial', 'Preparing MMStar real GPU run')
+        work.settle(td1, 0)
+
+        # Next turn with 0 new runs gets 1-turn breathing room without re-firing hard gate
+        snap_wait = strategy.analyze(self.root)
+        self.assertTrue(snap_wait['sandbox_retention_detected'])
+        self.assertFalse(snap_wait['sandbox_graduation_armed'])
+        td2 = Path('turns/t_sbx_2')
+        td2.mkdir(parents=True)
+        plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
+        self.assertFalse(plan2['sandbox_graduation_triggered'])
+        self.assertIn('SANDBOX GRADUATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+
+        # Logging >=2 more toy runs immediately re-arms the hard gate
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({'exp_id': 'opd-dev24-v6', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'intervention_tier': 'T1', 'metric': 0.74, 'outcome': 'NULL'}) + '\n')
+            fh.write(json.dumps({'exp_id': 'opd-dev24-v7', 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'intervention_tier': 'T1', 'metric': 0.74, 'outcome': 'NULL'}) + '\n')
+        snap_refire = strategy.analyze(self.root)
+        self.assertEqual(snap_refire['consecutive_toy_runs'], 8)
+        self.assertTrue(snap_refire['sandbox_graduation_armed'])
+
+        # Completing 1 real-scale benchmark run resets consecutive_toy_runs even if detail prose mentions prior toy work
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'exp_id': 'qwen35-opd-mmstar-val', 'family_id': 'real_opd',
+                'split': 'mmstar_val', 'eval_contract': 'mmstar_fixed_v1',
+                'config': {'n_eval': 500, 'max_steps': 200},
+                'intervention_tier': 'T2', 'metric': 0.61, 'outcome': 'KEEP',
+                'detail': 'Graduated from synthetic grid8/red-circle toy probes to full MMStar',
+            }) + '\n')
+        snap_real = strategy.analyze(self.root)
+        self.assertEqual(snap_real['consecutive_toy_runs'], 0)
+        self.assertFalse(snap_real['sandbox_retention_detected'])
+        self.assertFalse(snap_real['sandbox_graduation_armed'])
+
+        # Explicit allow_synthetic_campaign opt-out suppresses sandbox graduation gate
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            for k in range(6):
+                fh.write(json.dumps({'exp_id': 'synth_allowed_%d' % k, 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'intervention_tier': 'T1', 'metric': 0.75, 'outcome': 'NULL'}) + '\n')
+        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'allow_synthetic_campaign': True}), encoding='utf-8')
+        snap_opt = strategy.analyze(self.root)
+        self.assertEqual(snap_opt['consecutive_toy_runs'], 6)
+        self.assertFalse(snap_opt['sandbox_graduation_armed'])
+
+    def test_tier_audit_folds_baseline_controls_frozen_probes_and_post_saturation_churn(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'base_0', 'family_id': 'baseline', 'intervention_tier': 'T0', 'metric': 0.50, 'outcome': 'BASELINE'},
+            {'exp_id': 'ctrl_1', 'family_id': 'fam_ctrl', 'intervention_tier': 'T2', 'metric': 0.50, 'outcome': 'BASELINE_CONTROL'},
+            {'exp_id': 'fold_mem_2', 'family_id': 'fam_ctrl', 'intervention_tier': 'T2', 'metric': 0.50, 'outcome': 'EXPLORATORY_TRAIN_FOLD_MEMBER'},
+            {'exp_id': 'prog-transfer-fold3', 'family_id': 'fam_ctrl', 'intervention_tier': 'T2', 'metric': 0.50, 'outcome': 'KEEP'},
+            {'exp_id': 'probe_frozen', 'family_id': 'fam_probe', 'intervention_tier': 'T2', 'config': {'kind': 'frozen_probe'}, 'metric': 0.51, 'outcome': 'KEEP'},
+            {'exp_id': 'cached-spatial-readout-v2', 'family_id': 'fam_probe', 'intervention_tier': 'T2', 'metric': 0.51, 'outcome': 'KEEP'},
+        ]
+        for i in range(1, 10):
+            rows.append({
+                'exp_id': 'fx_new_mechanism_%d' % i, 'family_id': 'fam_x',
+                'intervention_tier': 'T2', 'metric': 0.49, 'outcome': 'NULL',
+            })
+        rows.append({
+            'exp_id': 'fx_new_mechanism_10_bt', 'family_id': 'fam_x',
+            'intervention_tier': 'T2', 'metric': 0.75, 'paired_ci': [0.20, 0.30], 'outcome': 'KEEP',
+        })
+        (self.root / 'logs/experiments.jsonl').write_text(
+            '\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8'
+        )
+        snap = strategy.analyze(self.root)
+        audits = {w['exp_id']: (w['audited_tier'], w.get('reason')) for w in snap['tier_audit_warnings']}
+        self.assertEqual(audits['ctrl_1'][0], 'T0')
+        self.assertEqual(audits['fold_mem_2'][0], 'T0')
+        self.assertEqual(audits['prog-transfer-fold3'][0], 'T0')
+        self.assertEqual(audits['probe_frozen'][0], 'T1')
+        self.assertEqual(audits['cached-spatial-readout-v2'][0], 'T1')
+        self.assertEqual(audits['fx_new_mechanism_8'], ('T1', 'same_family_post_saturation_churn'))
+        self.assertEqual(audits['fx_new_mechanism_9'], ('T1', 'same_family_post_saturation_churn'))
+        self.assertNotIn('fx_new_mechanism_7', audits)
+        self.assertNotIn('fx_new_mechanism_10_bt', audits)
+        self.assertEqual(snap['families']['fam_x']['breakthroughs'], 1)
+
+        # Verify results.tsv mirror row referencing long jsonl exp_id in description is deduplicated
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'exp_id': 'validation-v7-token-s20261204-20261204-01',
+                'family_id': 'fam_x', 'intervention_tier': 'T0',
+                'metric': 0.75, 'recorded_utc': '2026-12-04T08:00:00Z', 'outcome': 'KEEP',
+            }) + '\n')
+        (self.root / 'results.tsv').write_text(
+            'iteration\ttimestamp\tcommit\tmetric\tdelta\tguard\tstatus\tmove\tdescription\n'
+            '11\t2026-12-04T08:00:00Z\tabc\t0.75\t0\tok\tKEEP\tbaseline\t[T0] [family=fam_x] validation-v7-token-s20261204-20261204-01 mirror\n',
+            encoding='utf-8',
+        )
+        snap_dedup = strategy.analyze(self.root)
+        self.assertEqual(snap_dedup['completed_experiments'], snap['completed_experiments'] + 1)
+
+    def test_hex_safe_model_size_extraction(self):
+        self.assertEqual(strategy._extract_model_sizes_b('f5d60fb_smoke_dead08b_a10b_c7b'), [])
+        self.assertEqual(strategy._extract_model_sizes_b('build-09b3f1a-eval'), [])
+        self.assertEqual(strategy._extract_model_sizes_b('Qwen3.5-0.8B'), [0.8])
+        self.assertEqual(strategy._extract_model_sizes_b('Qwen2.5-VL-7B-Instruct'), [7.0])
+        self.assertEqual(
+            strategy._extract_model_sizes_b('student=qwen35-08b teacher=qwen3.5-4b'),
+            [0.8, 4.0],
+        )
+
+    def test_job_history_fallback_and_model_scale_graduation_gate(self):
+        Path('CHARTER.md').write_text(
+            '# Charter\n'
+            'Hardware: 1x RTX A5000 (24 GB VRAM)\n'
+            'Models: /data1/models/Qwen/Qwen3.5-0.8B, /data1/models/Qwen/Qwen3.5-2B, '
+            '/data1/models/Qwen/Qwen3.5-4B, /data1/models/Qwen/Qwen3.5-9B\n',
+            encoding='utf-8',
+        )
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Reduce MLLM hallucination\n'
+            'prep:\n  next_min_probe: Run another 0.8B proxy variant\n',
+            encoding='utf-8',
+        )
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        results_dir = self.root / 'experiments'
+        results_dir.mkdir(parents=True, exist_ok=True)
+        jobs = []
+        for i in range(1, 6):
+            res_rel = 'experiments/j%d.json' % i
+            (self.root / res_rel).write_text(
+                json.dumps({'model': '/data1/models/Qwen/Qwen3.5-0.8B', 'split': 'mmhal_val', 'n': 200}),
+                encoding='utf-8',
+            )
+            jobs.append({
+                'event': 'terminal', 'status': 'succeeded',
+                'run_id': 'run_08b_%d' % i, 'name': 'proxy-qwen08b-%d' % i,
+                'result_file': res_rel,
+            })
+        (self.root / '.lemvo-jobs-history.jsonl').write_text(
+            '\n'.join(json.dumps(j) for j in jobs) + '\n', encoding='utf-8'
+        )
+
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['completed_experiments'], 0)
+        self.assertEqual(snap['job_history_runs'], 5)
+        self.assertEqual(snap['unlogged_job_runs'], 5)
+        self.assertEqual(snap['telemetry_source'], 'job_history')
+        self.assertEqual(snap['consecutive_small_model_runs'], 5)
+        self.assertEqual(snap['charter_feasible_models_b'], [0.8, 2.0, 4.0, 9.0])
+        self.assertTrue(snap['small_model_retention_detected'])
+        self.assertTrue(snap['model_scale_graduation_armed'])
+        ledger = strategy.render_ledger_text(snap)
+        self.assertIn('UNLOGGED JOB TELEMETRY WARNING', ledger)
+        self.assertIn('Model scale audit', ledger)
+
+        td1 = Path('turns/t_ms_1')
+        td1.mkdir(parents=True)
+        plan1 = work.prepare(td1, 'inp.md', td1 / 'out.md', 'codex')
+        self.assertTrue(plan1['model_scale_graduation_triggered'])
+        self.assertTrue(plan1['macro_review_triggered'])
+        self.assertEqual(plan1['reason'], 'model-scale-graduation-gate')
+        prompt1 = (td1 / 'out.md').read_text(encoding='utf-8')
+        self.assertIn('MODEL SCALE GRADUATION GATE TRIGGERED', prompt1)
+        self.assertIn('UNLOGGED JOB TELEMETRY WARNING', prompt1)
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td1, 'partial', 'Preparing Qwen3.5-4B run')
+        work.settle(td1, 0)
+
+        # 1-turn cooldown breathing room
+        td2 = Path('turns/t_ms_2')
+        td2.mkdir(parents=True)
+        plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
+        self.assertFalse(plan2['model_scale_graduation_triggered'])
+        self.assertIn('MODEL SCALE GRADUATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+
+        # Adding 2 more 0.8B runs re-arms
+        with (self.root / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as fh:
+            for k in (6, 7):
+                fh.write(json.dumps({
+                    'event': 'terminal', 'status': 'succeeded',
+                    'run_id': 'run_08b_%d' % k, 'model': 'Qwen3.5-0.8B',
+                }) + '\n')
+        snap_refire = strategy.analyze(self.root)
+        self.assertEqual(snap_refire['consecutive_small_model_runs'], 7)
+        self.assertTrue(snap_refire['model_scale_graduation_armed'])
+
+        # Explicit allow_small_model_campaign opt-out suppresses model scale gate
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'allow_small_model_campaign': True}), encoding='utf-8'
+        )
+        snap_opt_small = strategy.analyze(self.root)
+        self.assertFalse(snap_opt_small['small_model_retention_detected'])
+        self.assertFalse(snap_opt_small['model_scale_graduation_armed'])
+        (self.root / '.lemvo-strategy-policy.json').unlink()
+
+        # OPD 3B + 7B jobs must NOT false-positive on small-model gate and reset prior streak
+        with (self.root / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'event': 'terminal', 'status': 'succeeded',
+                'run_id': 'opd_3b_7b_real',
+                'model': 'student=Qwen2.5-VL-3B teacher=Qwen2.5-VL-7B',
+            }) + '\n')
+        snap_opd = strategy.analyze(self.root)
+        self.assertEqual(snap_opd['consecutive_small_model_runs'], 0)
+        self.assertFalse(snap_opd['small_model_retention_detected'])
+        self.assertFalse(snap_opd['model_scale_graduation_armed'])
+
+    def test_micro_scale_key_string_evasion_and_interleaved_t0_retention(self):
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p1', 'config': {'scenes': 1}})[0], 'toy_or_micro')
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p2', 'config': {'scenes': '13 single-reviewer pass'}})[0], 'toy_or_micro')
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p3', 'config': {'pair_count': 5}})[0], 'toy_or_micro')
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p4', 'config': {'reviewed_targets': 33}})[0], 'toy_or_micro')
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p5', 'config': {'n_pairs': 42}})[0], 'toy_or_micro')
+        self.assertEqual(strategy.classify_fidelity({'exp_id': 'p6', 'metrics': {'conditions': '16-step OPD pilot'}})[0], 'toy_or_micro')
+
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'base_real', 'family_id': 'base', 'intervention_tier': 'T0', 'metric': 0.50, 'config': {'n_eval': 500}, 'outcome': 'baseline'},
+            {'exp_id': 'pt_1', 'family_id': 'pt', 'intervention_tier': 'T2', 'config': {'scenes': 1}, 'metric': 0.52, 'outcome': 'KEEP'},
+            {'exp_id': 'pt_2', 'family_id': 'pt', 'intervention_tier': 'T2', 'config': {'scenes': '13 single-reviewer pass'}, 'metric': 0.54, 'outcome': 'NULL'},
+            {'exp_id': 'pt_3', 'family_id': 'pt', 'intervention_tier': 'T2', 'config': {'pair_count': 5}, 'metric': 0.55, 'outcome': 'NULL'},
+            {'exp_id': 'pt_4', 'family_id': 'pt', 'intervention_tier': 'T2', 'config': {'reviewed_targets': 33}, 'metric': 0.56, 'outcome': 'NULL'},
+            {'exp_id': 't0_retention_eval', 'family_id': 'ret', 'intervention_tier': 'T0', 'metric': 0.50, 'outcome': 'unchanged'},
+            {'exp_id': 'pt_5', 'family_id': 'pt2', 'intervention_tier': 'T2', 'config': {'n_pairs': 42}, 'metric': 0.57, 'outcome': 'KEEP'},
+            {'exp_id': 'pt_6', 'family_id': 'pt3', 'intervention_tier': 'T2', 'metrics': {'conditions': '16-step micro pilot'}, 'metric': 0.58, 'outcome': 'KEEP'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['consecutive_toy_runs'], 2)
+        self.assertEqual(snap['effective_toy_streak'], 6)
+        self.assertTrue(snap['sandbox_retention_detected'])
+        self.assertTrue(snap['sandbox_graduation_armed'])
+        self.assertGreaterEqual(snap['incremental_streak'], 6)
+
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'exp_id': 'pt_full_t2', 'family_id': 'pt_full', 'intervention_tier': 'T2',
+                'config': {'n_eval': 600, 'max_steps': 250}, 'metric': 0.62, 'outcome': 'KEEP',
+            }) + '\n')
+        snap_clear = strategy.analyze(self.root)
+        self.assertEqual(snap_clear['effective_toy_streak'], 0)
+        self.assertFalse(snap_clear['sandbox_retention_detected'])
+
+    def test_diagnostic_churn_gate_and_metric_rotation_streak_preservation(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve reasoning accuracy\n'
+            'prep:\n  next_min_probe: Run wording sensitivity sweep 9\n',
+            encoding='utf-8',
+        )
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'base_main', 'family_id': 'main', 'intervention_tier': 'T0', 'eval_contract': 'main_v1', 'metric_name': 'acc', 'metric': 0.50, 'outcome': 'baseline'},
+        ]
+        for i in range(1, 9):
+            rows.append({
+                'exp_id': 'diag_factorial_probe_%d' % i,
+                'family_id': 'diag_fam_%d' % i,
+                'move': 'diagnose' if i <= 4 else 'follow',
+                'intervention_tier': 'T2',
+                'eval_contract': 'adhoc_scope_%d' % i,
+                'metric_name': 'probe_score_%d' % i,
+                'metric': 0.51 + 0.01 * i,
+                'outcome': 'KEEP',
+            })
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['consecutive_diagnostic_runs'], 8)
+        self.assertTrue(snap['diagnostic_churn_detected'])
+        self.assertTrue(snap['diagnostic_churn_armed'])
+        self.assertEqual(snap['incremental_streak'], 8)
+        self.assertGreaterEqual(snap['distinct_metric_scopes_count'], 8)
+
+        # Guard: LEMVO_MESSAGE_KIND=user suppresses gate trigger
+        os.environ['LEMVO_MESSAGE_KIND'] = 'user'
+        Path('u_diag.md').write_text('User instruction', encoding='utf-8')
+        os.environ['LEMVO_CURRENT_MESSAGE_PATH'] = 'u_diag.md'
+        td_u = Path('turns/t_dg_u')
+        td_u.mkdir(parents=True)
+        plan_u = work.prepare(td_u, 'u_diag.md', td_u / 'out.md', 'codex')
+        self.assertFalse(plan_u['diagnostic_churn_triggered'])
+        os.environ.pop('LEMVO_MESSAGE_KIND', None)
+        os.environ.pop('LEMVO_CURRENT_MESSAGE_PATH', None)
+
+        td1 = Path('turns/t_dg_1')
+        td1.mkdir(parents=True)
+        plan1 = work.prepare(td1, 'inp.md', td1 / 'out.md', 'codex')
+        self.assertTrue(plan1['diagnostic_churn_triggered'])
+        self.assertEqual(plan1['reason'], 'diagnostic-churn-gate')
+        self.assertIn('DIAGNOSTIC CHURN GATE TRIGGERED', (td1 / 'out.md').read_text(encoding='utf-8'))
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td1, 'partial', 'Switching to substantive T2 intervention')
+        work.settle(td1, 0)
+
+        td2 = Path('turns/t_dg_2')
+        td2.mkdir(parents=True)
+        plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
+        self.assertFalse(plan2['diagnostic_churn_triggered'])
+        self.assertIn('DIAGNOSTIC CHURN MITIGATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+
+        # Substantive non-diag T2 run resets diagnostic churn
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'exp_id': 'counterfactual_gen_full', 'family_id': 'cf',
+                'intervention_tier': 'T2', 'eval_contract': 'main_v1',
+                'metric_name': 'acc', 'metric': 0.56, 'paired_ci': [0.02, 0.10], 'outcome': 'KEEP',
+            }) + '\n')
+        snap_reset = strategy.analyze(self.root)
+        self.assertEqual(snap_reset['consecutive_diagnostic_runs'], 0)
+        self.assertFalse(snap_reset['diagnostic_churn_detected'])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

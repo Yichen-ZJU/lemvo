@@ -82,4 +82,10 @@ python3 <templates>/research-strategy.py log-experiment \
 
 先判断当前设置能否支持打算主张的结论。受控环境可直接研究一个机制。若主张涉及真实部署、跨域迁移或端到端行为，就在保留这些条件的设置中取得证据。比较时保持同一估计对象和口径。转向新的问题可另建比较并保留原记录。
 
-运行时 `classify_fidelity()` 根据可见元数据标记 `toy_or_micro` 或 `real_or_standard`。连续微型记录达到 `max_consecutive_toy_runs`（默认 `6`）时，`work-unit.py` 可派发 `SANDBOX_GRADUATION_GATE`。未取得对应进展且又出现 `>= 2` 条微型记录时可再次派发。分类仅反映运行特征，不能证明研究主张。以合成条件本身为目标的课题可按原有 `allow_synthetic_campaign` 配置运行。
+运行时 `classify_fidelity()` 根据可见元数据（含 `scenes`、`pairs`、`reviewed_targets`、`n_pairs`、`max_steps`/`updates <= 20` 及 `pilot12`/`16-step` 等标记）区分 `toy_or_micro` 与 `real_or_standard`。`effective_toy_streak` 滑动窗口追踪连续微缩运行（穿插单次 `T0` 保留性评测或诊断不再洗白微缩滞留；仅当完成非微缩且非诊断的 `T2`/`T3` 实验或连续两次真实常规非 `T0` 实验时清零）。达到 `max_consecutive_toy_runs`（默认 `6`）时，`work-unit.py` 派发 `SANDBOX_GRADUATION_GATE`，未毕业又新增 `>= 2` 次微缩运行则再次强制介入；以合成条件本身为目标的课题可设 `allow_synthetic_campaign: true`。
+
+## 8. 模型规模升级门、反诊断空转门与未记账作业兜底（v3.0.7）
+
+- **结构化台账必填**：每次 GPU/训练实验完成后，必须在同轮写入 `logs/experiments.jsonl`（含 `exp_id`、`family_id`、`intervention_tier`、`model`、`eval_contract`、`split` 与实测数值指标）。若 `completed_experiments == 0` 而 `.lemvo-jobs-history.jsonl` 已有 `>= 3` 条已成功作业，运行时自动从作业历史与轻量结果 JSON 回填规模、保真度与诊断遥测并注入 `UNLOGGED JOB TELEMETRY WARNING`，防止“不写台账即绕过策略门”。
+- **模型规模升级门（`MODEL_SCALE_GRADUATION_GATE`）**：`analyze()` 从配置/实验名与 `CHARTER.md` 显存预算解析参数量（忽略 git hex 哈希）。当 `CHARTER.md` 声明了显存可容纳的 `>= target_min_model_b`（默认 `2.0B`）模型，且连续 `< 2.0B` 代理实验达到 `max_small_model_runs`（默认 `5`）时，触发 `MODEL_SCALE_GRADUATION_GATE` 强制升级至目标规模模型（`allow_small_model_campaign: true` 可针对确属超小模型课题豁免）。
+- **反无限诊断空转与指标轮换闭环（`DIAGNOSTIC_CHURN_GATE`）**：`move: diagnose`、`T0` 微缩探针以及含 `diag`/`factorial`/`audit`/`smoke`/`probe`/`retention`/`wording`/`sensitivity`/`margin_dist` 的已完成运行计入 `consecutive_diagnostic_runs`。达到 `max_consecutive_diagnostic_runs`（默认 `8`）时触发 `DIAGNOSTIC_CHURN_GATE`，要求将已有证据收敛为一项可证伪的 `T2`/`T3` 实质方法改动并锁定主基准；同时，微缩实验、诊断实验及轮换新指标作用域不再因 `cur_anchor is None` 或标为 `T2` 而清零 `incremental_streak`。
