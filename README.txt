@@ -38,8 +38,8 @@ Research narrative
   Guided and unattended modes share project state; lemvo-run.sh supplies resident
   cross-turn execution for both CLIs. Installation does not start a controller.
 
-Repository snapshot checked 2026-10-14
-  Unified repository commit: 9f2a5e0d639feeff1820677936630f401c299603
+Repository snapshot checked 2026-12-06
+  Unified repository commit: 9250b306214e7d160321ecf620751ca04a226c20
   Claude: 114 skills under claude/skills.
   Codex: 114 skills under codex/skills.
   Shared names: 114.
