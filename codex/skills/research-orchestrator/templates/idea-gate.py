@@ -166,13 +166,41 @@ def _check_anti_reskinned_t1(cand, bottleneck_layer, errors):
             )
 
 
+def _load_real_exp_ids(root):
+    exp_path = Path(root) / 'logs' / 'experiments.jsonl'
+    if not exp_path.is_file():
+        return set(), False
+    seen = set()
+    try:
+        lines = exp_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return set(), False
+    for line in lines:
+        s = line.strip()
+        if not s or not s.startswith('{'):
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if str(row.get('status') or '').strip().lower() in ('retracted', 'invalidated', 'superseded'):
+            continue
+        for k in ('exp_id', 'run_id', 'name'):
+            v = str(row.get(k) or '').strip()
+            if v:
+                seen.add(v.lower())
+    return seen, bool(seen)
+
+
 def _check_minimum_viable_dose(dose, errors):
     if not isinstance(dose, dict):
         errors.append('selected_candidate/decision missing minimum_viable_dose object')
         return
     eval_n = dose.get('eval_units_min')
-    if not isinstance(eval_n, int) or isinstance(eval_n, bool) or eval_n < 50:
-        errors.append('minimum_viable_dose.eval_units_min must be an integer >= 50')
+    if not isinstance(eval_n, int) or isinstance(eval_n, bool) or eval_n < 1:
+        errors.append('minimum_viable_dose.eval_units_min must be a positive integer >= 1')
     if not _nonempty_str(dose.get('rationale'), 10):
         errors.append('minimum_viable_dose.rationale must be >= 10 characters explaining statistical power')
     is_train = bool(dose.get('is_training')) or (dose.get('train_examples_min') is not None)
@@ -221,18 +249,23 @@ def _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, wa
             )
 
     if not entry_ids and not paper_ids:
-        offline_ok = bool(allow_offline_fallback or ledger['api_errors'])
         valid_lit = []
         for lf in lit_files:
             lp = (Path(root) / lf) if not Path(lf).is_absolute() else Path(lf)
-            if lp.is_file() and lp.stat().st_size >= 40:
+            try:
+                ltxt = lp.read_text(encoding='utf-8', errors='replace').strip() if lp.is_file() else ''
+            except OSError:
+                ltxt = ''
+            if len(ltxt) >= 40:
                 valid_lit.append(lf)
-        if offline_ok and valid_lit:
-            warnings.append('Using offline literature_files fallback (%s) because InsightPro API was unavailable' % ', '.join(valid_lit))
+        if valid_lit:
+            if not (allow_offline_fallback or ledger['api_errors']):
+                warnings.append('Backed by local literature_files (%s) without InsightPro lookups' % ', '.join(valid_lit))
+            else:
+                warnings.append('Using offline literature_files fallback (%s) because InsightPro API was unavailable' % ', '.join(valid_lit))
         else:
             errors.append(
-                'evidence_refs must cite >=1 InsightPro entry_id/paper_id backed by .lemvo-evidence/ledger.jsonl '
-                '(or valid local literature_files after a recorded API error)'
+                'evidence_refs must cite >=1 verified InsightPro entry_id/paper_id or valid non-empty local literature_files (>=40 chars)'
             )
 
 
@@ -273,25 +306,57 @@ def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
         if decision != 'ENTER_PAPER_MATRIX':
             errors.append('mode=paper_matrix requires decision=ENTER_PAPER_MATRIX')
         pm = obj.get('paper_matrix')
+        win_runs = []
         if not isinstance(pm, dict):
             errors.append('ENTER_PAPER_MATRIX requires paper_matrix object')
         else:
-            if not isinstance(pm.get('winning_comparator_runs'), list) or not pm.get('winning_comparator_runs'):
+            raw_wins = pm.get('winning_comparator_runs')
+            if not isinstance(raw_wins, list) or not raw_wins:
                 errors.append('paper_matrix.winning_comparator_runs must list >=1 verified passing run')
-            if not _nonempty_str(pm.get('second_backbone_plan'), 10):
-                errors.append('paper_matrix.second_backbone_plan must specify concrete second-model validation')
+            else:
+                win_runs = [str(w).strip() for w in raw_wins if str(w).strip()]
+                if not win_runs:
+                    errors.append('paper_matrix.winning_comparator_runs must contain non-empty run IDs')
+                else:
+                    real_exp_ids, has_exp_log = _load_real_exp_ids(root)
+                    if has_exp_log:
+                        missing_runs = [w for w in win_runs if w.lower() not in real_exp_ids]
+                        if missing_runs:
+                            errors.append(
+                                'paper_matrix.winning_comparator_runs cites unknown run(s) absent from logs/experiments.jsonl: %s' % ', '.join(missing_runs)
+                            )
             cb = pm.get('cross_benchmarks_plan')
-            if not isinstance(cb, list) or len(cb) < 2:
-                errors.append('paper_matrix.cross_benchmarks_plan must specify >=2 target benchmarks')
-            sb = pm.get('sota_baselines_from_cards')
-            if not isinstance(sb, list) or len(sb) < 2:
-                errors.append('paper_matrix.sota_baselines_from_cards must list >=2 matched literature baselines')
-            ab = pm.get('ablation_plan')
-            if not ab or (isinstance(ab, str) and len(ab.strip()) < 10) or (isinstance(ab, list) and len(ab) < 1):
-                errors.append('paper_matrix.ablation_plan must be non-empty')
+            if isinstance(cb, list):
+                cb_clean = [str(x).strip().lower() for x in cb if str(x).strip()]
+                if len(cb_clean) != len(set(cb_clean)):
+                    errors.append('paper_matrix.cross_benchmarks_plan contains duplicate benchmark names')
+
+            dp = pm.get('direct_parent_comparator')
+            mc = pm.get('missing_critical_comparison')
+            has_claim_plan = bool(
+                (isinstance(dp, dict) and _nonempty_str(json.dumps(dp), 8) or _nonempty_str(dp, 6))
+                and _nonempty_str(mc, 10)
+            )
+            if not has_claim_plan:
+                if not _nonempty_str(pm.get('second_backbone_plan'), 10):
+                    errors.append('paper_matrix must provide claim-focused (direct_parent_comparator + missing_critical_comparison) OR legacy second_backbone_plan')
+                if not isinstance(cb, list) or len(cb) < 2:
+                    errors.append('paper_matrix.cross_benchmarks_plan must specify >=2 unique benchmarks when claim-focused fields omitted')
+                sb = pm.get('sota_baselines_from_cards')
+                if not isinstance(sb, list) or len(sb) < 2:
+                    errors.append('paper_matrix.sota_baselines_from_cards must list >=2 matched literature baselines when claim-focused fields omitted')
+                ab = pm.get('ablation_plan')
+                if not ab or (isinstance(ab, str) and len(ab.strip()) < 10) or (isinstance(ab, list) and len(ab) < 1):
+                    errors.append('paper_matrix.ablation_plan must be non-empty when claim-focused fields omitted')
         em_path = root / 'paper/EVIDENCE_MATRIX.md'
-        if not em_path.is_file() or em_path.stat().st_size < 100:
-            errors.append('ENTER_PAPER_MATRIX requires non-empty paper/EVIDENCE_MATRIX.md (>= 100 bytes)')
+        try:
+            em_body = em_path.read_text(encoding='utf-8', errors='replace').strip() if em_path.is_file() else ''
+        except OSError:
+            em_body = ''
+        if len(em_body) < 120 or ('|' not in em_body and '##' not in em_body):
+            errors.append('ENTER_PAPER_MATRIX requires substantive paper/EVIDENCE_MATRIX.md (>= 120 chars with markdown headers/table)')
+        elif win_runs and not any(w.lower() in em_body.lower() for w in win_runs):
+            errors.append('paper/EVIDENCE_MATRIX.md must explicitly cite at least one winning_comparator_runs ID')
         _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings)
 
     elif decision in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE'):

@@ -213,7 +213,22 @@ _CANDIDATE_SCRIPT_RE = re.compile(
     re.I,
 )
 _LOWER_BETTER_SEC_RE = re.compile(
-    r'(?:chair|halluc|err(?:or)?|loss|latency|sec(?:onds)?|ms|cap(?:s|_rate)?|fpr|token|fwd|ppl|perplex)',
+    r'(?:chair|halluc|err(?:or)?|loss|latency|sec(?:onds)?|ms|cap(?:s|_rate)?|fpr|token|fwd|ppl|perplex|wall)',
+    re.I,
+)
+_COST_TIME_KEY_RE = re.compile(
+    r'(?:latency|sec(?:onds)?|ms|fwd|forwards|token|wall|p99|time)',
+    re.I,
+)
+_COST_ENDPOINT_SCAN_RE = re.compile(
+    r'(?:^|[._-])(?:latency(?:_ms|_s)?|p99_ms|wall_sec|wall_seconds|mean_seconds|seconds|elapsed_seconds|'
+    r'extra_forwards|auxiliary_forwards|blind_forwards|chairs?|chair_i|chair_s|halluc(?:ination)?(?:_rate)?|'
+    r'fpr|err(?:or)?_rate|loss|perplex(?:ity)?|ppl)$',
+    re.I,
+)
+_FUTURE_GOAL_PREFIX_RE = re.compile(
+    r'(?:future|goal|aim|target|plan(?:ned)?|intended|upcoming|next|towards?|not|no|never|'
+    r'fail(?:ed)?|miss(?:ed)?|below|without|unmet|pending|hope|seek|aspir\w*)\s*(?:is|to|for|:|=|the|reach|hit|achieve)?\s*$',
     re.I,
 )
 _GUARD_FAIL_WORD_RE = re.compile(
@@ -1719,10 +1734,29 @@ def _extract_charter_and_cost(record):
             res_d.get('verdict'), met_d.get('conditions'),
         ) if x
     )
-    charter_pass = bool(
+    verdict_txt = ' '.join(
+        str(x) for x in (record.get('verdict'), record.get('outcome'), res_d.get('verdict')) if x
+    )
+    explicit_pass_false = (
+        record.get('charter_target_met') is False
+        or record.get('target_met') is False
+        or res_d.get('charter_target_met') is False
+        or res_d.get('target_met') is False
+    )
+    matched_pass_token = False
+    if verdict_txt:
+        up_verdict = verdict_txt.upper()
+        for m_cp in _CHARTER_PASS_RE.finditer(up_verdict):
+            prefix = verdict_txt[max(0, m_cp.start() - 48):m_cp.start()]
+            if not _FUTURE_GOAL_PREFIX_RE.search(prefix):
+                matched_pass_token = True
+                break
+    charter_pass = (not explicit_pass_false) and bool(
         record.get('charter_target_met') is True
         or record.get('target_met') is True
-        or _CHARTER_PASS_RE.search(txt.upper())
+        or res_d.get('charter_target_met') is True
+        or res_d.get('target_met') is True
+        or matched_pass_token
     )
     if _has_null_verdict(record):
         charter_pass = False
@@ -3193,13 +3227,68 @@ def _detect_dose_mismatch(rec, exp_id, fam, bt, diag_rec, fid_cls, min_train_ex=
     return None
 
 
+def _has_valid_paper_matrix_artifact(root, verified_pass_runs):
+    """Require non-empty substantive matrix or LaTeX paper artifact referencing a passing run."""
+    paper_dir = Path(root) / 'paper'
+    if not paper_dir.is_dir():
+        return False
+    pass_lows = [str(r).strip().lower() for r in (verified_pass_runs or ()) if str(r).strip()]
+    em = paper_dir / 'EVIDENCE_MATRIX.md'
+    if em.is_file():
+        try:
+            body = em.read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            body = ''
+        if len(body) >= 120 and ('|' in body or '##' in body):
+            if not pass_lows or any(r in body.lower() for r in pass_lows):
+                return True
+    for tp in sorted(paper_dir.glob('*.tex')):
+        try:
+            tbody = tp.read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            continue
+        if len(tbody) >= 500 and ('\\section' in tbody or '\\begin{table}' in tbody):
+            if not pass_lows or any(r in tbody.lower() for r in pass_lows):
+                return True
+    return False
+
+
+def _extract_cost_endpoints(record):
+    """Collect latency, cost, and lower-is-better secondary endpoints for tension detection."""
+    out = {}
+    if not isinstance(record, dict):
+        return out
+    for src in (record, record.get('metrics'), record.get('result')):
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            ks = str(k)
+            if not _COST_ENDPOINT_SCAN_RE.search(ks):
+                continue
+            fv = _to_float(v)
+            if fv is not None and ks not in out:
+                out[ks] = fv
+    return out
+
+
 def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val, noise_band,
                             collected, baseline_endpoints):
-    """Detect primary gain accompanied by significant secondary/guard metric regression."""
+    """Detect severe primary collapse OR primary gain paired with secondary/cost regression."""
     if metric is None or anchor_val is None:
         return None
     p_delta = (anchor_val - metric) if rec_dir == 'minimize' else (metric - anchor_val)
     small_scale = (abs(metric) <= 1.5 and abs(anchor_val) <= 1.5)
+    collapse_thr = -max(0.15, (float(noise_band) * 3.0) if noise_band else 0.15) if small_scale else -max(5.0, abs(float(anchor_val)) * 0.15, (float(noise_band) * 3.0) if noise_band else 5.0)
+    if p_delta <= collapse_thr:
+        return {
+            'kind': 'primary_collapse',
+            'exp_id': exp_id,
+            'family_id': fam,
+            'primary_metric': m_key,
+            'primary_delta': round(p_delta, 4),
+            'secondary_drops': ['%s %.4g->%.4g (%.4g collapse)' % (m_key, anchor_val, metric, p_delta)],
+        }
+
     pos_thr = max(0.005 if small_scale else 0.5, (float(noise_band) * 0.25) if noise_band else 0.0)
     if p_delta <= pos_thr:
         return None
@@ -3221,22 +3310,35 @@ def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val
             if dv <= neg_thr:
                 drops.append('%s=%.4g' % (k, dv))
 
-    # Compare secondary endpoints against recorded scope baselines
+    # Compare both higher-is-better AND lower-is-better / cost endpoints against recorded scope baselines
     if isinstance(collected, dict) and isinstance(baseline_endpoints, dict):
         for ek, eval_v in collected.items():
-            if ek == m_key or _LOWER_BETTER_SEC_RE.search(ek) or _is_control_metric_key(ek):
+            if ek == m_key or _is_control_metric_key(ek):
                 continue
-            if ek in baseline_endpoints:
-                bval = baseline_endpoints[ek]
-                sec_scale_small = (abs(bval) <= 1.5 and abs(eval_v) <= 1.5)
+            if ek not in baseline_endpoints:
+                continue
+            bval = float(baseline_endpoints[ek])
+            ev = float(eval_v)
+            sec_scale_small = (abs(bval) <= 1.5 and abs(ev) <= 1.5)
+            if _LOWER_BETTER_SEC_RE.search(ek):
+                if _COST_TIME_KEY_RE.search(ek):
+                    min_abs_inc = 0.05 if bval <= 1.5 else 5.0
+                    if bval > 0 and ev >= bval * 1.5 and (ev - bval) >= min_abs_inc:
+                        drops.append('%s %.4g->%.4g (+%.4g)' % (ek, bval, ev, ev - bval))
+                else:
+                    inc_thr = 0.015 if sec_scale_small else 1.5
+                    if (ev - bval) >= inc_thr:
+                        drops.append('%s %.4g->%.4g (+%.4g)' % (ek, bval, ev, ev - bval))
+            else:
                 neg_thr = -0.015 if sec_scale_small else -1.5
-                sdiff = float(eval_v) - float(bval)
+                sdiff = ev - bval
                 if sdiff <= neg_thr:
-                    drops.append('%s %.4g->%.4g (%.4g)' % (ek, bval, eval_v, sdiff))
+                    drops.append('%s %.4g->%.4g (%.4g)' % (ek, bval, ev, sdiff))
 
     if not drops:
         return None
     return {
+        'kind': 'tension_tear',
         'exp_id': exp_id,
         'family_id': fam,
         'primary_metric': m_key,
@@ -3695,14 +3797,16 @@ def analyze(root=Path('.')):
 
             ep_scope = (eval_contract, split)
             ep_base = scope_endpoint_baselines.get(ep_scope)
+            merged_endpoints = dict(collected_endpoints or {})
+            merged_endpoints.update(_extract_cost_endpoints(rec))
             t_anom = _detect_tension_anomaly(
                 rec, exp_id, fam, metric, m_key, rec_dir, cur_val, noise_band,
-                collected_endpoints, ep_base,
+                merged_endpoints, ep_base,
             )
             if t_anom and not diag_rec and not _is_rejected_or_invalid_baseline(rec):
                 tension_anomalies.append(t_anom)
-            if ep_scope not in scope_endpoint_baselines and collected_endpoints and not _is_rejected_or_invalid_baseline(rec):
-                scope_endpoint_baselines[ep_scope] = dict(collected_endpoints)
+            if ep_scope not in scope_endpoint_baselines and merged_endpoints and not _is_rejected_or_invalid_baseline(rec):
+                scope_endpoint_baselines[ep_scope] = dict(merged_endpoints)
 
             bt = is_breakthrough(
                 rec, cur_val, noise_band, rec_dir,
@@ -3817,7 +3921,7 @@ def analyze(root=Path('.')):
                     if not (tier == 'T0' and ('baseline' in exp_id.lower() or exp_id == 'base') and completed_experiments <= 2):
                         incremental_streak += 1
 
-            # v3.1 proactive cadence and T1-window tracking since last verified checkpoint
+            # v3.1 proactive cadence and logical-deduped T1-window tracking since last verified checkpoint
             if completed_experiments > last_ic_exp_count and not diag_rec and tier != 'T0':
                 if bt and fid_cls == 'real_or_standard':
                     non_t0_logical_keys_since_ic = []
@@ -3827,8 +3931,11 @@ def analyze(root=Path('.')):
                     lkey = _logical_run_key(exp_id, fam, rec)
                     if lkey not in non_t0_logical_keys_since_ic:
                         non_t0_logical_keys_since_ic.append(lkey)
-                    recent_tiers_since_ic.append(tier)
-                    recent_bt_since_ic.append(bool(bt))
+                        recent_tiers_since_ic.append(tier)
+                        recent_bt_since_ic.append(bool(bt))
+                    elif bt:
+                        idx_lk = non_t0_logical_keys_since_ic.index(lkey)
+                        recent_bt_since_ic[idx_lk] = True
 
     for slot_name, slot in slots.items():
         if not isinstance(slot, dict):
@@ -4188,10 +4295,7 @@ def analyze(root=Path('.')):
         and effective_ic_mode != 'off'
     )
 
-    paper_dir = root / 'paper'
-    has_paper_matrix = (paper_dir / 'EVIDENCE_MATRIX.md').is_file() or (
-        paper_dir.is_dir() and any(paper_dir.glob('*.tex'))
-    )
+    has_paper_matrix = _has_valid_paper_matrix_artifact(root, verified_pass_runs)
     pm_digest = hashlib.sha256(
         json.dumps(sorted(verified_pass_runs)).encode('utf-8')
     ).hexdigest()[:16] if verified_pass_runs else ''
@@ -4608,7 +4712,7 @@ def mark_idea_checkpoint(root, turn_id, exp_count=None, tension_digest=None, pap
     return doc
 
 
-def record_idea_gate_rejection(root, turn_id, errors):
+def record_idea_gate_rejection(root, turn_id, errors, mode=None, paper_matrix_digest=None, tension_digest=None):
     root = Path(root)
     snap = analyze(root)
     old_state = load_json(root / STRATEGY_STATE, {})
@@ -4625,10 +4729,15 @@ def record_idea_gate_rejection(root, turn_id, errors):
         doc['pending_idea_gate_rejection'] = None
         doc['last_idea_checkpoint_exp_count'] = int(snap.get('completed_experiments') or 0)
         doc['last_idea_checkpoint_turn_id'] = str(turn_id)
+        if mode == 'paper_matrix' or paper_matrix_digest:
+            doc['last_paper_matrix_pass_digest'] = paper_matrix_digest or str(snap.get('paper_matrix_pass_digest') or '')
+        if tension_digest:
+            doc['last_tension_anomaly_digest'] = tension_digest
     else:
         doc['pending_idea_gate_rejection'] = {
             'turn_id': str(turn_id),
             'retry_count': new_cnt,
+            'mode': str(mode or ''),
             'errors': [str(e)[:240] for e in (errors or ())[:6]],
             'recorded_utc': now_utc(),
         }
@@ -4695,15 +4804,21 @@ def distill_empirical_cards(root=Path('.'), snapshot=None, max_cards=24, max_cha
         })
 
     for ta in (snap.get('tension_anomalies') or [])[-4:]:
+        if ta.get('kind') == 'primary_collapse':
+            stmt = 'Primary metric %s collapsed (%+.4g) in %s (%s).' % (
+                ta.get('primary_metric'), ta.get('primary_delta', 0.0), ta['exp_id'], ', '.join(ta.get('secondary_drops') or []),
+            )
+        else:
+            stmt = 'Primary metric %s improved (+%.4g) in %s while secondary/guard metric(s) regressed (%s).' % (
+                ta.get('primary_metric'), ta.get('primary_delta', 0.0), ta['exp_id'], ', '.join(ta.get('secondary_drops') or []),
+            )
         machine_cards.append({
             'card_id': 'ANOMALY_TENSION_' + re.sub(r'[^a-zA-Z0-9_]+', '_', ta['exp_id'])[:36],
             'kind': 'ANOMALY_PROBLEM',
             'author': 'distiller',
-            'statement': 'Primary metric %s improved (+%.4g) in %s while secondary/guard metric(s) dropped (%s).' % (
-                ta.get('primary_metric'), ta.get('primary_delta', 0.0), ta['exp_id'], ', '.join(ta.get('secondary_drops') or []),
-            ),
+            'statement': stmt,
             'evidence_exp_ids': [ta['exp_id']],
-            'scope': 'tension_tear',
+            'scope': ta.get('kind') or 'tension_tear',
             'updated_utc': ts,
         })
 

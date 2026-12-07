@@ -93,6 +93,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 'INSIGHTPRO_API_BASE_URL',
+                'LEMVO_DISABLE_PREFETCH_INSIGHTPRO',
                 'LEMVO_IDEATION_MOCK_TOURNAMENT_JSON',
                 'LEMVO_IDEA_CHECKPOINT_MODE',
                 'LEMVO_IDEA_CADENCE_RUNS',
@@ -100,6 +101,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
                 'LEMVO_CURRENT_MESSAGE_PATH',
             )
         }
+        os.environ['LEMVO_DISABLE_PREFETCH_INSIGHTPRO'] = '1'
         os.chdir(self.root)
 
     def tearDown(self):
@@ -344,7 +346,10 @@ class LemvoV31IdeationTests(unittest.TestCase):
         p_pm.write_text(json.dumps(pm_doc), encoding='utf-8')
         self.assertFalse(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
         (self.root / 'paper').mkdir(exist_ok=True)
-        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('# Evidence Matrix\n\n' + ('| col | val |\n' * 12), encoding='utf-8')
+        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text(
+            '# Evidence Matrix\n\n| Run | Score | Notes |\n| dg-tkd-only | 51.13 | Verified baseline comparison |\n' + ('| col | val | ok |\n' * 8),
+            encoding='utf-8',
+        )
         self.assertTrue(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
 
         # 9. Tampered snapshot SHA fails integrity check even for valid file
@@ -440,10 +445,15 @@ class LemvoV31IdeationTests(unittest.TestCase):
             ('GET', '/api/v1/entries/cv-I42'): lambda _p: {
                 'ok': True, 'data': {'id': 'cv-I42', 'kind': 'insight', 'unit': 'active-vision', 'supporting_papers': [9001]},
             },
+            ('POST', '/api/v1/papers/batch'): lambda body: {
+                'ok': True, 'data': {'papers': [{'id': pid, 'paper_id': pid, 'arxiv': '2501.01234', 'title': 'Zoom'} for pid in body.get('ids', [])]},
+            },
         }
         srv, base_url = _start_mock_server(routes)
         try:
-            insightpro.InsightProClient(base_url=base_url, root=self.root, retries=0).entry('cv-I42')
+            ip_cli = insightpro.InsightProClient(base_url=base_url, root=self.root, retries=0)
+            ip_cli.entry('cv-I42')
+            ip_cli.papers_batch([9001])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -480,7 +490,10 @@ class LemvoV31IdeationTests(unittest.TestCase):
 
         # Settle paper matrix cleanly
         (self.root / 'paper').mkdir(exist_ok=True)
-        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('# Paper Evidence Matrix\n' + ('| M | R |\n' * 15), encoding='utf-8')
+        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text(
+            '# Paper Evidence Matrix\n\n| Run | Delta | Status |\n| region_zoom_v1_eval | +0.25 | CHARTER_TARGET_MET |\n' + ('| M | R | ok |\n' * 10),
+            encoding='utf-8',
+        )
         (td3 / 'idea-decision.json').write_text(json.dumps({
             'decision': 'ENTER_PAPER_MATRIX',
             'summary': 'Transition validated winner into multi-backbone and multi-benchmark matrix.',
@@ -535,6 +548,243 @@ class LemvoV31IdeationTests(unittest.TestCase):
         self.assertTrue(strategy.analyze(self.root)['idea_gate_rejection_armed'])
         strategy.record_idea_gate_rejection(self.root, 't3', ['err3'])
         self.assertFalse(strategy.analyze(self.root)['idea_gate_rejection_armed'])
+
+    def test_v311_blueprint_auto_dispatch_without_worker_next_task_and_causal_diagnose(self):
+        (self.root / 'logs').mkdir()
+        (self.root / 'literature').mkdir()
+        (self.root / 'literature/local-zoom.md').write_text(
+            '# Two-stage Foveal Crop\nUse high-resolution crop re-encoding on uncertain regions instead of decoding alpha scaling.\n',
+            encoding='utf-8',
+        )
+        Path('CHARTER.md').write_text('# Charter\nPrimary metric: accuracy (maximize)\nNoise band: 0.02\n', encoding='utf-8')
+        Path('research-state.yaml').write_text('prep:\n  next_min_probe: Run another alpha=0.25 tweak\n', encoding='utf-8')
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'idea_cadence_logical_runs': 4, 'noise_band': 0.02}), encoding='utf-8',
+        )
+        rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.60, 'outcome': 'baseline'}]
+        rows += [{'exp_id': 'dec_k_%d' % i, 'family_id': 'dec', 'intervention_tier': 'T1', 'metric': 0.60, 'outcome': 'NULL'} for i in range(4)]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+        td_hp = Path('turns/t_bp_hp')
+        td_hp.mkdir(parents=True)
+        self.assertEqual(work.prepare(td_hp, 'inp.md', td_hp / 'out.md', 'codex')['ideation_mode'], 'hard_pivot')
+        dec = self._valid_candidate_decision(entry_ids=[], paper_ids=[], lit_files=['literature/local-zoom.md'])
+        (td_hp / 'idea-decision.json').write_text(json.dumps(dec), encoding='utf-8')
+        (td_hp / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        # Worker intentionally omits next_task; stale research-state.yaml still says alpha=0.25!
+        work.report(td_hp, 'completed', 'Selected region_zoom_v1 blueprint via local note')
+        res_hp = work.settle(td_hp, 0)
+        self.assertTrue(res_hp['idea_gate']['ok'], res_hp['idea_gate'])
+        bp = work.load(Path('.lemvo-active-blueprint.json'))
+        self.assertEqual(bp['status'], 'pending_execution')
+
+        td_next = Path('turns/t_bp_exec')
+        td_next.mkdir(parents=True)
+        plan_next = work.prepare(td_next, 'inp.md', td_next / 'out.md', 'codex')
+        unit_next = work.load(td_next / 'work-unit.json')
+        self.assertTrue(plan_next['blueprint_in_context'])
+        self.assertEqual(plan_next['blueprint_dispatched_turn_id'], 't_bp_hp')
+        self.assertNotIn('alpha=0.25', unit_next['objective'])
+        self.assertIn('region_zoom_v1', unit_next['objective'])
+        self.assertTrue(unit_next['objective_source'].startswith('active-blueprint:'))
+        self.assertIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', (td_next / 'out.md').read_text(encoding='utf-8'))
+
+        # Settling execution turn transitions blueprint status to executed
+        (td_next / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td_next, 'completed', 'Executed region_zoom_v1', next_objective='Run matched follow-up', next_kind='experiment')
+        work.settle(td_next, 0)
+        self.assertEqual(work.load(Path('.lemvo-active-blueprint.json'))['status'], 'executed')
+
+        # CAUSAL_DIAGNOSE also writes pending blueprint & overrides stale research-state.yaml
+        diag_bp = work._blueprint_payload('t_diag_1', 'CAUSAL_DIAGNOSE', {
+            'summary': 'Check early trigger latency hypothesis',
+            'discriminating_prediction': 'Compare early token trigger vs original 12-token-late trigger on identical dev500 subset',
+        })
+        work.atomic(Path('.lemvo-active-blueprint.json'), diag_bp)
+        work.atomic(Path('.lemvo-last-work-result.json'), {'turn_id': 't_diag_1', 'status': 'completed', 'summary': 'Diag selected'})
+        td_dexec = Path('turns/t_diag_exec')
+        td_dexec.mkdir(parents=True)
+        work.prepare(td_dexec, 'inp.md', td_dexec / 'out.md', 'codex')
+        self.assertIn('Compare early token trigger', work.load(td_dexec / 'work-unit.json')['objective'])
+
+    def test_v311_seed_dedup_collapse_latency_and_charter_pass_hygiene(self):
+        (self.root / 'logs').mkdir()
+        Path('.lemvo-strategy-policy.json').write_text(
+            json.dumps({'noise_band': 0.02, 'idea_cadence_logical_runs': 4}), encoding='utf-8',
+        )
+        # 1. Four seeds of ONE T1 method must count as 1 logical attempt, NOT 4 T1 churn runs
+        seed_rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.80, 'metrics': {'latency_ms': 40.0}, 'outcome': 'baseline'}]
+        seed_rows += [{'exp_id': 'alpha_sweep-seed%d' % s, 'family_id': 'dec', 'intervention_tier': 'T1', 'metric': 0.79, 'outcome': 'NULL'} for s in (1, 2, 3, 4)]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in seed_rows) + '\n', encoding='utf-8')
+        snap_seeds = strategy.analyze(self.root)
+        self.assertEqual(snap_seeds['non_t0_logical_since_checkpoint'], 1)
+        self.assertEqual(snap_seeds['t1_window_count'], 1)
+        self.assertFalse(snap_seeds['t1_quota_gate_armed'])
+
+        # 2. Primary collapse (0.80 -> 0.26) triggers tension_anomaly_armed
+        collapse_rows = [
+            {'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.80, 'outcome': 'baseline'},
+            {'exp_id': 'bad_drop', 'family_id': 'dec', 'intervention_tier': 'T2', 'metric': 0.26, 'outcome': 'NULL'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in collapse_rows) + '\n', encoding='utf-8')
+        snap_col = strategy.analyze(self.root)
+        self.assertTrue(snap_col['tension_anomaly_armed'])
+        self.assertEqual(snap_col['tension_anomalies'][0]['kind'], 'primary_collapse')
+
+        # 3. Accuracy up + latency blowup (40ms -> 900ms) triggers tension_anomaly_armed
+        lat_rows = [
+            {'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.60, 'metrics': {'latency_ms': 40.0}, 'outcome': 'baseline'},
+            {'exp_id': 'slow_win', 'family_id': 'dec', 'intervention_tier': 'T2', 'metric': 0.66, 'metrics': {'latency_ms': 900.0}, 'outcome': 'KEEP'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in lat_rows) + '\n', encoding='utf-8')
+        snap_lat = strategy.analyze(self.root)
+        self.assertTrue(snap_lat['tension_anomaly_armed'])
+        self.assertTrue(any('latency_ms' in d for d in snap_lat['tension_anomalies'][0]['secondary_drops']))
+
+        # 4. Future-goal CHARTER_TARGET_MET note + charter_target_met=false must NOT false-fire paper_matrix_armed
+        goal_rows = [
+            {'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.80, 'outcome': 'baseline'},
+            {'exp_id': 'plan_run', 'family_id': 'dec', 'intervention_tier': 'T2', 'metric': 0.72, 'charter_target_met': False, 'outcome': 'below threshold', 'notes': 'Future goal is CHARTER_TARGET_MET'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in goal_rows) + '\n', encoding='utf-8')
+        snap_goal = strategy.analyze(self.root)
+        self.assertEqual(snap_goal['verified_pass_runs'], [])
+        self.assertFalse(snap_goal['paper_matrix_armed'])
+
+        # 5. Empty paper/main.tex or empty EVIDENCE_MATRIX.md does NOT suppress paper_matrix_armed, and >2 failed retries auto-release!
+        win_rows = [
+            {'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.50, 'outcome': 'baseline'},
+            {'exp_id': 'win_run_1', 'family_id': 'dec', 'intervention_tier': 'T2', 'metric': 0.85, 'charter_target_met': True, 'outcome': 'CHARTER_TARGET_MET'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in win_rows) + '\n', encoding='utf-8')
+        (self.root / 'paper').mkdir()
+        (self.root / 'paper/main.tex').write_text('', encoding='utf-8')
+        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('', encoding='utf-8')
+        snap_empty_pm = strategy.analyze(self.root)
+        self.assertFalse(snap_empty_pm['has_paper_matrix_artifact'])
+        self.assertTrue(snap_empty_pm['paper_matrix_armed'])
+
+        pm_dig = snap_empty_pm['paper_matrix_pass_digest']
+        for i in range(1, 4):
+            strategy.record_idea_gate_rejection(self.root, 'pm_%d' % i, ['missing matrix'], mode='paper_matrix', paper_matrix_digest=pm_dig)
+        snap_released = strategy.analyze(self.root)
+        self.assertFalse(snap_released['paper_matrix_armed'])
+        self.assertFalse(snap_released['idea_gate_rejection_armed'])
+
+    def test_v311_evidence_separation_claim_matrix_prefetch_and_parallel_branches(self):
+        routes = {
+            ('GET', '/api/v1/search/semantic'): lambda _p: {
+                'ok': True,
+                'data': [{'id': 'cv-I42', 'kind': 'insight', 'unit': 'active-vision', 'statement': 'Crop-and-zoom foveal re-encoding', 'supporting_papers': [9001]}],
+            },
+            ('GET', '/api/v1/search'): lambda _p: {'ok': True, 'data': []},
+            ('GET', '/api/v1/entries/cv-I42'): lambda _p: {
+                'ok': True, 'data': {'id': 'cv-I42', 'kind': 'insight', 'unit': 'active-vision', 'supporting_papers': [9001]},
+            },
+            ('POST', '/api/v1/papers/batch'): lambda body: {
+                'ok': True,
+                'data': {'papers': [{
+                    'id': pid, 'paper_id': pid, 'arxiv': '2501.01234', 'title': 'Foveal Zoom',
+                    'insight': {'mechanism': 'Crop high-res ROI', 'works_when': 'Small objects', 'fails_when': 'Dense occlusion'},
+                    'problem': {'prior_attempts': [{'approach': 'Logit scaling', 'why_insufficient': 'Lacks visual resolution'}]},
+                } for pid in body.get('ids', [])]},
+            },
+        }
+        srv, base_url = _start_mock_server(routes)
+        try:
+            # 1. entry alone puts 9001 ONLY in referenced_paper_ids; citing unopened 9001 fails gate!
+            ent_only = insightpro.InsightProClient(base_url=base_url, root=self.root, retries=0).entry('cv-I42')
+            self.assertIn('cv-I42', ent_only['data']['id'])
+            ledger = idea_gate._load_verified_ledger(self.root)
+            self.assertNotIn('9001', ledger['verified_paper_ids'])
+
+            unopened = self._valid_candidate_decision(entry_ids=[], paper_ids=['9001'])
+            p_unopened = self.root / 'unopened.json'
+            p_unopened.write_text(json.dumps(unopened), encoding='utf-8')
+            self.assertFalse(idea_gate.verify_idea_decision(p_unopened, root=self.root, mode='idea_checkpoint')['ok'])
+
+            # 2. Local literature passes even when API has zero logged errors; real claim-matrix validates existing run + rejects fabricated runs/dups
+            (self.root / 'literature').mkdir()
+            (self.root / 'literature/local-note.md').write_text('# Mechanism Note\nDirect crop avoids single-pass small object blur and preserves DocVQA retention cleanly.\n', encoding='utf-8')
+            local_dec = self._valid_candidate_decision(entry_ids=[], paper_ids=[], lit_files=['literature/local-note.md'])
+            p_local = self.root / 'local.json'
+            p_local.write_text(json.dumps(local_dec), encoding='utf-8')
+            res_local = idea_gate.verify_idea_decision(p_local, root=self.root, mode='idea_checkpoint')
+            self.assertTrue(res_local['ok'], res_local['errors'])
+
+            (self.root / 'logs').mkdir()
+            (self.root / 'logs/experiments.jsonl').write_text(json.dumps({'exp_id': 'prefix_cache_test', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'charter_target_met': True}) + '\n', encoding='utf-8')
+            (self.root / 'paper').mkdir()
+            (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('# Matrix\n\n| Method | Score |\n| prefix_cache_test | 51.13 |\n' + ('| x | y |\n' * 8), encoding='utf-8')
+
+            bad_claim = {
+                'decision': 'ENTER_PAPER_MATRIX',
+                'summary': 'Claim matrix check with nonexistent run and duplicate benchmarks.',
+                'paper_matrix': {
+                    'winning_comparator_runs': ['nonexistent_run'],
+                    'direct_parent_comparator': 'prefix_parent (+0.23)',
+                    'missing_critical_comparison': 'Measure paired latency and held-out confirmation',
+                    'cross_benchmarks_plan': ['CHAIR', 'CHAIR'],
+                },
+                'evidence_refs': {'literature_files': ['literature/local-note.md']},
+            }
+            p_bad_cm = self.root / 'bad_cm.json'
+            p_bad_cm.write_text(json.dumps(bad_claim), encoding='utf-8')
+            res_bad_cm = idea_gate.verify_idea_decision(p_bad_cm, root=self.root, mode='paper_matrix')
+            self.assertFalse(res_bad_cm['ok'])
+            self.assertTrue(any('nonexistent_run' in e for e in res_bad_cm['errors']))
+            self.assertTrue(any('duplicate' in e.lower() for e in res_bad_cm['errors']))
+
+            good_claim = {
+                'decision': 'ENTER_PAPER_MATRIX',
+                'summary': 'Claim-focused paper matrix separating full-method gain from direct-parent delta.',
+                'paper_matrix': {
+                    'winning_comparator_runs': ['prefix_cache_test'],
+                    'direct_parent_comparator': 'prefix_parent (+5.47 vs TKD, +0.23 vs direct parent in noise)',
+                    'missing_critical_comparison': 'Run matched hardware latency and quality pairing against direct parent',
+                    'cross_benchmarks_plan': ['CHAIR-test'],
+                },
+                'evidence_refs': {'literature_files': ['literature/local-note.md']},
+            }
+            p_good_cm = self.root / 'good_cm.json'
+            p_good_cm.write_text(json.dumps(good_claim), encoding='utf-8')
+            res_good_cm = idea_gate.verify_idea_decision(p_good_cm, root=self.root, mode='paper_matrix')
+            self.assertTrue(res_good_cm['ok'], res_good_cm['errors'])
+
+            # 3. Pre-tournament prefetch fetches paper cards into ideation-clean-packet.json BEFORE tournament, and disjoint sibling job does not block
+            os.environ.pop('LEMVO_DISABLE_PREFETCH_INSIGHTPRO', None)
+            os.environ['INSIGHTPRO_API_BASE_URL'] = base_url
+            os.environ['LEMVO_IDEATION_MOCK_TOURNAMENT_JSON'] = json.dumps({
+                'recommended_candidates': [{'family_id': 'foveal_t3', 'intervention_tier': 'T3'}],
+                'rationale': 'Uses prefetched paper card 9001',
+            })
+            Path('CHARTER.md').write_text('# Charter\nPrimary metric: accuracy (maximize)\n', encoding='utf-8')
+            Path('research-state.yaml').write_text('research_plan:\n  method_branch: dec\nprep:\n  next_min_probe: refine dec\n', encoding='utf-8')
+            Path('inp.md').write_text('runtime tick', encoding='utf-8')
+            (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'idea_cadence_logical_runs': 4, 'noise_band': 0.02}), encoding='utf-8')
+            dec_rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.60, 'outcome': 'baseline'}]
+            dec_rows += [{'exp_id': 'dec_%d' % i, 'family_id': 'dec', 'intervention_tier': 'T1', 'metric': 0.60, 'outcome': 'NULL'} for i in range(4)]
+            (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in dec_rows) + '\n', encoding='utf-8')
+
+            # Same-branch running job MUST block and wait; disjoint parallel sibling MUST NOT block idle branch
+            Path('.lemvo-jobs.json').write_text(json.dumps([{'run_id': 'dec_ctrl', 'family_id': 'dec', 'status': 'running', 'pid': 999}]), encoding='utf-8')
+            td_wait = Path('turns/t_wait_ctrl')
+            td_wait.mkdir(parents=True)
+            self.assertFalse(work.prepare(td_wait, 'inp.md', td_wait / 'out.md', 'codex')['ideation_checkpoint_triggered'])
+
+            Path('.lemvo-jobs.json').write_text(json.dumps([{'run_id': 'other_branch_train', 'family_id': 'world_opd', 'parallel_branch': True, 'status': 'running', 'pid': 888}]), encoding='utf-8')
+            td_par = Path('turns/t_par_hp')
+            td_par.mkdir(parents=True)
+            plan_par = work.prepare(td_par, 'inp.md', td_par / 'out.md', 'codex')
+            self.assertTrue(plan_par['ideation_checkpoint_triggered'])
+            self.assertEqual(plan_par['ideation_mode'], 'hard_pivot')
+            clean_pkt = work.load(td_par / 'ideation-clean-packet.json')
+            self.assertEqual(clean_pkt['prefetched_literature']['paper_cards'][0]['paper_id'], '9001')
+            self.assertIn('PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS', (td_par / 'out.md').read_text(encoding='utf-8'))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':

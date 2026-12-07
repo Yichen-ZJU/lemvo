@@ -932,7 +932,7 @@ def _invoke_readonly_cli(engine, prompt_txt, timeout_sec, err_log_path):
     return None, usage
 
 
-def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi_arbiter=False):
+def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi_arbiter=False, prefetched_lit=None):
     """Run de-anchored dual-Explorer (G02 vs G03/G05 T3) -> anti-conservative PI Selector tournament."""
     mock_spec = os.environ.get('LEMVO_IDEATION_MOCK_TOURNAMENT_JSON')
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
@@ -948,6 +948,7 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
         'charter_excerpt': charter_excerpt,
         'empirical_cards': cards[:24] if isinstance(cards, list) else [],
         'active_blueprint': blueprint if isinstance(blueprint, dict) else None,
+        'prefetched_literature': prefetched_lit if isinstance(prefetched_lit, dict) else {},
         'tension_anomalies': strategy.get('tension_anomalies') or [],
         'dose_mismatch_warnings': strategy.get('dose_mismatch_warnings') or [],
         'dormant_groups': strategy.get('dormant_groups') or [],
@@ -968,24 +969,24 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
     else:
         timeout_sec = max(15, int(os.environ.get('LEMVO_IDEATION_TIMEOUT_SEC') or 120))
         prompt_a = (
-            'You are Isolated Explorer A (G02 Cross-Domain Transfer). You have ZERO conversation history or tuning logs.\n'
-            'Inspect ONLY the compact empirical cards and Charter below. Propose 2 STRUCTURAL T2/T3 mechanism-transfer '
-            'candidates (NO LR/weight/threshold/prompt-wrapper tweaks) that address the root physical/algorithmic bottleneck.\n'
-            'Also output 2-3 InsightPro cross-domain collide queries.\n'
+            'You are Isolated Explorer A (Mechanism Transfer & Literature Synthesis). You have ZERO tuning-log baggage.\n'
+            'Inspect `prefetched_literature` (real InsightPro paper cards with mechanism/works_when/fails_when/prior_attempts and local literature notes) BEFORE proposing routes.\n'
+            'Propose 2 STRUCTURAL T2/T3 candidates (cross-domain OR justified strong same-domain neighbor refinement; NO blind LR/weight/prompt-wrapper sweeps) that target the root bottleneck and make a prediction distinguishable from prior attempts.\n'
+            'Optionally include follow-up `insightpro_collide_queries` if gaps remain.\n'
             'Reply STRICT JSON ONLY:\n'
-            '{"explorer":"G02_CROSS_DOMAIN","bottleneck_layer":"...","candidates":['
+            '{"explorer":"G02_MECHANISM_SYNTHESIS","bottleneck_layer":"...","candidates":['
             '{"family_id":"...","intervention_tier":"T2|T3","intervention_layer":"...",'
-            '"borrowed_mechanism":"...","challenged_assumption":"...","operator_diff":"...","minimum_viable_dose":{"is_training":true,"train_examples_min":400,"eval_units_min":500,"rationale":"..."}}],'
+            '"borrowed_mechanism":"...","challenged_assumption":"...","operator_diff":"...","minimum_viable_dose":{"is_training":true,"train_examples_min":400,"eval_units_min":50,"rationale":"..."}}],'
             '"insightpro_collide_queries":[{"anomaly":"...","exclude_domain":"..."}]}\n\nCLEAN_PACKET:\n' + packet_str
         )
         prompt_b = (
             'You are Isolated Explorer B (G03/G05 Paradigm Shift). You have ZERO conversation history or Explorer A context.\n'
-            'Inspect ONLY the compact empirical cards and Charter below. Propose 2 MANDATORY T3 paradigm-shifting candidates '
-            'that challenge an implicit pipeline/architecture/representation/objective assumption on a DIFFERENT layer from stalled sweeps.\n'
+            'Inspect `empirical_cards` and `prefetched_literature` (`fails_when` and `prior_attempts` of closest prior work). Propose 2 MANDATORY T3 paradigm-shifting candidates '
+            'that challenge an implicit pipeline/architecture/representation/objective assumption on a DIFFERENT layer from stalled sweeps, with testable discriminating predictions.\n'
             'Reply STRICT JSON ONLY:\n'
             '{"explorer":"G03_G05_PARADIGM","candidates":['
             '{"family_id":"...","intervention_tier":"T3","intervention_layer":"...",'
-            '"challenged_assumption":"...","operator_diff":"...","minimum_viable_dose":{"is_training":false,"eval_units_min":300,"rationale":"..."}}],'
+            '"challenged_assumption":"...","operator_diff":"...","minimum_viable_dose":{"is_training":false,"eval_units_min":50,"rationale":"..."}}],'
             '"insightpro_collide_queries":[{"anomaly":"...","exclude_domain":"..."}]}\n\nCLEAN_PACKET:\n' + packet_str
         )
         atomic(td / 'ideation-explorer-a-prompt.md', prompt_a)
@@ -996,11 +997,9 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
             return None
         selector_prompt = (
             'You are the Anti-Conservative Research PI Selector.\n'
-            'Score Explorer A and Explorer B candidates using:\n'
-            '- 40% Bottleneck Leverage (addresses actual causal/representation/tension bottleneck)\n'
-            '- 40% Structural Novelty (reject reskinned T1 scalar sweeps, soup, threshold tuning, or prompt-only wrappers)\n'
-            '- 20% Minimum Viable Dose (sufficient train/eval sample size vs benchmark noise)\n'
-            'Select the top 2 concrete candidates (>=1 MUST be T3) and synthesize recommended InsightPro queries.\n'
+            'Inspect `prefetched_literature` (`works_when`, `fails_when`, `prior_attempts`) plus Explorer A and Explorer B candidates.\n'
+            'Rank candidates by bottleneck leverage, non-trivial structural change (reject reskinned T1 scalar/prompt-only tweaks), discriminating power against closest prior work, and feasible dose. Retains strong simple mechanisms if they make a sharper prediction than inflated T3 renames.\n'
+            'Select the top 2 concrete candidates (>=1 MUST be T3) and list any follow-up queries.\n'
             'Reply STRICT JSON ONLY:\n'
             '{"recommended_candidates":[...],"recommended_insightpro_queries":[...],'
             '"rejected_conservative_traps":["..."],"rationale":"..."}\n\n'
@@ -1040,6 +1039,250 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
         with IDEATION_TOURNAMENTS.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(summary_row, ensure_ascii=False) + '\n')
     return result_doc
+
+
+def _load_insightpro_module():
+    try:
+        return _lc.load_sibling(__file__, 'insightpro-client.py', _MOD_CACHE)
+    except OSError:
+        return None
+
+
+def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.')):
+    """Retrieve local literature notes + InsightPro mechanism/paper cards BEFORE candidate ranking."""
+    out = {'local_notes': [], 'queries': [], 'entries': [], 'paper_cards': [], 'errors': []}
+    lit_dir = Path(root) / 'literature'
+    if lit_dir.is_dir():
+        notes = sorted(
+            [lp for lp in lit_dir.glob('*.md') if lp.is_file()],
+            key=lambda lp: (-lp.stat().st_mtime, lp.as_posix()),
+        )[:3]
+        for lp in notes:
+            raw = text(lp, '').strip()
+            if len(raw) >= 40:
+                out['local_notes'].append({'path': lp.as_posix(), 'excerpt': excerpt(raw, 1200)[0]})
+
+    if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
+        return out
+    ip_mod = _load_insightpro_module()
+    if ip_mod is None or not hasattr(ip_mod, 'InsightProClient'):
+        return out
+
+    queries = []
+    for c in (cards or []):
+        if not isinstance(c, dict):
+            continue
+        if c.get('kind') == 'ANOMALY_PROBLEM' and c.get('statement'):
+            q = str(c['statement']).strip()[:180]
+            if q and q not in queries:
+                queries.append(q)
+            if len(queries) >= 2:
+                break
+    if not queries:
+        pobj = first(fields, ['project.objective', 'project.question', 'objective', 'question'])
+        if pobj:
+            queries.append(str(pobj).strip()[:180])
+    if not queries:
+        return out
+    out['queries'] = queries
+
+    try:
+        timeout_s = max(2, int(os.environ.get('LEMVO_INSIGHTPRO_PREFETCH_TIMEOUT_SEC') or 6))
+        client = ip_mod.InsightProClient(root=root, timeout=timeout_s, retries=0)
+    except Exception as exc:
+        out['errors'].append(str(exc))
+        return out
+
+    seen_eids = set()
+    cand_pids = []
+    for q in queries[:2]:
+        try:
+            col = client.collide(q, limit=6)
+            for row in (col.get('data') or [])[:4]:
+                eid = str(row.get('id') or '').strip()
+                if eid and eid not in seen_eids:
+                    seen_eids.add(eid)
+                    out['entries'].append({
+                        'id': eid,
+                        'kind': row.get('kind'),
+                        'unit': row.get('unit'),
+                        'statement': str(row.get('statement') or '')[:320],
+                        'mechanism': str(row.get('mechanism') or '')[:260],
+                        'scope': str(row.get('scope') or '')[:180],
+                        'supporting_papers': (row.get('supporting_papers') or [])[:4],
+                    })
+                    if len(out['entries']) <= 2:
+                        try:
+                            client.entry(eid)
+                        except Exception:
+                            pass
+                    for sp in (row.get('supporting_papers') or [])[:2]:
+                        sps = str(sp).strip()
+                        if sps.isdigit() and sps not in cand_pids:
+                            cand_pids.append(sps)
+        except Exception as exc:
+            out['errors'].append('%s: %s' % (q[:40], exc))
+            break
+
+    if cand_pids:
+        try:
+            resp = client.papers_batch(cand_pids[:4])
+            data = resp.get('data') if isinstance(resp, dict) else None
+            plist = data.get('papers') if isinstance(data, dict) else data
+            for p in (plist or [])[:4]:
+                if not isinstance(p, dict):
+                    continue
+                prob = p.get('problem') if isinstance(p.get('problem'), dict) else {}
+                ins = p.get('insight') if isinstance(p.get('insight'), dict) else {}
+                out['paper_cards'].append({
+                    'paper_id': str(p.get('paper_id') or p.get('id') or ''),
+                    'arxiv': p.get('arxiv'),
+                    'title': str(p.get('title') or '')[:180],
+                    'mechanism': str(ins.get('mechanism') or '')[:260],
+                    'works_when': ins.get('works_when'),
+                    'fails_when': ins.get('fails_when'),
+                    'novelty_relative': ins.get('novelty_relative'),
+                    'prior_attempts': (prob.get('prior_attempts') or [])[:3],
+                })
+        except Exception as exc:
+            out['errors'].append('papers_batch: %s' % exc)
+    return out
+
+
+def _derive_blueprint_task(decision, norm):
+    """Build concrete executable experiment/diagnostic specification directly from a verified decision."""
+    if not isinstance(norm, dict):
+        return '', 'experiment'
+    if decision in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE'):
+        sel = norm.get('selected_candidate') if isinstance(norm.get('selected_candidate'), dict) else {}
+        fid = str(sel.get('family_id') or 'blueprint_candidate').strip()
+        tier = str(sel.get('intervention_tier') or 'T2').strip()
+        layer = str(sel.get('intervention_layer') or '').strip()
+        op_diff = str(sel.get('operator_diff') or norm.get('summary') or '').strip()[:260]
+        pred = str(sel.get('falsifiable_prediction') or '').strip()[:200]
+        fail_c = str(sel.get('failure_conditions') or '').strip()[:180]
+        delta = sel.get('delta_vs_neighbor') if isinstance(sel.get('delta_vs_neighbor'), dict) else {}
+        comp = str(delta.get('closest_prior_work') or 'current anchor').strip()[:120]
+        task_txt = 'Execute blueprint %s (%s, %s): %s | Direct comparator: %s | Prediction: %s | Failure criteria: %s' % (
+            fid, tier, layer or 'structural', op_diff, comp, pred or 'see .lemvo-active-blueprint.json',
+            fail_c or 'see .lemvo-active-blueprint.json',
+        )
+        return task_txt[:700], 'experiment'
+    if decision == 'CAUSAL_DIAGNOSE':
+        dpred = str(norm.get('discriminating_prediction') or norm.get('falsifiable_prediction') or norm.get('summary') or '').strip()[:360]
+        return ('Execute discriminating causal diagnostic: %s (report which hypothesis this separates before choosing next mechanism)' % dpred)[:700], 'analysis'
+    if decision == 'ENTER_PAPER_MATRIX':
+        pm = norm.get('paper_matrix') if isinstance(norm.get('paper_matrix'), dict) else {}
+        wins = ', '.join(str(x) for x in (pm.get('winning_comparator_runs') or [])[:4]) or 'verified winner'
+        dp = pm.get('direct_parent_comparator')
+        dp_s = json.dumps(dp, ensure_ascii=False)[:140] if isinstance(dp, dict) else str(dp or '')[:140]
+        mc = str(pm.get('missing_critical_comparison') or pm.get('second_backbone_plan') or '').strip()[:240]
+        if isinstance(pm.get('ablation_plan'), list) and not mc:
+            mc = ', '.join(str(x) for x in pm['ablation_plan'][:3])[:240]
+        task_txt = 'Execute paper-matrix missing critical comparison (%s) on winning=[%s]%s and update paper/EVIDENCE_MATRIX.md' % (
+            mc or 'claim-scoped comparator', wins,
+            (' vs direct_parent=%s' % dp_s) if dp_s else '',
+        )
+        return task_txt[:700], 'paper_matrix'
+    return '', 'experiment'
+
+
+def _blueprint_payload(td_name, decision, norm):
+    task_txt, derived_kind = _derive_blueprint_task(decision, norm)
+    if not task_txt:
+        return None
+    sel = norm.get('selected_candidate') if isinstance(norm.get('selected_candidate'), dict) else {}
+    return {
+        'schema': 'lemvo-active-blueprint',
+        'schema_version': VERSION,
+        'status': 'pending_execution',
+        'turn_id': td_name,
+        'decision': decision,
+        'family_id': str(sel.get('family_id') or ''),
+        'derived_kind': derived_kind,
+        'derived_next_task': task_txt,
+        'summary': norm.get('summary'),
+        'bottleneck_diagnosis': norm.get('bottleneck_diagnosis'),
+        'selected_candidate': norm.get('selected_candidate'),
+        'discriminating_prediction': norm.get('discriminating_prediction') or norm.get('falsifiable_prediction'),
+        'paper_matrix': norm.get('paper_matrix'),
+        'evidence_refs': norm.get('evidence_refs'),
+        'updated_utc': now(),
+    }
+
+
+def _active_blueprint_for_dispatch(last, origin, objective):
+    """Return pending blueprint when no explicit post-blueprint override or matching handoff already covers it."""
+    if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
+        return None, False
+    bp = load(ACTIVE_BLUEPRINT, None)
+    if not isinstance(bp, dict) or bp.get('status') != 'pending_execution' or not bp.get('derived_next_task'):
+        return None, False
+    last_tid = str(last.get('turn_id') or '') if isinstance(last, dict) else ''
+    bp_tid = str(bp.get('turn_id') or '')
+    worker_explicit = bool(
+        origin and (
+            origin == 'previous-work-result.next_task'
+            or origin.startswith('runtime-event+previous-work-result.next_task')
+        )
+    )
+    if worker_explicit:
+        obj_low = str(objective or '').lower()
+        fam_low = str(bp.get('family_id') or '').strip().lower()
+        dec = str(bp.get('decision') or '')
+        matches_bp = bool(
+            (fam_low and fam_low in obj_low)
+            or (dec == 'ENTER_PAPER_MATRIX' and ('matrix' in obj_low or 'evidence_matrix' in obj_low or 'parent' in obj_low))
+            or (dec == 'CAUSAL_DIAGNOSE' and ('diagnos' in obj_low or 'causal' in obj_low or 'discriminat' in obj_low))
+        )
+        if matches_bp or (last_tid and bp_tid and last_tid != bp_tid):
+            return bp, False
+    return bp, True
+
+
+def _active_job_blocks_ideation(raw_jobs, objective, branch, last):
+    """Only block ideation when a running job belongs to this branch or has no distinct sibling scope."""
+    if not _has_active_job(raw_jobs):
+        return False
+    reconciled = _load_fresh_jobstates(raw_jobs)
+    rows = reconciled if reconciled is not None else raw_jobs
+    running_rows = []
+    for r in rows or ():
+        if not isinstance(r, dict):
+            continue
+        st = str(r.get('status') or '').strip().lower()
+        if st in ('running', 'pending', 'queued', 'active') or r.get('producer_alive'):
+            running_rows.append(r)
+    if not running_rows:
+        running_rows = list(raw_jobs or ())
+    if not running_rows:
+        return False
+
+    cur_tokens = set()
+    for s in (branch, (last.get('family_id') if isinstance(last, dict) else ''), objective):
+        for tok in re.findall(r'[a-z0-9]{3,}', str(s or '').lower()):
+            if tok not in ('the', 'and', 'for', 'with', 'run', 'next', 'task', 'research', 'experiment', 'tweak', 'alpha'):
+                cur_tokens.add(tok)
+
+    for j in running_rows:
+        jid = str(j.get('run_id') or j.get('job_id') or '').strip()
+        jb = str(j.get('branch') or j.get('method_branch') or j.get('family_id') or '').strip().lower()
+        is_explicit_parallel = bool(j.get('parallel_branch'))
+        if not jb and not is_explicit_parallel:
+            # Look up raw job metadata in case reconciled jobstates omitted family_id/branch
+            for rj in raw_jobs or ():
+                if isinstance(rj, dict) and str(rj.get('run_id') or rj.get('job_id') or '').strip() == jid:
+                    jb = str(rj.get('branch') or rj.get('method_branch') or rj.get('family_id') or '').strip().lower()
+                    is_explicit_parallel = bool(rj.get('parallel_branch'))
+                    break
+        if not jb and not is_explicit_parallel:
+            return True
+        if not cur_tokens:
+            return True
+        j_tokens = set(re.findall(r'[a-z0-9]{3,}', (jb + ' ' + str(j.get('name') or '') + ' ' + jid).lower()))
+        if cur_tokens & j_tokens:
+            return True
+    return False
 
 
 def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, graduation_suppressed, macro_review_active):
@@ -1096,7 +1339,7 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
     return out
 
 
-def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tournament, idea_rej, t1_locked, deferred_objective):
+def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tournament, idea_rej, t1_locked, deferred_objective, prefetched_lit=None):
     """Build actionable de-anchored prompt block for v3.1 ideation / paper-matrix checkpoints."""
     base_dir = Path(__file__).resolve().parent
     ip_tool = base_dir / 'insightpro-client.py'
@@ -1124,14 +1367,9 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         vpass = ', '.join((strategy.get('verified_pass_runs') or [])[:6]) or 'see ledger'
         blocks.append(
             'PAPER_MATRIX_CHECKPOINT (verified_pass_runs=[%s]; deferred=%s):\n'
-            '- A verified charter pass exists, and paper/EVIDENCE_MATRIX.md has not yet been drafted.\n'
-            '- Shift focus from micro-tweaks on one benchmark to building the publication-grade validation matrix:\n'
-            '  1) At least one second backbone/model scale validation plan (`second_backbone_plan`);\n'
-            '  2) >=2 cross-benchmarks (`cross_benchmarks_plan`);\n'
-            '  3) >=2 matched SOTA comparator baselines retrieved via InsightPro / full-paper cards (`sota_baselines_from_cards`);\n'
-            '  4) Structured component ablation plan (`ablation_plan`);\n'
-            '  5) Write comprehensive markdown matrix to `paper/EVIDENCE_MATRIX.md` (>= 100 bytes).\n'
-            '- Required decision in `%s`: `"ENTER_PAPER_MATRIX"` with `paper_matrix` + `.lemvo-evidence/ledger.jsonl` verified `evidence_refs`.'
+            '- Build `paper/EVIDENCE_MATRIX.md` connecting the core claim -> real winning runs -> direct parent comparator -> missing critical comparison.\n'
+            '- Explicitly separate FULL-METHOD gain vs baseline from INCREMENTAL DELTA vs direct parent (do NOT conflate them; e.g., if incremental gain over direct parent is within noise, identify whether latency/efficiency/held-out confirmation is the missing critical experiment).\n'
+            '- Provide either claim-focused (`direct_parent_comparator` + `missing_critical_comparison`, plus any unique `cross_benchmarks_plan` / `ablation_plan`) OR full multi-backbone plan in `%s` with `"decision":"ENTER_PAPER_MATRIX"`.'
             % (vpass, str(deferred_objective or '')[:240], dec_path)
         )
     elif ideation_mode == 'hard_pivot':
@@ -1153,8 +1391,8 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         blocks.append(
             'PROACTIVE_IDEATION_CHECKPOINT (mode=idea_checkpoint, cadence=%d/%d, tension_anomalies=%d; deferred=%s):\n'
             '- ZERO GPU TRAINING/EVAL LAUNCHES IN THIS TURN. Use only clean Charter + `.lemvo-cards.jsonl` empirical cards below.\n'
-            '- Diagnose why recent mechanisms plateaued or why primary vs guard metrics tore apart (G04 anomaly attribution),\n'
-            '  retrieve cross-domain mechanisms via InsightPro, compare >=2 structural candidates, and verify `idea-decision.json`.'
+            '- Diagnose why recent mechanisms plateaued or why primary vs guard/cost metrics regressed (G04 anomaly attribution),\n'
+            '  inspect the prefetched InsightPro/local literature below, compare >=2 structural candidates, and verify `idea-decision.json`.'
             % (
                 int(strategy.get('non_t0_logical_since_checkpoint') or 0),
                 int(strategy.get('idea_cadence_threshold') or 4),
@@ -1166,6 +1404,17 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
     if isinstance(cards, list) and cards:
         card_lines = ['- [%s] (%s) %s' % (c.get('kind'), c.get('card_id'), str(c.get('statement') or '')[:220]) for c in cards[:10]]
         blocks.append('DISTILLED EMPIRICAL & ANOMALY CARDS (.lemvo-cards.jsonl):\n' + '\n'.join(card_lines))
+
+    if isinstance(prefetched_lit, dict) and (prefetched_lit.get('paper_cards') or prefetched_lit.get('entries') or prefetched_lit.get('local_notes')):
+        blocks.append(
+            'PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS (fetched BEFORE candidate ranking):\n'
+            + json.dumps({
+                'queries': prefetched_lit.get('queries') or [],
+                'paper_cards': (prefetched_lit.get('paper_cards') or [])[:3],
+                'entries': (prefetched_lit.get('entries') or [])[:3],
+                'local_notes': [n.get('path') for n in (prefetched_lit.get('local_notes') or [])],
+            }, ensure_ascii=False, indent=2)[:3500]
+        )
 
     if isinstance(tournament, dict):
         blocks.append(
@@ -1179,11 +1428,11 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         )
 
     blocks.append(
-        'TWO-HOP INSIGHTPRO CROSS-DOMAIN COLLISION + FULL-PAPER WORKFLOW:\n'
-        '1. Discover domain units: `%s domains --q "<bottleneck keywords>" --limit 8`\n'
-        '2. Cross-domain collision (exclude own narrow domain): `%s collide --anomaly "<empirical anomaly from cards>" --exclude-domain "<same_domain>" --limit 10`\n'
-        '3. Expand promising entry/paper IDs (records immutable SHA-256 evidence in `.lemvo-evidence/ledger.jsonl`):\n'
-        '   `%s entry <entry_id>` and `%s papers <paper_id_1> <paper_id_2>`\n'
+        'TWO-HOP INSIGHTPRO + LOCAL LITERATURE WORKFLOW:\n'
+        '1. Note: citing a paper_id in evidence_refs requires opening the real paper card via `papers` / `paper`, not merely an entry.\n'
+        '2. Cross-domain or targeted lookup: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<anomaly>" --exclude-domain "<same_domain>" --limit 10`\n'
+        '3. Fetch real paper cards (records verified SHA-256 evidence in `.lemvo-evidence/ledger.jsonl`):\n'
+        '   `%s entry <entry_id>` and `%s papers <paper_id_1> <paper_id_2>` (or cite verified non-empty local `literature/*.md`).\n'
         '4. Read full method/loss sections before coding: `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`'
         % (ip_cmd, ip_cmd, ip_cmd, ip_cmd, ps_cmd)
     )
@@ -1192,8 +1441,10 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         schema_txt = (
             '{"decision":"ENTER_PAPER_MATRIX","summary":"...",'
             '"evidence_refs":{"insightpro_entry_ids":["..."],"insightpro_paper_ids":["..."],"literature_files":["literature/..."]},'
-            '"paper_matrix":{"winning_comparator_runs":["..."],"second_backbone_plan":"...",'
-            '"cross_benchmarks_plan":["bench1","bench2"],"sota_baselines_from_cards":["sota1","sota2"],"ablation_plan":["..."]}}'
+            '"paper_matrix":{"winning_comparator_runs":["..."],'
+            '"direct_parent_comparator":"<direct parent name + exact delta separation>",'
+            '"missing_critical_comparison":"<single most informative next comparison/measurement>",'
+            '"cross_benchmarks_plan":["bench1"],"ablation_plan":["..."]}}'
         )
     else:
         schema_txt = (
@@ -1205,7 +1456,7 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
             '"operator_diff":"<concrete structural/layer/data/objective diff; NOT LR/weight/prompt>","intervention_layer":"...",'
             '"falsifiable_prediction":"...","failure_conditions":"...",'
             '"delta_vs_neighbor":{"closest_prior_work":"...","borrowed_mechanism":"...","concrete_delta":"...","prior_pitfall_avoided":"..."},'
-            '"minimum_viable_dose":{"is_training":true,"train_examples_min":400,"benchmark_eval_size":2000,"eval_units_min":500,"rationale":"..."}},'
+            '"minimum_viable_dose":{"is_training":true,"train_examples_min":400,"benchmark_eval_size":2000,"eval_units_min":50,"rationale":"..."}},'
             '"evidence_refs":{"insightpro_entry_ids":["..."],"insightpro_paper_ids":["..."],"literature_files":["literature/..."]}}'
         )
 
@@ -1475,7 +1726,18 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     has_pending_receipts = bool(pending_receipts)
     raw_jobs = _raw_jobs_list()
     active_job_running = _has_active_job(raw_jobs)
+    branch_blocked_by_job = _active_job_blocks_ideation(raw_jobs, objective, branch, last)
     dag_handoff_override = bool(active_job_running and _dag_handoff_override(last, raw_jobs, pending_receipts))
+
+    active_bp = None
+    bp_override = False
+    if os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
+        active_bp, bp_override = _active_blueprint_for_dispatch(last, origin, objective)
+        if active_bp is not None and bp_override and not fixed_protocol_task:
+            objective = active_bp['derived_next_task']
+            origin = 'active-blueprint:' + str(active_bp.get('turn_id') or '')
+            kind = active_bp.get('derived_kind') or 'experiment'
+
     pi_verdict = None
     if has_strategy_data:
         pi_verdict = _run_pi_arbiter_if_needed(
@@ -1510,7 +1772,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     base_gate_eligible = bool(
         strategy
         and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
-        and not active_job_running
+        and not branch_blocked_by_job
         and not fixed_protocol_task
     )
     sandbox_grad_ready = bool(base_gate_eligible and strategy.get('sandbox_graduation_armed') is True)
@@ -1547,6 +1809,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     tension_anomaly_triggered = ic_info['tension_anomaly_triggered']
     idea_cadence_triggered = ic_info['idea_cadence_triggered']
     cards = None
+    prefetched_lit = None
     tournament = None
     deferred_objective = None
     pi_already_delivered = bool(
@@ -1560,8 +1823,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 cards = smod.distill_empirical_cards(Path('.'), snapshot=strategy)
             except Exception:
                 cards = []
+        if ideation_mode in ('hard_pivot', 'idea_checkpoint'):
+            prefetched_lit = _prefetch_ideation_literature(fields, strategy, cards or [], root=Path('.'))
+            atomic(td / 'prefetched-literature.json', prefetched_lit)
         if ideation_mode == 'hard_pivot':
-            tournament = _run_hard_pivot_tournament(td, engine, fields, strategy, cards or [], smod, run_pi_arbiter=run_pi_arbiter)
+            tournament = _run_hard_pivot_tournament(
+                td, engine, fields, strategy, cards or [], smod,
+                run_pi_arbiter=run_pi_arbiter, prefetched_lit=prefetched_lit,
+            )
         deferred_objective = objective
         kind = 'paper_matrix' if ideation_mode == 'paper_matrix' else 'ideation_checkpoint'
         if idea_gate_rejection_triggered:
@@ -1667,7 +1936,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     else:
         candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                            'research-log.md', 'prompt.txt']
-        for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', 'logs/experiments.jsonl', 'results.tsv'):
+        for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', '.lemvo-active-blueprint.json', 'logs/experiments.jsonl', 'results.tsv'):
             if extra_name not in candidate_files and Path(extra_name).is_file():
                 candidate_files.append(extra_name)
     lit_dir = Path('literature')
@@ -1805,6 +2074,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'paper_matrix_triggered': paper_matrix_triggered,
             'paper_matrix_pass_digest': (strategy or {}).get('paper_matrix_pass_digest') or '',
             'ideation_tournament_invoked': bool(isinstance(tournament, dict)),
+            'prefetched_literature_count': len((prefetched_lit or {}).get('paper_cards') or []) + len((prefetched_lit or {}).get('entries') or []),
+            'blueprint_in_context': Path(ACTIVE_BLUEPRINT).is_file(),
+            'blueprint_dispatched_turn_id': (active_bp.get('turn_id') if (isinstance(active_bp, dict) and not ideation_checkpoint_triggered) else None),
             'idea_decision_path': str(td / 'idea-decision.json'),
             'sandbox_graduation_triggered': sandbox_graduation_triggered,
             'sandbox_gate_toy_count': max(
@@ -1826,6 +2098,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         origin in ('previous-work-result.next_task', 'research-state.yaml')
         or origin.startswith('runtime-event+previous-work-result.next_task')
         or origin.startswith('runtime-event+research-state.yaml')
+        or (origin.startswith('active-blueprint:') and has_pending_receipts)
     )
     open_handoff = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
                     and (not active_job_running or dag_handoff_override)
@@ -1861,6 +2134,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'Read original files when needed; fingerprints identify unchanged sources, not a prohibition on reading. '
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
+    if isinstance(active_bp, dict) and not ideation_checkpoint_triggered and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
+        parts.append(
+            'ACTIVE VERIFIED BLUEPRINT HANDOFF (from accepted ideation turn %s; execute instead of reverting to stale sweeps unless new user guidance/receipts supersede it):\n%s' % (
+                active_bp.get('turn_id', '?'),
+                json.dumps({
+                    'decision': active_bp.get('decision'),
+                    'family_id': active_bp.get('family_id'),
+                    'derived_next_task': active_bp.get('derived_next_task'),
+                    'selected_candidate': active_bp.get('selected_candidate'),
+                    'paper_matrix': active_bp.get('paper_matrix'),
+                }, ensure_ascii=False, indent=2)[:2400],
+            )
+        )
     if has_pending_receipts:
         parts.append('DELIVERED JOB RECEIPTS: First harvest the measured outcomes with their conditions. '
                      'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
@@ -2047,7 +2333,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         elif ideation_checkpoint_triggered:
             parts.append(_build_ideation_checkpoint_prompt(
                 td, ideation_mode, strategy, cards or [], tournament, idea_gate_rejection_triggered,
-                t1_locked, deferred_objective,
+                t1_locked, deferred_objective, prefetched_lit=prefetched_lit,
             ))
         elif ideation_harvest_gate:
             parts.append(
@@ -2408,43 +2694,47 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                             paper_matrix_digest=(plan.get('paper_matrix_pass_digest') if plan.get('paper_matrix_triggered') else None),
                         )
                         norm = gate_res.get('normalized')
-                        if gate_res.get('decision') in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE') and isinstance(norm, dict):
-                            atomic(ACTIVE_BLUEPRINT, {
-                                'schema': 'lemvo-active-blueprint',
-                                'schema_version': VERSION,
-                                'turn_id': td.name,
-                                'decision': gate_res.get('decision'),
-                                'summary': norm.get('summary'),
-                                'bottleneck_diagnosis': norm.get('bottleneck_diagnosis'),
-                                'selected_candidate': norm.get('selected_candidate'),
-                                'evidence_refs': norm.get('evidence_refs'),
-                                'updated_utc': now(),
-                            })
+                        bp_doc = _blueprint_payload(td.name, gate_res.get('decision'), norm)
+                        if bp_doc is not None:
+                            atomic(ACTIVE_BLUEPRINT, bp_doc)
                     else:
                         smod.record_idea_gate_rejection(
                             Path('.'),
                             td.name,
                             gate_res.get('errors') or ['idea-decision.json failed deterministic gate verification'],
+                            mode=plan.get('ideation_mode'),
+                            paper_matrix_digest=(plan.get('paper_matrix_pass_digest') if plan.get('paper_matrix_triggered') else None),
+                            tension_digest=(plan.get('tension_anomaly_digest') if plan.get('tension_anomaly_triggered') else None),
                         )
                 except Exception:
                     pass
-        elif plan.get('macro_review_triggered') or plan.get('macro_review_advisory'):
-            if smod is not None:
-                try:
-                    smod.mark_macro_review(
-                        Path('.'),
-                        td.name,
-                        plan.get('macro_review_exp_count'),
-                        sandbox_gate_fired=bool(plan.get('sandbox_graduation_triggered')),
-                        toy_count=plan.get('sandbox_gate_toy_count'),
-                        model_scale_gate_fired=bool(plan.get('model_scale_graduation_triggered')),
-                        small_model_count=plan.get('small_model_gate_count'),
-                        diagnostic_gate_fired=bool(plan.get('diagnostic_churn_triggered')),
-                        diagnostic_count=plan.get('diagnostic_gate_count'),
-                        advisory_only=bool(plan.get('macro_review_advisory') and not plan.get('macro_review_triggered')),
-                    )
-                except Exception:
-                    pass
+        else:
+            bp_tid = plan.get('blueprint_dispatched_turn_id')
+            if bp_tid:
+                bp_cur = load(ACTIVE_BLUEPRINT, None)
+                if isinstance(bp_cur, dict) and bp_cur.get('turn_id') == bp_tid and bp_cur.get('status') == 'pending_execution':
+                    bp_cur = dict(bp_cur)
+                    bp_cur['status'] = 'executed'
+                    bp_cur['executed_by_turn'] = td.name
+                    bp_cur['executed_utc'] = now()
+                    atomic(ACTIVE_BLUEPRINT, bp_cur)
+            if plan.get('macro_review_triggered') or plan.get('macro_review_advisory'):
+                if smod is not None:
+                    try:
+                        smod.mark_macro_review(
+                            Path('.'),
+                            td.name,
+                            plan.get('macro_review_exp_count'),
+                            sandbox_gate_fired=bool(plan.get('sandbox_graduation_triggered')),
+                            toy_count=plan.get('sandbox_gate_toy_count'),
+                            model_scale_gate_fired=bool(plan.get('model_scale_graduation_triggered')),
+                            small_model_count=plan.get('small_model_gate_count'),
+                            diagnostic_gate_fired=bool(plan.get('diagnostic_churn_triggered')),
+                            diagnostic_count=plan.get('diagnostic_gate_count'),
+                            advisory_only=bool(plan.get('macro_review_advisory') and not plan.get('macro_review_triggered')),
+                        )
+                    except Exception:
+                        pass
     return result
 
 

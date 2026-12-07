@@ -153,11 +153,13 @@ def _load_json(path, default=None):
         return default
 
 
-def _extract_provenance_ids(payload):
+def _extract_provenance_ids(payload, cmd=None):
     entry_ids = []
     paper_ids = []
+    referenced_paper_ids = []
     domain_ids = []
     arxiv_ids = []
+    is_paper_card_cmd = cmd in ('paper', 'paper_by_arxiv', 'papers_batch')
 
     def _add(target, val):
         s = str(val or '').strip()
@@ -177,18 +179,19 @@ def _extract_provenance_ids(payload):
             _add(entry_ids, nid)
         elif isinstance(nid, str) and re.match(r'^[a-z0-9-]+-[IP]\d+$', nid):
             _add(entry_ids, nid)
-        if node.get('paper_id') is not None and str(node.get('paper_id')).isdigit():
+        is_full_paper_card = is_paper_card_cmd and (
+            'title' in node or 'source_card_available' in node or 'thesis' in node or 'problem' in node or 'insight' in node
+        )
+        if node.get('paper_id') is not None and str(node.get('paper_id')).isdigit() and is_full_paper_card:
             _add(paper_ids, str(node.get('paper_id')))
-        elif isinstance(nid, (int, str)) and str(nid).isdigit() and (
-            'title' in node or 'source_card_available' in node or 'thesis' in node
-        ):
+        elif isinstance(nid, (int, str)) and str(nid).isdigit() and is_full_paper_card:
             _add(paper_ids, str(nid))
         sp = node.get('supporting_papers')
         if isinstance(sp, list):
             for p in sp:
                 if str(p).isdigit():
-                    _add(paper_ids, str(p))
-        if node.get('arxiv'):
+                    _add(referenced_paper_ids, str(p))
+        if node.get('arxiv') and (is_full_paper_card or 'title' in node):
             _add(arxiv_ids, node.get('arxiv'))
         unit = node.get('unit')
         if isinstance(unit, str) and unit.strip():
@@ -208,6 +211,7 @@ def _extract_provenance_ids(payload):
     return {
         'entry_ids': entry_ids[:200],
         'paper_ids': paper_ids[:200],
+        'referenced_paper_ids': referenced_paper_ids[:200],
         'domain_ids': domain_ids[:100],
         'arxiv_ids': arxiv_ids[:100],
     }
@@ -305,6 +309,7 @@ class InsightProClient(object):
         if ids:
             row['entry_ids_returned'] = ids['entry_ids']
             row['paper_ids_returned'] = ids['paper_ids']
+            row['referenced_paper_ids'] = ids.get('referenced_paper_ids') or []
             row['domain_ids_returned'] = ids['domain_ids']
             row['arxiv_ids_returned'] = ids['arxiv_ids']
         if error:
@@ -334,7 +339,7 @@ class InsightProClient(object):
                             try:
                                 parsed = json.loads(raw_bytes.decode('utf-8'))
                                 if isinstance(parsed, dict) and parsed.get('ok') is True:
-                                    ids = _extract_provenance_ids(parsed.get('data'))
+                                    ids = _extract_provenance_ids(parsed.get('data'), cmd=cmd_label)
                                     self._record_ledger(
                                         cmd_label, method, full_url, api_path, clean_params,
                                         200, sha256_hex=sha, ids=ids, cache_hit=True,
@@ -365,7 +370,7 @@ class InsightProClient(object):
             cidx = {}
         cidx[ckey] = {'sha256': sha, 'ts_epoch': round(time.time(), 3), 'path': api_path}
         _atomic_write(self.cache_index_path, cidx)
-        ids = _extract_provenance_ids(parsed.get('data'))
+        ids = _extract_provenance_ids(parsed.get('data'), cmd=cmd_label)
         self._record_ledger(
             cmd_label, method, full_url, api_path, clean_params,
             status_code, sha256_hex=sha, ids=ids, cache_hit=False,
