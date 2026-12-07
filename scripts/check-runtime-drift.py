@@ -15,6 +15,8 @@ CANONICAL_FILES = (
     'autoloop-reference.sh',
     'configure-event-runtime.py',
     'event-wait.py',
+    'idea-gate.py',
+    'insightpro-client.py',
     'job-events.py',
     'lemvo-run.sh',
     'lemvo_common.py',

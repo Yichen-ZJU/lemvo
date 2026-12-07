@@ -96,3 +96,14 @@ python3 <templates>/research-strategy.py log-experiment \
 - **可执行替代方案与在途遥测并陈**：`audit_workspace_execution()` 汇总在途作业 ETA、未收割磁盘评测、零沉没成本的未启动队列项（`unstarted_queue_items`），以及当长基线在跑时已编写却零运行的候选脚本（`unvalidated_candidate_scripts`），供主控与 PI 并列权衡——**不因耗时长或慢实现告警自动杀作业**，GPU 小时默认仅作统计字段。
 - **并行选择权（Optionality）**：项目章程区分“最多可使用的授权 GPU”与“必须同时塞满所有 seed/arm/benchmark”。允许保留空闲 GPU，也允许将空卡先用于一个正交候选或新方法首轮有界验证，同时保留有价值的在途基线。
 - **PI 仲裁缓存与决策点一致性**：PI 缓存指纹纳入活跃作业、未消费终态/里程碑回执与未启动队列摘要；任何新回执到达或活跃作业/提案变化时，旧的 `WAIT_INFLIGHT` 裁决自动失效。
+
+## 10. Lemvo v3.1 主动构思检查点、InsightPro 两跳碰撞与确定性门禁（v3.1.0）
+
+- **本地经验压缩卡（`.lemvo-cards.jsonl`）与去锚定思考上下文**：每次进思考轮自动由 `research-strategy.py distill-cards` 将实测结论压缩为 `<4K` tokens 的 `EMPIRICAL_INSIGHT` 与 `ANOMALY_PROBLEM` 短卡；思考轮仅提供 `CHARTER.md` + `.lemvo-cards.jsonl` + `.lemvo-active-blueprint.json` + `literature/*.md`，隔离 94KB 历史流水账以打破护旧保守偏置。
+- **四信号主动唤醒与 `advisory` 防洗白**：
+  1. `idea_cadence_logical_runs`（默认每 4 个非 `T0` 非诊断逻辑实验、且未处于 `INCUBATING` 保护期时唤醒一轮零 GPU `idea_checkpoint`）；
+  2. `tension_anomaly_armed`（主指标提升但护栏/Retention/Swap/Recall 显著下跌时立即触发 `G04` 反常重归因）；
+  3. `t1_quota_gate_armed`（近 4 个非 `T0` 实验里 `>=3` 个为 `T1` 调参且 `0` 突破时锁死 `EXPLOIT_BOUNDED`，强制 `hard_pivot` 进 `T2/T3` 且须含 `>=1` 个 `T3` 候选）；
+  4. `paper_matrix_armed`（已有 `verified_pass_runs` 而尚无 `paper/EVIDENCE_MATRIX.md` 时自动转向 `PAPER_MATRIX_CHECKPOINT` 补齐跨底座/多基准/SOTA 对照/消融矩阵）。
+  同时普通 `advisory` 提醒结算时传 `advisory_only=True`，只推进 `last_macro_review_exp_count`，绝不洗白 `v3.1` 构思冷却计数。
+- **InsightPro 两跳机制碰撞 + `idea-gate.py` 确定性校验**：通过免 Key `templates/insightpro-client.py`（写入 `.lemvo-evidence/ledger.jsonl` 与 SHA-256 快照）用实测 `ANOMALY_PROBLEM` 做 `collide` 跨域机制检索，再由 `paper-search.py read` 读全文方法段；`hard_pivot` 轮外层拉起双隔离 Explorer（`G02 跨域迁移` vs `G03/G05 必选 T3 推翻前提`）与反保守 PI Selector（40% 瓶颈杠杆 / 40% 结构新颖度 / 20% 最小剂量）；`settle()` 调 `idea-gate.py` 校验 `operator_diff` 反换皮 `T1`、瓶颈层-干预层对齐、`minimum_viable_dose` 剂量下限与 `delta_vs_neighbor`（无后置新颖度否决），失败不崩进程、退回下一轮 `IDEA_GATE_REJECTION` 强制补正。

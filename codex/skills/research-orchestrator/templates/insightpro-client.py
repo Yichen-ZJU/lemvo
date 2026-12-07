@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Read-only InsightPro client with SHA-256 snapshot ledger (Python 3.6+ stdlib).
+
+Connects Lemvo ideation and paper-matrix checkpoints to the condensed InsightPro
+knowledge base (https://insightpro-api.einsia.ai, 105,159 problem/insight cards
+and 256,227 paper cards across 856 domains), writing immutable SHA-256 API
+snapshots to `.lemvo-evidence/` for deterministic verification by `idea-gate.py`.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import lemvo_common as _lc
+except ImportError:
+    _lc = None
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+DEFAULT_BASE_URL = 'https://insightpro-api.einsia.ai'
+DEFAULT_TIMEOUT = 15
+DEFAULT_RETRIES = 3
+DEFAULT_CACHE_TTL_SEC = 86400
+EVIDENCE_DIR_NAME = '.lemvo-evidence'
+SNAPSHOTS_SUBDIR = 'snapshots'
+CACHE_INDEX_NAME = 'cache_index.json'
+LEDGER_NAME = 'ledger.jsonl'
+RETRYABLE_HTTP_CODES = frozenset((429, 500, 502, 503, 504))
+ARXIV_ID_RE = re.compile(
+    r'(?:arxiv\s*:\s*)?((?:[a-z\-]+(?:\.[A-Z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)',
+    re.I,
+)
+CONSTRUCTIVE_FOOTER = (
+    'Constructive use only: borrow reusable mechanisms and map concrete delta_vs_neighbor; '
+    'avoid known prior_attempts pitfalls without imposing a post-breakthrough novelty veto.'
+)
+
+
+class InsightProError(RuntimeError):
+    """Raised when an InsightPro API configuration or request fails."""
+
+
+def _now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def normalize_base_url(raw=None):
+    url = str(raw or os.environ.get('INSIGHTPRO_API_BASE_URL') or DEFAULT_BASE_URL).strip()
+    if not url:
+        url = DEFAULT_BASE_URL
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme not in ('http', 'https')
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ('', '/')
+    ):
+        raise InsightProError(
+            'INSIGHTPRO_API_BASE_URL must be a clean root URL without credentials, query, or /api/v1: %s' % url
+        )
+    return url.rstrip('/')
+
+
+def normalize_arxiv_id(raw):
+    s = str(raw or '').strip()
+    if not s:
+        raise ValueError('Empty arXiv identifier')
+    s = re.sub(r'^https?://(?:www\.)?(?:arxiv|alphaxiv)\.org/(?:abs|pdf|html|overview)/', '', s, flags=re.I)
+    s = s.split('?', 1)[0].split('#', 1)[0].strip().strip('/')
+    s = re.sub(r'\.(?:pdf|md|html?)$', '', s, flags=re.I)
+    m = ARXIV_ID_RE.search(s)
+    cand = m.group(1) if m else s
+    return re.sub(r'v\d+$', '', cand, flags=re.I)
+
+
+def _has_proxy_env():
+    for key in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+        if os.environ.get(key, '').strip():
+            return True
+    return False
+
+
+def _atomic_write(path, value):
+    if _lc is not None:
+        _lc.atomic_write(path, value, indent=2, trailing_newline=True, fsync=False)
+        return
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / ('.tmp-%s-%d' % (p.name, os.getpid()))
+    if isinstance(value, str):
+        tmp.write_text(value, encoding='utf-8')
+    else:
+        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.replace(str(tmp), str(p))
+
+
+def _atomic_write_bytes(path, raw_bytes):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.is_file():
+        return
+    tmp = p.parent / ('.tmp-%s-%d' % (p.name, os.getpid()))
+    with tmp.open('wb') as fh:
+        fh.write(raw_bytes)
+        fh.flush()
+    os.replace(str(tmp), str(p))
+
+
+def _locked_append_jsonl(path, obj):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(obj, ensure_ascii=False) + '\n'
+    lock_path = p.parent / ('.' + p.name + '.lock')
+    if _lc is not None:
+        with _lc.locked_file(lock_path):
+            with p.open('a', encoding='utf-8') as fh:
+                fh.write(line)
+                fh.flush()
+        return
+    with lock_path.open('a+', encoding='utf-8') as lfh:
+        if fcntl is not None:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            with p.open('a', encoding='utf-8') as fh:
+                fh.write(line)
+                fh.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return default
+
+
+def _extract_provenance_ids(payload):
+    entry_ids = []
+    paper_ids = []
+    domain_ids = []
+    arxiv_ids = []
+
+    def _add(target, val):
+        s = str(val or '').strip()
+        if s and s not in target:
+            target.append(s)
+
+    def _scan(node):
+        if isinstance(node, list):
+            for it in node:
+                _scan(it)
+            return
+        if not isinstance(node, dict):
+            return
+        kind = str(node.get('kind') or '').strip().lower()
+        nid = node.get('id')
+        if isinstance(nid, str) and kind in ('insight', 'problem'):
+            _add(entry_ids, nid)
+        elif isinstance(nid, str) and re.match(r'^[a-z0-9-]+-[IP]\d+$', nid):
+            _add(entry_ids, nid)
+        if node.get('paper_id') is not None and str(node.get('paper_id')).isdigit():
+            _add(paper_ids, str(node.get('paper_id')))
+        elif isinstance(nid, (int, str)) and str(nid).isdigit() and (
+            'title' in node or 'source_card_available' in node or 'thesis' in node
+        ):
+            _add(paper_ids, str(nid))
+        sp = node.get('supporting_papers')
+        if isinstance(sp, list):
+            for p in sp:
+                if str(p).isdigit():
+                    _add(paper_ids, str(p))
+        if node.get('arxiv'):
+            _add(arxiv_ids, node.get('arxiv'))
+        unit = node.get('unit')
+        if isinstance(unit, str) and unit.strip():
+            _add(domain_ids, unit.strip())
+        doms = node.get('domains')
+        if isinstance(doms, list):
+            for d in doms:
+                if isinstance(d, str):
+                    _add(domain_ids, d)
+        if isinstance(nid, str) and 'counts' in node:
+            _add(domain_ids, nid)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _scan(v)
+
+    _scan(payload)
+    return {
+        'entry_ids': entry_ids[:200],
+        'paper_ids': paper_ids[:200],
+        'domain_ids': domain_ids[:100],
+        'arxiv_ids': arxiv_ids[:100],
+    }
+
+
+def _http_request(method, url, payload_bytes=None, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES):
+    headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'LemvoInsightProClient/3.1',
+    }
+    last_err = None
+    last_code = None
+    for attempt in range(max(1, int(retries) + 1)):
+        req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(getattr(resp, 'status', 200) or 200), resp.read()
+        except urllib.error.HTTPError as exc:
+            last_code = int(exc.code)
+            try:
+                err_body = exc.read().decode('utf-8', errors='replace')[:500]
+            except Exception:
+                err_body = str(exc)
+            last_err = 'HTTP %d: %s' % (last_code, err_body)
+            if last_code not in RETRYABLE_HTTP_CODES or attempt >= retries:
+                break
+        except (urllib.error.URLError, OSError) as exc:
+            if _has_proxy_env():
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(req, timeout=timeout) as resp:
+                        return int(getattr(resp, 'status', 200) or 200), resp.read()
+                except Exception as exc_direct:
+                    last_err = str(exc_direct)
+            else:
+                last_err = str(exc)
+            if attempt >= retries:
+                break
+        time.sleep(min(2.0, 0.25 * (2 ** attempt)))
+    raise InsightProError(last_err or 'Unknown request failure', )
+
+
+class InsightProClient(object):
+    """Read-only InsightPro HTTP client backed by SHA-256 snapshots in `.lemvo-evidence/`."""
+
+    def __init__(self, base_url=None, root='.', lang='en', timeout=DEFAULT_TIMEOUT,
+                 retries=DEFAULT_RETRIES, use_cache=True, cache_ttl_sec=DEFAULT_CACHE_TTL_SEC):
+        self.base_url = normalize_base_url(base_url)
+        self.root = Path(root)
+        self.lang = 'zh' if str(lang or '').strip().lower() == 'zh' else 'en'
+        self.timeout = max(2, int(timeout))
+        self.retries = max(0, int(retries))
+        self.use_cache = bool(use_cache)
+        self.cache_ttl_sec = max(0, int(cache_ttl_sec))
+        self.evidence_dir = self.root / EVIDENCE_DIR_NAME
+        self.snapshots_dir = self.evidence_dir / SNAPSHOTS_SUBDIR
+        self.cache_index_path = self.evidence_dir / CACHE_INDEX_NAME
+        self.ledger_path = self.evidence_dir / LEDGER_NAME
+
+    def _build_url(self, api_path, params=None):
+        if not api_path.startswith('/api/v1/') and api_path != '/health':
+            raise InsightProError('Only /health and /api/v1/* endpoints are supported: %s' % api_path)
+        qp = {}
+        if params:
+            for k, v in params.items():
+                if v is not None and str(v) != '':
+                    qp[str(k)] = v
+        if api_path != '/health' and 'lang' not in qp:
+            qp['lang'] = self.lang
+        if qp:
+            sorted_items = sorted(qp.items(), key=lambda kv: kv[0])
+            return self.base_url + api_path + '?' + urllib.parse.urlencode(sorted_items), qp
+        return self.base_url + api_path, qp
+
+    def _cache_key(self, method, full_url, payload_bytes):
+        body_digest = hashlib.sha256(payload_bytes or b'').hexdigest()
+        raw_key = '%s|%s|%s' % (method.upper(), full_url, body_digest)
+        return hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+
+    def _record_ledger(self, cmd, method, full_url, api_path, params, status,
+                       sha256_hex=None, ids=None, cache_hit=False, error=None):
+        row = {
+            'ts': _now_utc(),
+            'cmd': str(cmd or api_path),
+            'method': method,
+            'path': api_path,
+            'url': full_url,
+            'params': params or {},
+            'status': status,
+            'cache_hit': bool(cache_hit),
+        }
+        if sha256_hex:
+            row['sha256'] = sha256_hex
+        if ids:
+            row['entry_ids_returned'] = ids['entry_ids']
+            row['paper_ids_returned'] = ids['paper_ids']
+            row['domain_ids_returned'] = ids['domain_ids']
+            row['arxiv_ids_returned'] = ids['arxiv_ids']
+        if error:
+            row['error'] = str(error)[:400]
+        _locked_append_jsonl(self.ledger_path, row)
+
+    def request(self, api_path, params=None, body=None, cmd=None):
+        if body is not None and api_path != '/api/v1/papers/batch':
+            raise InsightProError('Only /api/v1/papers/batch accepts a POST payload')
+        full_url, clean_params = self._build_url(api_path, params)
+        payload_bytes = json.dumps(body, sort_keys=True).encode('utf-8') if body is not None else None
+        method = 'POST' if payload_bytes is not None else 'GET'
+        ckey = self._cache_key(method, full_url, payload_bytes)
+        cmd_label = cmd or api_path
+
+        if self.use_cache:
+            cidx = _load_json(self.cache_index_path, {})
+            if isinstance(cidx, dict) and ckey in cidx:
+                entry = cidx[ckey]
+                sha = entry.get('sha256')
+                ts_ep = float(entry.get('ts_epoch') or 0.0)
+                if sha and (time.time() - ts_ep) <= self.cache_ttl_sec:
+                    snap_file = self.snapshots_dir / ('%s.json' % sha)
+                    if snap_file.is_file():
+                        raw_bytes = snap_file.read_bytes()
+                        if hashlib.sha256(raw_bytes).hexdigest() == sha:
+                            try:
+                                parsed = json.loads(raw_bytes.decode('utf-8'))
+                                if isinstance(parsed, dict) and parsed.get('ok') is True:
+                                    ids = _extract_provenance_ids(parsed.get('data'))
+                                    self._record_ledger(
+                                        cmd_label, method, full_url, api_path, clean_params,
+                                        200, sha256_hex=sha, ids=ids, cache_hit=True,
+                                    )
+                                    return parsed
+                            except (ValueError, UnicodeError):
+                                pass
+
+        try:
+            status_code, raw_bytes = _http_request(
+                method, full_url, payload_bytes=payload_bytes,
+                timeout=self.timeout, retries=self.retries,
+            )
+            parsed = json.loads(raw_bytes.decode('utf-8'))
+            if not isinstance(parsed, dict) or parsed.get('ok') is not True or 'data' not in parsed:
+                raise InsightProError('Unexpected InsightPro response envelope from %s' % full_url)
+        except Exception as exc:
+            self._record_ledger(
+                cmd_label, method, full_url, api_path, clean_params,
+                'error', error=str(exc),
+            )
+            raise InsightProError('InsightPro request failed (%s): %s' % (api_path, exc))
+
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        _atomic_write_bytes(self.snapshots_dir / ('%s.json' % sha), raw_bytes)
+        cidx = _load_json(self.cache_index_path, {})
+        if not isinstance(cidx, dict):
+            cidx = {}
+        cidx[ckey] = {'sha256': sha, 'ts_epoch': round(time.time(), 3), 'path': api_path}
+        _atomic_write(self.cache_index_path, cidx)
+        ids = _extract_provenance_ids(parsed.get('data'))
+        self._record_ledger(
+            cmd_label, method, full_url, api_path, clean_params,
+            status_code, sha256_hex=sha, ids=ids, cache_hit=False,
+        )
+        return parsed
+
+    def stats(self):
+        return self.request('/api/v1/stats', cmd='stats')
+
+    def domains(self, q, limit=10, evidence=3):
+        ev_n = int(evidence) if not isinstance(evidence, bool) else (3 if evidence else 0)
+        return self.request(
+            '/api/v1/domains/search',
+            params={'q': q, 'limit': limit, 'evidence': ev_n},
+            cmd='domains',
+        )
+
+    def domain_overview(self, domain_id, limit=20):
+        safe_id = urllib.parse.quote(str(domain_id).strip(), safe='')
+        return self.request(
+            '/api/v1/domains/%s/overview' % safe_id,
+            params={'limit': limit},
+            cmd='domain_overview',
+        )
+
+    def search(self, q, kind=None, unit=None, fields=None, mode=None, sort=None, limit=15):
+        return self.request(
+            '/api/v1/search',
+            params={
+                'q': q, 'kind': kind, 'unit': unit, 'fields': fields,
+                'mode': mode, 'sort': sort, 'limit': limit,
+            },
+            cmd='search',
+        )
+
+    def semantic(self, q, kind=None, unit=None, sort=None, limit=12):
+        return self.request(
+            '/api/v1/search/semantic',
+            params={'q': q, 'kind': kind, 'unit': unit, 'sort': sort, 'limit': limit},
+            cmd='semantic',
+        )
+
+    def collide(self, anomaly, exclude_domains=(), kind=None, limit=10):
+        excl = set()
+        for item in (exclude_domains or ()):
+            for part in str(item).split(','):
+                s = part.strip().lower()
+                if s:
+                    excl.add(s)
+        fetch_limit = min(40, max(15, int(limit) * 3))
+        collected = []
+        seen_ids = set()
+        errors = []
+        for method_name, fn in (('semantic', self.semantic), ('search', self.search)):
+            try:
+                if method_name == 'semantic':
+                    resp = fn(anomaly, kind=kind, limit=fetch_limit)
+                else:
+                    if len(collected) >= limit:
+                        break
+                    resp = fn(anomaly, kind=kind, mode='any', limit=fetch_limit)
+                rows = resp.get('data') if isinstance(resp.get('data'), list) else []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    eid = row.get('id')
+                    unit = str(row.get('unit') or '').strip().lower()
+                    if not eid or eid in seen_ids:
+                        continue
+                    if unit and unit in excl:
+                        continue
+                    seen_ids.add(eid)
+                    item = dict(row)
+                    item['_match_channel'] = method_name
+                    collected.append(item)
+            except Exception as exc:
+                errors.append('%s: %s' % (method_name, exc))
+        if not collected and errors:
+            raise InsightProError('; '.join(errors))
+        return {
+            'ok': True,
+            'anomaly': anomaly,
+            'excluded_domains': sorted(excl),
+            'count': min(limit, len(collected)),
+            'data': collected[:limit],
+            'errors': errors,
+        }
+
+    def entry(self, entry_id):
+        safe_id = urllib.parse.quote(str(entry_id).strip(), safe='')
+        return self.request('/api/v1/entries/%s' % safe_id, cmd='entry')
+
+    def paper(self, id_or_arxiv):
+        raw = str(id_or_arxiv or '').strip()
+        if re.fullmatch(r'\d{1,20}', raw):
+            return self.request('/api/v1/papers/%s' % raw, cmd='paper')
+        bare = normalize_arxiv_id(raw)
+        return self.request('/api/v1/papers/by-arxiv', params={'id': bare}, cmd='paper_by_arxiv')
+
+    def papers_batch(self, paper_ids):
+        clean_ids = []
+        for pid in paper_ids:
+            s = str(pid).strip()
+            if not re.fullmatch(r'\d{1,20}', s):
+                raise InsightProError('Batch lookup requires numeric InsightPro paper IDs, got: %s' % pid)
+            clean_ids.append(int(s))
+        if not clean_ids:
+            raise InsightProError('At least one numeric paper_id is required')
+        return self.request('/api/v1/papers/batch', body={'ids': clean_ids[:50]}, cmd='papers_batch')
+
+
+def _format_entry_short(row):
+    techs = []
+    for t in (row.get('techniques') or [])[:6]:
+        if isinstance(t, dict) and t.get('name'):
+            techs.append(str(t['name']))
+        elif isinstance(t, str):
+            techs.append(t)
+    lines = [
+        '[%s] (%s | domain=%s | papers=%s)' % (
+            row.get('id', '?'),
+            row.get('kind', '?'),
+            row.get('unit', '?'),
+            row.get('paper_count', len(row.get('supporting_papers') or [])),
+        ),
+        '  statement: %s' % (row.get('statement') or ''),
+    ]
+    if row.get('mechanism'):
+        lines.append('  mechanism: %s' % row['mechanism'])
+    if row.get('scope'):
+        lines.append('  scope: %s' % row['scope'])
+    if techs:
+        lines.append('  techniques: %s' % ', '.join(techs))
+    if row.get('supporting_papers'):
+        lines.append('  supporting_papers: %s' % ', '.join(str(x) for x in row['supporting_papers'][:8]))
+    return '\n'.join(lines)
+
+
+def _format_paper_card(p):
+    if not isinstance(p, dict):
+        return str(p)
+    tpl_ps = Path(__file__).resolve().with_name('paper-search.py')
+    lines = [
+        'PAPER CARD [paper_id=%s | arxiv=%s | venue=%s %s]' % (
+            p.get('paper_id') or p.get('id', '?'),
+            p.get('arxiv') or 'n/a',
+            p.get('venue') or 'n/a',
+            p.get('year') or '',
+        ),
+        'Title: %s' % (p.get('title') or 'Untitled'),
+    ]
+    if p.get('thesis'):
+        lines.append('Thesis: %s' % p['thesis'])
+    prob = p.get('problem') if isinstance(p.get('problem'), dict) else {}
+    if prob.get('statement'):
+        lines.append('Problem: %s' % prob['statement'])
+    if prob.get('why_hard'):
+        lines.append('Why hard: %s' % prob['why_hard'])
+    priors = prob.get('prior_attempts') or []
+    if priors:
+        lines.append('Prior attempts (pitfall audit):')
+        for pa in priors[:4]:
+            if isinstance(pa, dict):
+                lines.append('  - %s -> why_insufficient: %s' % (pa.get('approach', '?'), pa.get('why_insufficient', '?')))
+    ins = p.get('insight') if isinstance(p.get('insight'), dict) else {}
+    if ins.get('mechanism'):
+        lines.append('Mechanism: %s' % ins['mechanism'])
+    if ins.get('works_when'):
+        lines.append('Works when: %s' % ins['works_when'])
+    if ins.get('fails_when'):
+        lines.append('Fails when: %s' % ins['fails_when'])
+    if ins.get('novelty_relative'):
+        lines.append('Delta vs prior work: %s' % ins['novelty_relative'])
+    ev = p.get('evaluation') if isinstance(p.get('evaluation'), dict) else {}
+    if ev:
+        lines.append('Evaluation: baselines=%s | metrics=%s | ablations=%s' % (
+            ev.get('baselines') or [], ev.get('metrics') or [], ev.get('ablations') or [],
+        ))
+    if p.get('boundaries'):
+        lines.append('Boundaries: %s' % '; '.join(str(b) for b in p['boundaries'][:4]))
+    if p.get('arxiv'):
+        lines.append('Two-hop full-method command: python3 %s read %s --mode full --section "Method|Loss|Algorithm"' % (
+            tpl_ps, p['arxiv'],
+        ))
+    return '\n'.join(lines)
+
+
+def _format_human(cmd, res):
+    data = res.get('data') if isinstance(res, dict) else res
+    lines = []
+    if cmd == 'stats' and isinstance(data, dict):
+        lines.append('InsightPro Corpus Stats: papers=%s source_cards=%s domains=%s entries=%s (%s)' % (
+            data.get('papers'), data.get('source_cards'), data.get('domains'),
+            data.get('entries'), json.dumps(data.get('by_kind') or {}),
+        ))
+    elif cmd == 'domains' and isinstance(data, list):
+        for d in data:
+            cnt = d.get('counts') or {}
+            lines.append('* %s (%s): problems=%s insights=%s papers=%s' % (
+                d.get('id'), d.get('name'), cnt.get('problems'), cnt.get('insights'), cnt.get('papers'),
+            ))
+            for m in (d.get('matches') or [])[:3]:
+                lines.append('    - [%s] %s' % (m.get('id'), m.get('statement')))
+    elif cmd == 'domain' and isinstance(data, dict):
+        lines.append('Domain %s: %s (counts=%s)' % (data.get('id'), data.get('name'), json.dumps(data.get('counts') or {})))
+        for p in (data.get('problems') or [])[:5]:
+            lines.append(_format_entry_short(p))
+        for ins in (data.get('insights') or [])[:5]:
+            lines.append(_format_entry_short(ins))
+    elif cmd in ('search', 'semantic', 'collide') and isinstance(data, list):
+        if cmd == 'collide':
+            lines.append('Cross-domain collisions (excluded=%s, count=%d):' % (
+                res.get('excluded_domains'), len(data),
+            ))
+        for item in data:
+            lines.append(_format_entry_short(item))
+    elif cmd == 'entry' and isinstance(data, dict):
+        lines.append(_format_entry_short(data))
+    elif cmd == 'paper' and isinstance(data, dict):
+        lines.append(_format_paper_card(data))
+    elif cmd == 'papers':
+        plist = data.get('papers') if isinstance(data, dict) else data
+        if isinstance(plist, list):
+            for p in plist:
+                lines.append(_format_paper_card(p))
+                lines.append('---')
+        else:
+            lines.append(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        lines.append(json.dumps(res, ensure_ascii=False, indent=2))
+    lines.append('')
+    lines.append('> ' + CONSTRUCTIVE_FOOTER)
+    return '\n'.join(lines)
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--root', default=argparse.SUPPRESS, help='Project root directory')
+    common.add_argument('--base-url', default=argparse.SUPPRESS, help='InsightPro root URL')
+    common.add_argument('--lang', choices=('en', 'zh'), default=argparse.SUPPRESS, help='Response language')
+    common.add_argument('--timeout', type=int, default=argparse.SUPPRESS, help='HTTP timeout seconds')
+    common.add_argument('--no-cache', action='store_true', default=argparse.SUPPRESS, help='Disable local snapshot cache')
+    common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Emit raw JSON output')
+
+    parser = argparse.ArgumentParser(description=__doc__, parents=[common])
+    sub = parser.add_subparsers(dest='command')
+
+    sub.add_parser('stats', parents=[common])
+
+    p_doms = sub.add_parser('domains', parents=[common])
+    p_doms.add_argument('--q', required=True)
+    p_doms.add_argument('--limit', type=int, default=10)
+    p_doms.add_argument('--no-evidence', action='store_true')
+
+    p_dom = sub.add_parser('domain', parents=[common])
+    p_dom.add_argument('domain_id')
+    p_dom.add_argument('--limit', type=int, default=20)
+
+    p_srch = sub.add_parser('search', parents=[common])
+    p_srch.add_argument('query')
+    p_srch.add_argument('--kind', choices=('insight', 'problem'))
+    p_srch.add_argument('--domain', dest='unit')
+    p_srch.add_argument('--fields')
+    p_srch.add_argument('--mode', choices=('all', 'any'))
+    p_srch.add_argument('--sort')
+    p_srch.add_argument('--limit', type=int, default=15)
+
+    p_sem = sub.add_parser('semantic', parents=[common])
+    p_sem.add_argument('query')
+    p_sem.add_argument('--kind', choices=('insight', 'problem'))
+    p_sem.add_argument('--domain', dest='unit')
+    p_sem.add_argument('--sort')
+    p_sem.add_argument('--limit', type=int, default=12)
+
+    p_col = sub.add_parser('collide', parents=[common])
+    p_col.add_argument('--anomaly', required=True)
+    p_col.add_argument('--exclude-domain', action='append', default=[])
+    p_col.add_argument('--kind', choices=('insight', 'problem'))
+    p_col.add_argument('--limit', type=int, default=10)
+
+    p_ent = sub.add_parser('entry', parents=[common])
+    p_ent.add_argument('entry_id')
+
+    p_pap = sub.add_parser('paper', parents=[common])
+    p_pap.add_argument('id_or_arxiv')
+
+    p_paps = sub.add_parser('papers', parents=[common])
+    p_paps.add_argument('paper_ids', nargs='+')
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 64
+
+    try:
+        root_dir = getattr(args, 'root', '.') or '.'
+        base_url = getattr(args, 'base_url', None)
+        lang_val = getattr(args, 'lang', 'en') or 'en'
+        timeout_val = getattr(args, 'timeout', DEFAULT_TIMEOUT)
+        no_cache_val = bool(getattr(args, 'no_cache', False))
+        json_out = bool(getattr(args, 'json', False))
+        client = InsightProClient(
+            base_url=base_url,
+            root=root_dir,
+            lang=lang_val,
+            timeout=timeout_val,
+            use_cache=not no_cache_val,
+        )
+        if args.command == 'stats':
+            res = client.stats()
+        elif args.command == 'domains':
+            res = client.domains(args.q, limit=args.limit, evidence=(0 if args.no_evidence else 3))
+        elif args.command == 'domain':
+            res = client.domain_overview(args.domain_id, limit=args.limit)
+        elif args.command == 'search':
+            res = client.search(
+                args.query, kind=args.kind, unit=args.unit, fields=args.fields,
+                mode=args.mode, sort=args.sort, limit=args.limit,
+            )
+        elif args.command == 'semantic':
+            res = client.semantic(args.query, kind=args.kind, unit=args.unit, sort=args.sort, limit=args.limit)
+        elif args.command == 'collide':
+            res = client.collide(
+                args.anomaly, exclude_domains=args.exclude_domain, kind=args.kind, limit=args.limit,
+            )
+        elif args.command == 'entry':
+            res = client.entry(args.entry_id)
+        elif args.command == 'paper':
+            res = client.paper(args.id_or_arxiv)
+        elif args.command == 'papers':
+            res = client.papers_batch(args.paper_ids)
+        else:
+            parser.print_help()
+            return 64
+    except InsightProError as exc:
+        print('ERROR: %s' % exc, file=sys.stderr)
+        return 1
+
+    if json_out:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(_format_human(args.command, res))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -19,6 +19,8 @@ WORK_UNIT_PATH = TPL_DIR / 'work-unit.py'
 JOB_EVENTS_PATH = TPL_DIR / 'job-events.py'
 PAPER_SEARCH_PATH = TPL_DIR / 'paper-search.py'
 SUPPORT_PATH = TPL_DIR / 'runtime-support.py'
+INSIGHTPRO_CLIENT_PATH = TPL_DIR / 'insightpro-client.py'
+IDEA_GATE_PATH = TPL_DIR / 'idea-gate.py'
 
 
 def _load(path, name):
@@ -363,7 +365,7 @@ class StrategyEngineTests(unittest.TestCase):
             r'\btext\s*=',
             r'\bfromisoformat\b',
         ]
-        for path in (STRATEGY_PATH, WORK_UNIT_PATH, JOB_EVENTS_PATH, PAPER_SEARCH_PATH):
+        for path in (STRATEGY_PATH, WORK_UNIT_PATH, JOB_EVENTS_PATH, PAPER_SEARCH_PATH, INSIGHTPRO_CLIENT_PATH, IDEA_GATE_PATH):
             src = path.read_text(encoding='utf-8')
             for pat in forbidden:
                 self.assertIsNone(re.search(pat, src), '%s matched forbidden py3.6 pattern %s' % (path.name, pat))

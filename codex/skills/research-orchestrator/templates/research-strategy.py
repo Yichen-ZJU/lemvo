@@ -33,11 +33,14 @@ PORTFOLIO_FILE = '.lemvo-portfolio.json'
 JOBS_HISTORY_FILE = '.lemvo-jobs-history.jsonl'
 HYPOTHESIS_LEDGER_FILE = '.lemvo-hypothesis-ledger.json'
 PI_VERDICTS_FILE = '.lemvo-pi-verdicts.jsonl'
+EMPIRICAL_CARDS_FILE = '.lemvo-cards.jsonl'
+ACTIVE_BLUEPRINT_FILE = '.lemvo-active-blueprint.json'
 EXPERIMENTS_LOG = 'logs/experiments.jsonl'
 RESULTS_TSV = 'results.tsv'
 TAXONOMY_LOG = 'logs/failure-taxonomy.jsonl'
 VALID_TIERS = ('T0', 'T1', 'T2', 'T3')
 VALID_REVIEW_MODES = ('advisory', 'gate')
+VALID_IC_MODES = ('auto', 'gate', 'advisory', 'off')
 VALID_PI_MODES = ('on_demand', 'off', 'always')
 DEFAULT_POLICY = {
     'enabled': True,
@@ -55,6 +58,13 @@ DEFAULT_POLICY = {
     'target_min_model_b': None,
     'noise_band': None,
     'direction': 'maximize',
+    'idea_cadence_logical_runs': 4,
+    'idea_checkpoint_mode': 'auto',
+    't1_window_size': 4,
+    't1_lock_min_count': 3,
+    'tension_anomaly_enabled': True,
+    'paper_matrix_enabled': True,
+    'min_nontrivial_train_examples': 250,
 }
 
 _NON_COMPLETED_STATES = (
@@ -202,6 +212,20 @@ _CANDIDATE_SCRIPT_RE = re.compile(
     r'^(?!audit_|score_|test_)(?:.*(?:step|policy|grounded|candidate|verifier)[_-]?eval|.*eval[_-]?(?:step|grounded|policy)|.*_steps?[_-]?(?:policy|eval)\.py$|grounded[_-]stage\d+\.py$)',
     re.I,
 )
+_LOWER_BETTER_SEC_RE = re.compile(
+    r'(?:chair|halluc|err(?:or)?|loss|latency|sec(?:onds)?|ms|cap(?:s|_rate)?|fpr|token|fwd|ppl|perplex)',
+    re.I,
+)
+_GUARD_FAIL_WORD_RE = re.compile(
+    r'\b(?:fail(?:ed)?|violat(?:ed)?|regress(?:ed|ion)?|drop(?:ped)?|collaps(?:ed|e)|broken|false)\b',
+    re.I,
+)
+_GUARD_DELTA_KEY_RE = re.compile(
+    r'(?:retention|recall|swap|guard|docvqa|tqa|inv(?:ariant)?|ood|ground(?:ed)?)[_-]?delta$',
+    re.I,
+)
+_TRAIN_DOSE_KEYS = ('train_rows', 'train_examples', 'n_train', 'train_limit', 'train_pairs', 'examples')
+_EVAL_DOSE_KEYS = ('infer_rows', 'n_eval', 'eval_limit', 'eval_rows', 'total', 'n')
 
 
 def now_utc():
@@ -283,6 +307,13 @@ def _normalize_direction(val):
 def _normalize_review_mode(val):
     s = str(val or '').strip().lower()
     if s in VALID_REVIEW_MODES:
+        return s
+    return None
+
+
+def _normalize_ic_mode(val):
+    s = str(val or '').strip().lower()
+    if s in VALID_IC_MODES:
         return s
     return None
 
@@ -427,6 +458,20 @@ def _state_strategy_hints(root):
                 f = _to_float(v)
                 if f is not None and f > 0:
                     hints['target_min_model_b'] = f
+            elif k == 'idea_cadence_logical_runs' and in_strategy:
+                try:
+                    hints['idea_cadence_logical_runs'] = max(0, int(v))
+                except ValueError:
+                    pass
+            elif k == 'idea_checkpoint_mode' and in_strategy:
+                icm = _normalize_ic_mode(v)
+                if icm:
+                    hints['idea_checkpoint_mode'] = icm
+            elif k in ('tension_anomaly_enabled', 'paper_matrix_enabled') and in_strategy:
+                try:
+                    hints[k] = _parse_bool(v)
+                except ValueError:
+                    pass
         if declared:
             hints['declared_metrics'] = declared
             hints.setdefault('primary_metric', declared[0])
@@ -442,22 +487,29 @@ def load_policy(root=Path('.')):
     pol = dict(DEFAULT_POLICY)
     hints = _state_strategy_hints(root)
     explicit_direction = 'direction' in hints
+    explicit_mr_mode = 'macro_review_mode' in hints
+    explicit_ic_mode = 'idea_checkpoint_mode' in hints
     pol.update(hints)
     file_pol = load_json(root / STRATEGY_POLICY, None)
     if isinstance(file_pol, dict):
         if isinstance(file_pol.get('enabled'), bool):
             pol['enabled'] = file_pol['enabled']
-        for int_key, lo in (('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1), ('shared_hypothesis_budget', 2), ('max_consecutive_toy_runs', 1), ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1)):
+        for int_key, lo in (
+            ('macro_review_threshold', 0), ('incubation_budget', 1), ('family_saturation_runs', 1),
+            ('shared_hypothesis_budget', 2), ('max_consecutive_toy_runs', 1),
+            ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1),
+            ('idea_cadence_logical_runs', 0), ('t1_window_size', 2), ('t1_lock_min_count', 2),
+            ('min_nontrivial_train_examples', 50),
+        ):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
                 pol[int_key] = v
         pm_mode = _normalize_pi_mode(file_pol.get('pi_arbiter_mode'))
         if pm_mode:
             pol['pi_arbiter_mode'] = pm_mode
-        if isinstance(file_pol.get('allow_synthetic_campaign'), bool):
-            pol['allow_synthetic_campaign'] = file_pol['allow_synthetic_campaign']
-        if isinstance(file_pol.get('allow_small_model_campaign'), bool):
-            pol['allow_small_model_campaign'] = file_pol['allow_small_model_campaign']
+        for bool_k in ('allow_synthetic_campaign', 'allow_small_model_campaign', 'tension_anomaly_enabled', 'paper_matrix_enabled'):
+            if isinstance(file_pol.get(bool_k), bool):
+                pol[bool_k] = file_pol[bool_k]
         tmb = _to_float(file_pol.get('target_min_model_b'))
         if tmb is not None and tmb > 0:
             pol['target_min_model_b'] = tmb
@@ -471,6 +523,11 @@ def load_policy(root=Path('.')):
         rm = _normalize_review_mode(file_pol.get('macro_review_mode'))
         if rm:
             pol['macro_review_mode'] = rm
+            explicit_mr_mode = True
+        icm = _normalize_ic_mode(file_pol.get('idea_checkpoint_mode'))
+        if icm:
+            pol['idea_checkpoint_mode'] = icm
+            explicit_ic_mode = True
         pm = file_pol.get('primary_metric')
         if isinstance(pm, str) and pm.strip():
             pol['primary_metric'] = pm.strip()
@@ -485,6 +542,19 @@ def load_policy(root=Path('.')):
     env_mode = _normalize_review_mode(os.environ.get('LEMVO_MACRO_REVIEW_MODE'))
     if env_mode:
         pol['macro_review_mode'] = env_mode
+        explicit_mr_mode = True
+    env_ic_mode = _normalize_ic_mode(os.environ.get('LEMVO_IDEA_CHECKPOINT_MODE'))
+    if env_ic_mode:
+        pol['idea_checkpoint_mode'] = env_ic_mode
+        explicit_ic_mode = True
+    env_ic_cad = os.environ.get('LEMVO_IDEA_CADENCE_RUNS')
+    if env_ic_cad is not None and env_ic_cad.strip() != '':
+        try:
+            nc = int(env_ic_cad.strip())
+            if nc >= 0:
+                pol['idea_cadence_logical_runs'] = nc
+        except ValueError:
+            pass
     env_sh_budget = os.environ.get('LEMVO_SHARED_HYPOTHESIS_BUDGET')
     if env_sh_budget is not None and env_sh_budget.strip() != '':
         try:
@@ -538,6 +608,8 @@ def load_policy(root=Path('.')):
         if tmb is not None and tmb > 0:
             pol['target_min_model_b'] = tmb
     pol['_explicit_direction'] = explicit_direction
+    pol['_explicit_macro_review_mode'] = explicit_mr_mode
+    pol['_explicit_idea_checkpoint_mode'] = explicit_ic_mode
     return pol
 
 
@@ -3077,6 +3149,102 @@ def load_failure_taxonomies(root=Path('.')):
     return rows
 
 
+def _logical_run_key(exp_id, fam, rec):
+    """Strip seed/version suffixes so multi-seed replicates share one logical run identity."""
+    stem = re.sub(r'[-_](?:seed[-_]?\d+|s\d+|v\d+|retry\d*)$', '', str(exp_id or '').strip().lower())
+    pred_id = str(rec.get('prediction_id') or '').strip().lower()
+    return '%s|%s' % (str(fam or '').strip().lower(), pred_id or stem or str(exp_id or '').lower())
+
+
+def _extract_positive_int_from_containers(rec, keys):
+    containers = [rec]
+    for ck in ('config', 'params', 'metrics', 'result'):
+        c = rec.get(ck)
+        if isinstance(c, dict):
+            containers.append(c)
+    for box in containers:
+        for k in keys:
+            if k in box:
+                v = _to_float(box.get(k))
+                if v is not None and v > 0 and v.is_integer():
+                    return int(v)
+    return None
+
+
+def _detect_dose_mismatch(rec, exp_id, fam, bt, diag_rec, fid_cls, min_train_ex=250):
+    if bt or diag_rec or fid_cls == 'toy_or_micro':
+        return None
+    train_n = _extract_positive_int_from_containers(rec, _TRAIN_DOSE_KEYS)
+    if train_n is None or train_n <= 0 or train_n >= min_train_ex:
+        return None
+    eval_n = _extract_positive_int_from_containers(rec, _EVAL_DOSE_KEYS)
+    if eval_n is None:
+        txt = ' '.join(str(rec.get(k) or '') for k in ('metric', 'outcome', 'detail', 'summary'))
+        m = re.search(r'\b\d+\s*/\s*(\d{4,})\b', txt)
+        if m:
+            eval_n = int(m.group(1))
+    if eval_n is not None and eval_n >= 1000:
+        return {
+            'exp_id': exp_id,
+            'family_id': fam,
+            'train_examples': train_n,
+            'eval_units': eval_n,
+        }
+    return None
+
+
+def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val, noise_band,
+                            collected, baseline_endpoints):
+    """Detect primary gain accompanied by significant secondary/guard metric regression."""
+    if metric is None or anchor_val is None:
+        return None
+    p_delta = (anchor_val - metric) if rec_dir == 'minimize' else (metric - anchor_val)
+    small_scale = (abs(metric) <= 1.5 and abs(anchor_val) <= 1.5)
+    pos_thr = max(0.005 if small_scale else 0.5, (float(noise_band) * 0.25) if noise_band else 0.0)
+    if p_delta <= pos_thr:
+        return None
+
+    drops = []
+    guard_str = str(rec.get('guard') or '').strip()
+    if guard_str and _GUARD_FAIL_WORD_RE.search(guard_str) and not re.search(r'\b(?:pass|ok|unchanged|none|0)\b', guard_str, re.I):
+        drops.append('guard=%s' % guard_str[:60])
+
+    # Explicit negative *_delta fields on secondary/guard endpoints
+    for container in [rec] + [rec.get(ck) for ck in ('metrics', 'result') if isinstance(rec.get(ck), dict)]:
+        for k, v in container.items():
+            if not _GUARD_DELTA_KEY_RE.search(str(k)):
+                continue
+            dv = _to_float(v)
+            if dv is None:
+                continue
+            neg_thr = -0.015 if abs(dv) <= 1.5 else -1.5
+            if dv <= neg_thr:
+                drops.append('%s=%.4g' % (k, dv))
+
+    # Compare secondary endpoints against recorded scope baselines
+    if isinstance(collected, dict) and isinstance(baseline_endpoints, dict):
+        for ek, eval_v in collected.items():
+            if ek == m_key or _LOWER_BETTER_SEC_RE.search(ek) or _is_control_metric_key(ek):
+                continue
+            if ek in baseline_endpoints:
+                bval = baseline_endpoints[ek]
+                sec_scale_small = (abs(bval) <= 1.5 and abs(eval_v) <= 1.5)
+                neg_thr = -0.015 if sec_scale_small else -1.5
+                sdiff = float(eval_v) - float(bval)
+                if sdiff <= neg_thr:
+                    drops.append('%s %.4g->%.4g (%.4g)' % (ek, bval, eval_v, sdiff))
+
+    if not drops:
+        return None
+    return {
+        'exp_id': exp_id,
+        'family_id': fam,
+        'primary_metric': m_key,
+        'primary_delta': round(p_delta, 4),
+        'secondary_drops': drops[:4],
+    }
+
+
 def analyze(root=Path('.')):
     root = Path(root)
     pol = load_policy(root)
@@ -3157,11 +3325,23 @@ def analyze(root=Path('.')):
 
     anchors_by_scope = {}
     scope_baselines = {}
+    scope_endpoint_baselines = {}
     primary_scope_key = None
     prediction_groups = {}
     generic_pred_registry = {}
     seen_logical_attempts = {}
     logged_result_stems = set()
+    tension_anomalies = []
+    dose_mismatch_warnings = []
+    if 'last_idea_checkpoint_exp_count' in state:
+        last_ic_exp_count = int(state.get('last_idea_checkpoint_exp_count') or 0)
+    elif str(state.get('macro_review_mode') or '').lower() == 'gate':
+        last_ic_exp_count = int(state.get('last_macro_review_exp_count') or 0)
+    else:
+        last_ic_exp_count = 0
+    non_t0_logical_keys_since_ic = []
+    recent_tiers_since_ic = []
+    recent_bt_since_ic = []
 
     def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None):
         pid, pclaim = infer_prediction_group(
@@ -3275,7 +3455,7 @@ def analyze(root=Path('.')):
         eval_contract = str(rec.get('eval_contract') or res_dict.get('eval_contract') or 'default')
         split = str(rec.get('split') or res_dict.get('split') or 'default')
 
-        metric, metric_name, _ = _extract_observations(rec, declared_metrics=declared_metrics)
+        metric, metric_name, collected_endpoints = _extract_observations(rec, declared_metrics=declared_metrics)
         rec_explicit_dir = _normalize_direction(rec.get('direction'))
         if rec_explicit_dir is None and isinstance(rec.get('higher_is_better'), bool):
             rec_explicit_dir = 'maximize' if rec.get('higher_is_better') else 'minimize'
@@ -3513,12 +3693,29 @@ def analyze(root=Path('.')):
             cur_exp = cur_anchor['exp_id'] if cur_anchor else None
             cur_fam = cur_anchor['family_id'] if cur_anchor else None
 
+            ep_scope = (eval_contract, split)
+            ep_base = scope_endpoint_baselines.get(ep_scope)
+            t_anom = _detect_tension_anomaly(
+                rec, exp_id, fam, metric, m_key, rec_dir, cur_val, noise_band,
+                collected_endpoints, ep_base,
+            )
+            if t_anom and not diag_rec and not _is_rejected_or_invalid_baseline(rec):
+                tension_anomalies.append(t_anom)
+            if ep_scope not in scope_endpoint_baselines and collected_endpoints and not _is_rejected_or_invalid_baseline(rec):
+                scope_endpoint_baselines[ep_scope] = dict(collected_endpoints)
+
             bt = is_breakthrough(
                 rec, cur_val, noise_band, rec_dir,
                 declared_metrics=declared_metrics,
                 anchor_exp_id=cur_exp,
                 anchor_family=cur_fam,
             )
+            dm_warn = _detect_dose_mismatch(
+                rec, exp_id, fam, bt, diag_rec, fid_cls,
+                min_train_ex=max(50, int(pol.get('min_nontrivial_train_examples') or 250)),
+            )
+            if dm_warn:
+                dose_mismatch_warnings.append(dm_warn)
             if scope_key not in scope_baselines and not _is_rejected_or_invalid_baseline(rec):
                 scope_baselines[scope_key] = metric
             if fid_cls == 'real_or_standard' and not diag_rec:
@@ -3619,6 +3816,19 @@ def analyze(root=Path('.')):
                 else:
                     if not (tier == 'T0' and ('baseline' in exp_id.lower() or exp_id == 'base') and completed_experiments <= 2):
                         incremental_streak += 1
+
+            # v3.1 proactive cadence and T1-window tracking since last verified checkpoint
+            if completed_experiments > last_ic_exp_count and not diag_rec and tier != 'T0':
+                if bt and fid_cls == 'real_or_standard':
+                    non_t0_logical_keys_since_ic = []
+                    recent_tiers_since_ic = []
+                    recent_bt_since_ic = []
+                else:
+                    lkey = _logical_run_key(exp_id, fam, rec)
+                    if lkey not in non_t0_logical_keys_since_ic:
+                        non_t0_logical_keys_since_ic.append(lkey)
+                    recent_tiers_since_ic.append(tier)
+                    recent_bt_since_ic.append(bool(bt))
 
     for slot_name, slot in slots.items():
         if not isinstance(slot, dict):
@@ -3929,6 +4139,78 @@ def analyze(root=Path('.')):
 
     exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems, logged_entries=records)
 
+    # v3.1 Proactive Ideation, T1-Quota, Tension Anomaly, and Paper-Matrix signals
+    effective_ic_mode = str(pol.get('idea_checkpoint_mode') or 'auto').lower()
+    if effective_ic_mode == 'auto':
+        if (
+            (pol.get('_explicit_macro_review_mode') and pol.get('macro_review_mode') == 'advisory')
+            or int(pol.get('macro_review_threshold') or 0) == 0
+        ):
+            effective_ic_mode = 'advisory'
+        else:
+            effective_ic_mode = 'gate'
+    explore_incubating = any(
+        isinstance(sd, dict) and sd.get('incubation_protected')
+        for sn, sd in ((enriched_portfolio.get('slots') or {}).items())
+        if sn == 'explore'
+    )
+    ic_cadence_thr = int(pol.get('idea_cadence_logical_runs') or 0)
+    non_t0_logical_cnt = len(non_t0_logical_keys_since_ic)
+    idea_cadence_detected = bool(
+        pol['enabled']
+        and ic_cadence_thr > 0
+        and non_t0_logical_cnt >= ic_cadence_thr
+        and not explore_incubating
+    )
+    idea_cadence_armed = bool(idea_cadence_detected and effective_ic_mode == 'gate')
+
+    t1_win_n = max(2, int(pol.get('t1_window_size') or 4))
+    t1_min_cnt = max(2, int(pol.get('t1_lock_min_count') or 3))
+    recent_win_tiers = recent_tiers_since_ic[-t1_win_n:]
+    recent_win_bt = recent_bt_since_ic[-t1_win_n:]
+    t1_win_count = sum(1 for t in recent_win_tiers if t == 'T1')
+    t1_quota_detected = bool(
+        pol['enabled']
+        and len(recent_win_tiers) >= t1_win_n
+        and t1_win_count >= t1_min_cnt
+        and not any(recent_win_bt)
+    )
+    t1_quota_gate_armed = bool(t1_quota_detected and effective_ic_mode == 'gate')
+
+    tension_digest = hashlib.sha256(
+        json.dumps([a['exp_id'] for a in tension_anomalies], sort_keys=True).encode('utf-8')
+    ).hexdigest()[:16] if tension_anomalies else ''
+    tension_anomaly_armed = bool(
+        pol['enabled']
+        and pol.get('tension_anomaly_enabled', True)
+        and tension_anomalies
+        and tension_digest != str(state.get('last_tension_anomaly_digest') or '')
+        and effective_ic_mode != 'off'
+    )
+
+    paper_dir = root / 'paper'
+    has_paper_matrix = (paper_dir / 'EVIDENCE_MATRIX.md').is_file() or (
+        paper_dir.is_dir() and any(paper_dir.glob('*.tex'))
+    )
+    pm_digest = hashlib.sha256(
+        json.dumps(sorted(verified_pass_runs)).encode('utf-8')
+    ).hexdigest()[:16] if verified_pass_runs else ''
+    paper_matrix_armed = bool(
+        pol['enabled']
+        and pol.get('paper_matrix_enabled', True)
+        and verified_pass_runs
+        and not has_paper_matrix
+        and pm_digest != str(state.get('last_paper_matrix_pass_digest') or '')
+        and effective_ic_mode != 'off'
+    )
+
+    pending_rej = state.get('pending_idea_gate_rejection')
+    idea_gate_rejection_armed = bool(
+        isinstance(pending_rej, dict)
+        and pending_rej.get('errors')
+        and int(pending_rej.get('retry_count') or 0) <= 2
+    )
+
     return {
         'schema': 'lemvo-strategy-snapshot',
         'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
@@ -4007,6 +4289,26 @@ def analyze(root=Path('.')):
         'active_job_telemetry': exec_audit['active_job_telemetry'],
         'unstarted_queue_items': exec_audit['unstarted_queue_items'],
         'executable_options': exec_audit['executable_options'],
+        'effective_idea_checkpoint_mode': effective_ic_mode,
+        'last_idea_checkpoint_exp_count': last_ic_exp_count,
+        'idea_cadence_threshold': ic_cadence_thr,
+        'non_t0_logical_since_checkpoint': non_t0_logical_cnt,
+        'explore_incubating': explore_incubating,
+        'idea_cadence_detected': idea_cadence_detected,
+        'idea_cadence_armed': idea_cadence_armed,
+        't1_window_size': t1_win_n,
+        't1_window_count': t1_win_count,
+        't1_quota_detected': t1_quota_detected,
+        't1_quota_gate_armed': t1_quota_gate_armed,
+        'tension_anomalies': tension_anomalies[-8:],
+        'tension_anomaly_digest': tension_digest,
+        'tension_anomaly_armed': tension_anomaly_armed,
+        'dose_mismatch_warnings': dose_mismatch_warnings[-6:],
+        'has_paper_matrix_artifact': has_paper_matrix,
+        'paper_matrix_pass_digest': pm_digest,
+        'paper_matrix_armed': paper_matrix_armed,
+        'pending_idea_gate_rejection': pending_rej if idea_gate_rejection_armed else None,
+        'idea_gate_rejection_armed': idea_gate_rejection_armed,
     }
 
 
@@ -4171,14 +4473,44 @@ def render_ledger_text(snapshot, max_lines=32):
     ucs = snapshot.get('unvalidated_candidate_scripts') or []
     if ucs:
         lines.append('- EXECUTABLE ALTERNATIVE AUDIT (coded candidate script(s) with 0 logged runs while >=1h baseline runs): %s' % ', '.join(ucs[:3]))
+    ta = snapshot.get('tension_anomalies') or []
+    if ta:
+        lines.append('- TENSION ANOMALY (%d): %s' % (
+            len(ta), '; '.join('%s(+%.4g but %s)' % (x['exp_id'], x['primary_delta'], ','.join(x['secondary_drops'])) for x in ta[-2:]),
+        ))
+    dmw = snapshot.get('dose_mismatch_warnings') or []
+    if dmw:
+        lines.append('- TRAINING DOSE MISMATCH (%d): %s' % (
+            len(dmw), ', '.join('%s(train=%d vs eval=%d)' % (d['exp_id'], d['train_examples'], d['eval_units']) for d in dmw[-3:]),
+        ))
+    if snapshot.get('t1_quota_detected'):
+        lines.append('- T1 QUOTA WARNING: %d/%d recent non-T0 runs are T1 sweeps with 0 breakthroughs (idea_checkpoint=%s)' % (
+            snapshot.get('t1_window_count', 0), snapshot.get('t1_window_size', 4),
+            'ARMED' if snapshot.get('t1_quota_gate_armed') else snapshot.get('effective_idea_checkpoint_mode', 'auto'),
+        ))
+    if snapshot.get('paper_matrix_armed'):
+        lines.append('- PAPER MATRIX READY: verified_pass_runs=%s — transition from single-benchmark sweeps to cross-model/benchmark paper matrix' % ','.join((snapshot.get('verified_pass_runs') or [])[:4]))
     if len(lines) > max_lines:
         lines = lines[:max_lines - 1] + ['  ... (full strategy snapshot in turn strategy-snapshot.json)']
     return '\n'.join(lines)
 
 
+def _carry_v31_state_fields(old_state):
+    if not isinstance(old_state, dict):
+        old_state = {}
+    return {
+        'last_idea_checkpoint_exp_count': int(old_state.get('last_idea_checkpoint_exp_count') or 0),
+        'last_idea_checkpoint_turn_id': old_state.get('last_idea_checkpoint_turn_id'),
+        'last_tension_anomaly_digest': str(old_state.get('last_tension_anomaly_digest') or ''),
+        'last_paper_matrix_pass_digest': str(old_state.get('last_paper_matrix_pass_digest') or ''),
+        'pending_idea_gate_rejection': old_state.get('pending_idea_gate_rejection'),
+    }
+
+
 def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, toy_count=None,
                       model_scale_gate_fired=False, small_model_count=None,
-                      diagnostic_gate_fired=False, diagnostic_count=None):
+                      diagnostic_gate_fired=False, diagnostic_count=None,
+                      advisory_only=False):
     root = Path(root)
     snap = analyze(root)
     old_state = load_json(root / STRATEGY_STATE, {})
@@ -4212,6 +4544,11 @@ def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, t
         saved_diag_gate = 0 if cur_diag < prev_diag else prev_diag
 
     count = int(exp_count) if exp_count is not None else snap['completed_experiments']
+    carried = _carry_v31_state_fields(old_state)
+    # Advisory ticks must NEVER wash away v3.1 ideation checkpoints.
+    if not advisory_only and count > carried['last_idea_checkpoint_exp_count']:
+        carried['last_idea_checkpoint_exp_count'] = count
+        carried['last_idea_checkpoint_turn_id'] = str(turn_id)
     doc = {
         'schema': 'lemvo-strategy-state',
         'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
@@ -4231,8 +4568,259 @@ def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, t
         'tier_counts': snap['tier_counts'],
         'updated_utc': now_utc(),
     }
+    doc.update(carried)
     atomic_write(root / STRATEGY_STATE, doc)
     return doc
+
+
+def mark_idea_checkpoint(root, turn_id, exp_count=None, tension_digest=None, paper_matrix_digest=None):
+    root = Path(root)
+    snap = analyze(root)
+    old_state = load_json(root / STRATEGY_STATE, {})
+    if not isinstance(old_state, dict):
+        old_state = {}
+    count = int(exp_count) if exp_count is not None else snap['completed_experiments']
+    doc = {
+        'schema': 'lemvo-strategy-state',
+        'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
+        'last_macro_review_exp_count': max(count, int(old_state.get('last_macro_review_exp_count') or 0)),
+        'last_macro_review_turn_id': old_state.get('last_macro_review_turn_id') or str(turn_id),
+        'last_idea_checkpoint_exp_count': count,
+        'last_idea_checkpoint_turn_id': str(turn_id),
+        'last_tension_anomaly_digest': tension_digest if tension_digest else str(old_state.get('last_tension_anomaly_digest') or ''),
+        'last_paper_matrix_pass_digest': paper_matrix_digest if paper_matrix_digest else str(old_state.get('last_paper_matrix_pass_digest') or ''),
+        'pending_idea_gate_rejection': None,
+        'incremental_streak': snap['incremental_streak'],
+        'streak_since_last_review': max(0, snap['completed_experiments'] - max(count, int(old_state.get('last_macro_review_exp_count') or 0))),
+        'last_sandbox_gate_toy_count': int(old_state.get('last_sandbox_gate_toy_count') or 0),
+        'consecutive_toy_runs': int(snap.get('consecutive_toy_runs') or 0),
+        'effective_toy_streak': max(int(snap.get('consecutive_toy_runs') or 0), int(snap.get('effective_toy_streak') or 0)),
+        'last_small_model_gate_count': int(old_state.get('last_small_model_gate_count') or 0),
+        'consecutive_small_model_runs': int(snap.get('consecutive_small_model_runs') or 0),
+        'last_diagnostic_gate_count': int(old_state.get('last_diagnostic_gate_count') or 0),
+        'consecutive_diagnostic_runs': int(snap.get('consecutive_diagnostic_runs') or 0),
+        'macro_review_armed': False,
+        'macro_review_mode': snap.get('macro_review_mode', 'advisory'),
+        'tier_counts': snap['tier_counts'],
+        'updated_utc': now_utc(),
+    }
+    atomic_write(root / STRATEGY_STATE, doc)
+    return doc
+
+
+def record_idea_gate_rejection(root, turn_id, errors):
+    root = Path(root)
+    snap = analyze(root)
+    old_state = load_json(root / STRATEGY_STATE, {})
+    if not isinstance(old_state, dict):
+        old_state = {}
+    prev_rej = old_state.get('pending_idea_gate_rejection')
+    prev_cnt = int(prev_rej.get('retry_count') or 0) if isinstance(prev_rej, dict) else 0
+    new_cnt = prev_cnt + 1
+    doc = dict(old_state)
+    doc['schema'] = 'lemvo-strategy-state'
+    doc['schema_version'] = LEGACY_SNAPSHOT_SCHEMA_VERSION
+    doc['updated_utc'] = now_utc()
+    if new_cnt > 2:
+        doc['pending_idea_gate_rejection'] = None
+        doc['last_idea_checkpoint_exp_count'] = int(snap.get('completed_experiments') or 0)
+        doc['last_idea_checkpoint_turn_id'] = str(turn_id)
+    else:
+        doc['pending_idea_gate_rejection'] = {
+            'turn_id': str(turn_id),
+            'retry_count': new_cnt,
+            'errors': [str(e)[:240] for e in (errors or ())[:6]],
+            'recorded_utc': now_utc(),
+        }
+    atomic_write(root / STRATEGY_STATE, doc)
+    return doc
+
+
+def load_empirical_cards(root=Path('.')):
+    p = Path(root) / EMPIRICAL_CARDS_FILE
+    cards = []
+    if not p.is_file():
+        return cards
+    try:
+        for line in p.read_text(encoding='utf-8', errors='replace').splitlines():
+            s = line.strip()
+            if not s or not s.startswith('{'):
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and obj.get('card_id'):
+                    cards.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return cards
+
+
+def distill_empirical_cards(root=Path('.'), snapshot=None, max_cards=24, max_chars=14000):
+    """Distill compact empirical insights and anomaly/problem cards into `.lemvo-cards.jsonl`."""
+    root = Path(root)
+    snap = snapshot if isinstance(snapshot, dict) else analyze(root)
+    existing = load_empirical_cards(root)
+    agent_cards = [c for c in existing if c.get('author') == 'agent'][-10:]
+    machine_cards = []
+    ts = now_utc()
+
+    vpass = snap.get('verified_pass_runs') or []
+    fams = snap.get('families') or {}
+    if vpass:
+        machine_cards.append({
+            'card_id': 'INSIGHT_VERIFIED_PASS',
+            'kind': 'EMPIRICAL_INSIGHT',
+            'author': 'distiller',
+            'statement': 'Verified charter pass run(s): %s (anchor_best=%s, metric=%s).' % (
+                ', '.join(vpass[:6]), snap.get('anchor_best'), snap.get('primary_metric'),
+            ),
+            'evidence_exp_ids': list(vpass[:6]),
+            'scope': 'charter_verified',
+            'updated_utc': ts,
+        })
+
+    for pid in (snap.get('promising_bounded_groups') or [])[:4]:
+        pg = (snap.get('prediction_groups') or {}).get(pid) or {}
+        det = (pg.get('efficiency_gains') or pg.get('positive_ci_splits') or [])[:3]
+        machine_cards.append({
+            'card_id': 'INSIGHT_PG_' + re.sub(r'[^a-zA-Z0-9_]+', '_', pid)[:40],
+            'kind': 'EMPIRICAL_INSIGHT',
+            'author': 'distiller',
+            'statement': 'Promising signal on %s: %s.' % (pid, '; '.join(det) if det else (pg.get('claim') or 'positive bounded signal')),
+            'evidence_exp_ids': list((pg.get('logical_exp_ids') or [])[-4:]),
+            'scope': 'promising_bounded',
+            'updated_utc': ts,
+        })
+
+    for ta in (snap.get('tension_anomalies') or [])[-4:]:
+        machine_cards.append({
+            'card_id': 'ANOMALY_TENSION_' + re.sub(r'[^a-zA-Z0-9_]+', '_', ta['exp_id'])[:36],
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Primary metric %s improved (+%.4g) in %s while secondary/guard metric(s) dropped (%s).' % (
+                ta.get('primary_metric'), ta.get('primary_delta', 0.0), ta['exp_id'], ', '.join(ta.get('secondary_drops') or []),
+            ),
+            'evidence_exp_ids': [ta['exp_id']],
+            'scope': 'tension_tear',
+            'updated_utc': ts,
+        })
+
+    for dmw in (snap.get('dose_mismatch_warnings') or [])[-3:]:
+        machine_cards.append({
+            'card_id': 'ANOMALY_DOSE_' + re.sub(r'[^a-zA-Z0-9_]+', '_', dmw['exp_id'])[:36],
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Training dose mismatch in %s: only %d training examples used to evaluate against %d benchmark items.' % (
+                dmw['exp_id'], dmw['train_examples'], dmw['eval_units'],
+            ),
+            'evidence_exp_ids': [dmw['exp_id']],
+            'scope': 'dose_mismatch',
+            'updated_utc': ts,
+        })
+
+    for did in (snap.get('dormant_groups') or [])[:5]:
+        pg = (snap.get('prediction_groups') or {}).get(did) or {}
+        machine_cards.append({
+            'card_id': 'ANOMALY_DORMANT_' + re.sub(r'[^a-zA-Z0-9_]+', '_', did)[:36],
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Dormant bottleneck on %s (%d logical attempts, %d quality/no-switch failures): mechanism stalled without verified gain.' % (
+                pg.get('claim') or did, pg.get('logical_attempts', 0), pg.get('quality_or_zero_switch_failures', 0),
+            ),
+            'evidence_exp_ids': list((pg.get('logical_exp_ids') or [])[-4:]),
+            'scope': 'stalled_mechanism',
+            'updated_utc': ts,
+        })
+
+    sat_fams = [
+        f for f in fams.values()
+        if isinstance(f, dict) and f.get('status') == 'SATURATED' and not f.get('is_baseline_or_control')
+    ]
+    sat_fams.sort(key=lambda f: -int(f.get('completed_runs') or 0))
+    for sf in sat_fams[:4]:
+        machine_cards.append({
+            'card_id': 'ANOMALY_SATURATED_' + re.sub(r'[^a-zA-Z0-9_]+', '_', sf['family_id'])[:36],
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Family %s saturated after %d runs with best=%s (tiers=%s) vs anchor_best=%s.' % (
+                sf['family_id'], sf.get('completed_runs', 0), sf.get('best_metric'), ','.join(sf.get('tiers') or []), snap.get('anchor_best'),
+            ),
+            'scope': 'saturated_family',
+            'updated_utc': ts,
+        })
+
+    tax = snap.get('latest_failure_taxonomy')
+    if isinstance(tax, dict) and tax.get('summary'):
+        machine_cards.append({
+            'card_id': 'ANOMALY_TAXONOMY_' + re.sub(r'[^a-zA-Z0-9_]+', '_', str(tax.get('turn_id') or 'latest'))[:32],
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Failure taxonomy: %s (modes=%s).' % (
+                str(tax.get('summary'))[:240],
+                json.dumps(tax.get('modes') or [], ensure_ascii=False)[:220],
+            ),
+            'scope': 'failure_taxonomy',
+            'updated_utc': ts,
+        })
+
+    if snap.get('t1_quota_detected'):
+        machine_cards.append({
+            'card_id': 'ANOMALY_T1_CHURN',
+            'kind': 'ANOMALY_PROBLEM',
+            'author': 'distiller',
+            'statement': 'Recent non-T0 exploration stalled in T1 hyperparameter churn (%d/%d recent runs are T1 with 0 breakthroughs).' % (
+                snap.get('t1_window_count', 0), snap.get('t1_window_size', 4),
+            ),
+            'scope': 'incremental_trap',
+            'updated_utc': ts,
+        })
+
+    seen_ids = set()
+    combined = []
+    for c in agent_cards + machine_cards:
+        cid = str(c.get('card_id'))
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            combined.append(c)
+    combined = combined[:max_cards]
+
+    lines = []
+    total_chars = 0
+    final_cards = []
+    for c in combined:
+        ln = json.dumps(c, ensure_ascii=False)
+        if final_cards and (total_chars + len(ln) + 1) > max_chars:
+            break
+        lines.append(ln)
+        total_chars += len(ln) + 1
+        final_cards.append(c)
+
+    atomic_write(root / EMPIRICAL_CARDS_FILE, ('\n'.join(lines) + '\n') if lines else '')
+    return final_cards
+
+
+def cmd_distill_cards(args):
+    cards = distill_empirical_cards(args.root, max_cards=args.max_cards)
+    print(json.dumps({'count': len(cards), 'cards': cards}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_add_card(args):
+    root = Path(args.root)
+    card = {
+        'card_id': args.card_id,
+        'kind': args.kind,
+        'author': 'agent',
+        'statement': args.statement,
+        'scope': args.scope or 'agent_observation',
+        'evidence_exp_ids': [x.strip() for x in (args.exp_ids or '').split(',') if x.strip()],
+        'updated_utc': now_utc(),
+    }
+    locked_append_jsonl(root / EMPIRICAL_CARDS_FILE, card)
+    print(json.dumps(card, ensure_ascii=False))
+    return 0
 
 
 def _parse_bool(raw):
@@ -4407,6 +4995,19 @@ def main(argv=None):
     p.add_argument('--small-model-count', type=int)
     p.add_argument('--diagnostic-gate-fired', action='store_true')
     p.add_argument('--diagnostic-count', type=int)
+    p.add_argument('--advisory-only', action='store_true')
+
+    p = sub.add_parser('distill-cards')
+    p.add_argument('--root', default='.')
+    p.add_argument('--max-cards', type=int, default=24)
+
+    p = sub.add_parser('add-card')
+    p.add_argument('--root', default='.')
+    p.add_argument('--card-id', required=True)
+    p.add_argument('--kind', required=True, choices=('EMPIRICAL_INSIGHT', 'ANOMALY_PROBLEM'))
+    p.add_argument('--statement', required=True)
+    p.add_argument('--scope', default='agent_observation')
+    p.add_argument('--exp-ids', default='')
 
     a = parser.parse_args(argv)
     if a.command == 'analyze':
@@ -4433,9 +5034,14 @@ def main(argv=None):
             small_model_count=a.small_model_count,
             diagnostic_gate_fired=bool(a.diagnostic_gate_fired),
             diagnostic_count=a.diagnostic_count,
+            advisory_only=bool(a.advisory_only),
         )
         print(json.dumps(doc, ensure_ascii=False))
         return 0
+    if a.command == 'distill-cards':
+        return cmd_distill_cards(a)
+    if a.command == 'add-card':
+        return cmd_add_card(a)
     parser.print_help()
     return 0
 

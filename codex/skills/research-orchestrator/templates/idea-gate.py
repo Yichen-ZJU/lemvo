@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Deterministic ideation & paper-matrix checkpoint verifier (Python 3.6+ stdlib).
+
+Verifies structured `idea-decision.json` submissions against:
+  1. Non-conservatism & anti-reskinned-T1 structural checks
+  2. Bottleneck-layer to intervention-layer causal alignment
+  3. Minimum viable training/evaluation dose (signal-to-noise check)
+  4. Constructive delta_vs_neighbor (prior pitfall avoidance without novelty veto)
+  5. SHA-256 immutable `.lemvo-evidence/ledger.jsonl` & `snapshots/` verification
+     (with honest offline fallback when InsightPro API outage was logged)
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+VALID_DECISIONS = (
+    'EXPLOIT_BOUNDED',
+    'INCUBATE_T2_T3',
+    'CAUSAL_DIAGNOSE',
+    'PIVOT_ARCHITECTURE',
+    'ENTER_PAPER_MATRIX',
+)
+VALID_LAYERS = (
+    'input_view_or_crop',
+    'internal_representation_or_attention',
+    'training_data_scale_or_objective',
+    'multi_stage_architecture',
+    'decoding_distribution_calibration',
+    'evaluation_or_benchmark_matrix',
+)
+
+EVIDENCE_DIR_NAME = '.lemvo-evidence'
+SNAPSHOTS_SUBDIR = 'snapshots'
+LEDGER_NAME = 'ledger.jsonl'
+
+_SCALAR_ONLY_RE = re.compile(
+    r'\b(?:lr|learning[-_ ]?rate|alpha|beta|gamma|lambda|weight|coef|coefficient|threshold|temp(?:erature)?|'
+    r'epoch|batch[-_ ]?size|soup|seed|floor|multiplier|scale[-_ ]?factor|hyperparam(?:eter)?)\b|'
+    r'权重|超参|阈值|学习率|温度',
+    re.I,
+)
+_STRUCTURAL_OP_RE = re.compile(
+    r'\b(?:crop|zoom|two[-_ ]?stage|multi[-_ ]?stage|region|bbox|bounding[-_ ]?box|attention|hidden|state|'
+    r'activation|layer|head|architectur\w*|module|encoder|decoder|projector|tokenizer|vision|visual[-_ ]?token|'
+    r'grpo|ppo|rlvr|reinforce\w*|reward|distill\w*|verifier|search|rerank\w*|tree|dataset|examples|corpus|'
+    r'training[-_ ]?data|pipeline|objective|loss|calibrat\w*|prior|contrast|kv[-_ ]?cache|routing|adapter|'
+    r'gate|backbone|benchmark|re[-_ ]?encod\w*|rollout|policy)\b|'
+    r'架构|表征|注意力|隐状态|两阶段|多阶段|裁剪|缩放|重编码|数据集|数据规模|目标函数|强化学习|奖励|先验校准|对齐',
+    re.I,
+)
+_PROMPT_WRAPPER_RE = re.compile(
+    r'\b(?:prompt[-_ ]?(?:only|wrapper|template)?|json[-_ ]?(?:self|propos\w*|verif\w*|schema)|'
+    r'self[-_ ]?(?:check|reflect\w*|chat|verify|audit)|chain[-_ ]?of[-_ ]?thought|cot[-_ ]?prompt|'
+    r'ask (?:the )?(?:same )?model)\b|自问自答|提示词套壳|JSON\s*自检',
+    re.I,
+)
+_PROMPT_PHYSICAL_INTERVENTION_RE = re.compile(
+    r'\b(?:crop|zoom|re[-_ ]?encod\w*|attention|hidden|logit|activation|head|layer|weight|lora|'
+    r'fine[-_ ]?tun\w*|rl|grpo|prior[-_ ]?calibrat\w*|kv[-_ ]?cache)\b|'
+    r'裁剪|缩放|重编码|注意力|隐状态|权重|微调|校准',
+    re.I,
+)
+
+
+def _load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return default
+
+
+def _nonempty_str(val, min_len=1):
+    return isinstance(val, str) and len(val.strip()) >= min_len
+
+
+def _load_verified_ledger(root):
+    ledger_path = Path(root) / EVIDENCE_DIR_NAME / LEDGER_NAME
+    snaps_dir = Path(root) / EVIDENCE_DIR_NAME / SNAPSHOTS_SUBDIR
+    entries = set()
+    papers = set()
+    domains = set()
+    arxivs = set()
+    api_errors = []
+    if not ledger_path.is_file():
+        return {
+            'ledger_exists': False,
+            'verified_entry_ids': entries,
+            'verified_paper_ids': papers,
+            'verified_domain_ids': domains,
+            'verified_arxiv_ids': arxivs,
+            'api_errors': api_errors,
+            'sha_mismatches': [],
+        }
+    sha_mismatches = []
+    try:
+        lines = ledger_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        s = line.strip()
+        if not s or not s.startswith('{'):
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get('status') == 'error' or str(row.get('status') or '').startswith('err'):
+            api_errors.append(str(row.get('error') or row.get('path') or 'api_error'))
+            continue
+        if row.get('status') != 200:
+            continue
+        sha = str(row.get('sha256') or '').strip()
+        if not sha:
+            continue
+        snap = snaps_dir / ('%s.json' % sha)
+        if not snap.is_file():
+            sha_mismatches.append('missing snapshot for %s' % sha)
+            continue
+        try:
+            actual_sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+        except OSError:
+            sha_mismatches.append('unreadable snapshot %s' % sha)
+            continue
+        if actual_sha != sha:
+            sha_mismatches.append('sha256 mismatch for %s' % sha)
+            continue
+        for eid in (row.get('entry_ids_returned') or ()):
+            entries.add(str(eid).strip())
+        for pid in (row.get('paper_ids_returned') or ()):
+            papers.add(str(pid).strip())
+        for did in (row.get('domain_ids_returned') or ()):
+            domains.add(str(did).strip())
+        for ax in (row.get('arxiv_ids_returned') or ()):
+            arxivs.add(str(ax).strip())
+    return {
+        'ledger_exists': True,
+        'verified_entry_ids': entries,
+        'verified_paper_ids': papers,
+        'verified_domain_ids': domains,
+        'verified_arxiv_ids': arxivs,
+        'api_errors': api_errors,
+        'sha_mismatches': sha_mismatches,
+    }
+
+
+def _check_anti_reskinned_t1(cand, bottleneck_layer, errors):
+    op_diff = str(cand.get('operator_diff') or '').strip()
+    layer = str(cand.get('intervention_layer') or '').strip()
+    has_scalar = bool(_SCALAR_ONLY_RE.search(op_diff))
+    has_structural = bool(_STRUCTURAL_OP_RE.search(op_diff))
+    if has_scalar and not has_structural:
+        errors.append(
+            'selected_candidate.operator_diff looks like a scalar hyperparameter/weight tweak (T1) '
+            'without a structural/architectural/data/objective operator change'
+        )
+    if bottleneck_layer in ('input_view_or_crop', 'internal_representation_or_attention'):
+        is_prompt_only = bool(_PROMPT_WRAPPER_RE.search(op_diff)) and not bool(_PROMPT_PHYSICAL_INTERVENTION_RE.search(op_diff))
+        if is_prompt_only and layer not in ('multi_stage_architecture', 'input_view_or_crop'):
+            errors.append(
+                'Prompt/JSON self-chat wrapper does not address physical bottleneck layer %s' % bottleneck_layer
+            )
+
+
+def _check_minimum_viable_dose(dose, errors):
+    if not isinstance(dose, dict):
+        errors.append('selected_candidate/decision missing minimum_viable_dose object')
+        return
+    eval_n = dose.get('eval_units_min')
+    if not isinstance(eval_n, int) or isinstance(eval_n, bool) or eval_n < 50:
+        errors.append('minimum_viable_dose.eval_units_min must be an integer >= 50')
+    if not _nonempty_str(dose.get('rationale'), 10):
+        errors.append('minimum_viable_dose.rationale must be >= 10 characters explaining statistical power')
+    is_train = bool(dose.get('is_training')) or (dose.get('train_examples_min') is not None)
+    if is_train:
+        train_n = dose.get('train_examples_min')
+        bench_n = dose.get('benchmark_eval_size') or 0
+        if not isinstance(train_n, int) or isinstance(train_n, bool) or train_n <= 0:
+            errors.append('minimum_viable_dose.train_examples_min must be a positive integer for training interventions')
+        elif isinstance(bench_n, int) and bench_n >= 1000 and train_n < 250:
+            if not _nonempty_str(dose.get('dose_override_reason'), 15):
+                errors.append(
+                    'Micro-dose training mismatch: train_examples_min=%d against benchmark_eval_size=%d (<250 train rows) '
+                    'without justified dose_override_reason' % (train_n, bench_n)
+                )
+
+
+def _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings):
+    if decision not in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE', 'ENTER_PAPER_MATRIX'):
+        return
+    refs = obj.get('evidence_refs')
+    if not isinstance(refs, dict):
+        errors.append('evidence_refs object is required for %s' % decision)
+        return
+    ledger = _load_verified_ledger(root)
+    if ledger['sha_mismatches']:
+        errors.extend(ledger['sha_mismatches'])
+
+    entry_ids = [str(x).strip() for x in (refs.get('insightpro_entry_ids') or []) if str(x).strip()]
+    paper_ids = [str(x).strip() for x in (refs.get('insightpro_paper_ids') or []) if str(x).strip()]
+    lit_files = [str(x).strip() for x in (refs.get('literature_files') or []) if str(x).strip()]
+
+    for eid in entry_ids:
+        if eid not in ledger['verified_entry_ids']:
+            errors.append(
+                'Cited InsightPro entry_id %s is not present in SHA-256 verified %s/%s' % (
+                    eid, EVIDENCE_DIR_NAME, LEDGER_NAME
+                )
+            )
+    for pid in paper_ids:
+        pid_norm = pid.lstrip('arxiv:').strip()
+        if pid not in ledger['verified_paper_ids'] and pid_norm not in ledger['verified_arxiv_ids']:
+            errors.append(
+                'Cited InsightPro paper_id %s is not present in SHA-256 verified %s/%s' % (
+                    pid, EVIDENCE_DIR_NAME, LEDGER_NAME
+                )
+            )
+
+    if not entry_ids and not paper_ids:
+        offline_ok = bool(allow_offline_fallback or ledger['api_errors'])
+        valid_lit = []
+        for lf in lit_files:
+            lp = (Path(root) / lf) if not Path(lf).is_absolute() else Path(lf)
+            if lp.is_file() and lp.stat().st_size >= 40:
+                valid_lit.append(lf)
+        if offline_ok and valid_lit:
+            warnings.append('Using offline literature_files fallback (%s) because InsightPro API was unavailable' % ', '.join(valid_lit))
+        else:
+            errors.append(
+                'evidence_refs must cite >=1 InsightPro entry_id/paper_id backed by .lemvo-evidence/ledger.jsonl '
+                '(or valid local literature_files after a recorded API error)'
+            )
+
+
+def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
+                         t1_locked=False, allow_offline_fallback=False):
+    root = Path(root)
+    dp = Path(decision_path)
+    errors = []
+    warnings = []
+    if not dp.is_file():
+        return {
+            'ok': False,
+            'decision': None,
+            'errors': ['Missing structured idea decision file: %s' % dp],
+            'warnings': warnings,
+            'normalized': None,
+        }
+    obj = _load_json(dp, None)
+    if not isinstance(obj, dict):
+        return {
+            'ok': False,
+            'decision': None,
+            'errors': ['Invalid JSON object in %s' % dp],
+            'warnings': warnings,
+            'normalized': None,
+        }
+
+    decision = str(obj.get('decision') or '').strip()
+    if decision not in VALID_DECISIONS:
+        errors.append('decision must be one of %s, got %r' % (VALID_DECISIONS, decision))
+    if not _nonempty_str(obj.get('summary'), 20):
+        errors.append('summary must be a non-empty explanation (>= 20 chars)')
+
+    if (mode == 'hard_pivot' or t1_locked) and decision == 'EXPLOIT_BOUNDED':
+        errors.append('EXPLOIT_BOUNDED is forbidden when mode=hard_pivot or T1 quota is locked')
+
+    if mode == 'paper_matrix' or decision == 'ENTER_PAPER_MATRIX':
+        if decision != 'ENTER_PAPER_MATRIX':
+            errors.append('mode=paper_matrix requires decision=ENTER_PAPER_MATRIX')
+        pm = obj.get('paper_matrix')
+        if not isinstance(pm, dict):
+            errors.append('ENTER_PAPER_MATRIX requires paper_matrix object')
+        else:
+            if not isinstance(pm.get('winning_comparator_runs'), list) or not pm.get('winning_comparator_runs'):
+                errors.append('paper_matrix.winning_comparator_runs must list >=1 verified passing run')
+            if not _nonempty_str(pm.get('second_backbone_plan'), 10):
+                errors.append('paper_matrix.second_backbone_plan must specify concrete second-model validation')
+            cb = pm.get('cross_benchmarks_plan')
+            if not isinstance(cb, list) or len(cb) < 2:
+                errors.append('paper_matrix.cross_benchmarks_plan must specify >=2 target benchmarks')
+            sb = pm.get('sota_baselines_from_cards')
+            if not isinstance(sb, list) or len(sb) < 2:
+                errors.append('paper_matrix.sota_baselines_from_cards must list >=2 matched literature baselines')
+            ab = pm.get('ablation_plan')
+            if not ab or (isinstance(ab, str) and len(ab.strip()) < 10) or (isinstance(ab, list) and len(ab) < 1):
+                errors.append('paper_matrix.ablation_plan must be non-empty')
+        em_path = root / 'paper/EVIDENCE_MATRIX.md'
+        if not em_path.is_file() or em_path.stat().st_size < 100:
+            errors.append('ENTER_PAPER_MATRIX requires non-empty paper/EVIDENCE_MATRIX.md (>= 100 bytes)')
+        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings)
+
+    elif decision in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE'):
+        bd = obj.get('bottleneck_diagnosis')
+        bottleneck_layer = ''
+        stalled_layers = []
+        if not isinstance(bd, dict):
+            errors.append('bottleneck_diagnosis object is required for %s' % decision)
+        else:
+            bottleneck_layer = str(bd.get('bottleneck_layer') or '').strip()
+            if bottleneck_layer not in VALID_LAYERS:
+                errors.append('bottleneck_diagnosis.bottleneck_layer must be one of %s' % (VALID_LAYERS,))
+            if not _nonempty_str(bd.get('evidence'), 12):
+                errors.append('bottleneck_diagnosis.evidence must summarize observed empirical failure evidence')
+            raw_stalled = bd.get('stalled_unaligned_layers') or []
+            if isinstance(raw_stalled, list):
+                stalled_layers = [str(x).strip() for x in raw_stalled if str(x).strip()]
+
+        cands = obj.get('candidates_evaluated')
+        if not isinstance(cands, list) or len(cands) < 2:
+            errors.append('candidates_evaluated must compare >= 2 structurally distinct candidate ideas')
+        elif mode == 'hard_pivot':
+            if not any(isinstance(c, dict) and str(c.get('intervention_tier') or '').upper() == 'T3' for c in cands):
+                errors.append('mode=hard_pivot requires >= 1 candidate in candidates_evaluated with intervention_tier=T3')
+
+        sel = obj.get('selected_candidate')
+        if not isinstance(sel, dict):
+            errors.append('selected_candidate object is required')
+        else:
+            if not _nonempty_str(sel.get('family_id'), 2):
+                errors.append('selected_candidate.family_id is required')
+            tier = str(sel.get('intervention_tier') or '').upper()
+            if tier not in ('T2', 'T3'):
+                errors.append('selected_candidate.intervention_tier must be T2 or T3 (got %r)' % tier)
+            if not _nonempty_str(sel.get('challenged_assumption'), 15):
+                errors.append('selected_candidate.challenged_assumption must be >= 15 chars')
+            if not _nonempty_str(sel.get('operator_diff'), 20):
+                errors.append('selected_candidate.operator_diff must be >= 20 chars')
+            ilayer = str(sel.get('intervention_layer') or '').strip()
+            if ilayer not in VALID_LAYERS:
+                errors.append('selected_candidate.intervention_layer must be one of %s' % (VALID_LAYERS,))
+            if ilayer and ilayer in stalled_layers:
+                errors.append(
+                    'Bottleneck-layer mismatch: selected_candidate.intervention_layer=%s repeats a stalled unaligned layer' % ilayer
+                )
+            if not _nonempty_str(sel.get('falsifiable_prediction'), 15):
+                errors.append('selected_candidate.falsifiable_prediction must be >= 15 chars')
+            if not _nonempty_str(sel.get('failure_conditions'), 15):
+                errors.append('selected_candidate.failure_conditions must be >= 15 chars')
+            _check_anti_reskinned_t1(sel, bottleneck_layer, errors)
+
+            delta = sel.get('delta_vs_neighbor') if isinstance(sel.get('delta_vs_neighbor'), dict) else obj.get('delta_vs_neighbor')
+            if not isinstance(delta, dict):
+                errors.append('delta_vs_neighbor object is required (constructive delta without novelty veto)')
+            else:
+                for dk in ('closest_prior_work', 'borrowed_mechanism', 'concrete_delta', 'prior_pitfall_avoided'):
+                    if not _nonempty_str(delta.get(dk), 6):
+                        errors.append('delta_vs_neighbor.%s must be a concrete non-empty description' % dk)
+
+            dose = sel.get('minimum_viable_dose') if isinstance(sel.get('minimum_viable_dose'), dict) else obj.get('minimum_viable_dose')
+            _check_minimum_viable_dose(dose, errors)
+
+        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings)
+
+    elif decision == 'CAUSAL_DIAGNOSE':
+        if not _nonempty_str(obj.get('discriminating_prediction') or obj.get('falsifiable_prediction'), 15):
+            errors.append('CAUSAL_DIAGNOSE requires discriminating_prediction (>= 15 chars)')
+
+    ok = len(errors) == 0
+    return {
+        'ok': ok,
+        'decision': decision,
+        'errors': errors,
+        'warnings': warnings,
+        'normalized': obj if ok else None,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command')
+    pv = sub.add_parser('verify')
+    pv.add_argument('decision_json')
+    pv.add_argument('--root', default='.')
+    pv.add_argument('--mode', default='idea_checkpoint', choices=('idea_checkpoint', 'hard_pivot', 'paper_matrix'))
+    pv.add_argument('--t1-locked', action='store_true')
+    pv.add_argument('--allow-offline-fallback', action='store_true')
+    pv.add_argument('--json', action='store_true')
+
+    args = parser.parse_args(argv)
+    if args.command != 'verify':
+        parser.print_help()
+        return 64
+    res = verify_idea_decision(
+        args.decision_json,
+        root=args.root,
+        mode=args.mode,
+        t1_locked=bool(args.t1_locked),
+        allow_offline_fallback=bool(args.allow_offline_fallback),
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print('IDEA_GATE=%s decision=%s errors=%d warnings=%d' % (
+            'PASS' if res['ok'] else 'FAIL', res.get('decision'), len(res['errors']), len(res['warnings']),
+        ))
+        for e in res['errors']:
+            print('  ERROR:', e)
+        for w in res['warnings']:
+            print('  WARN:', w)
+    return 0 if res['ok'] else 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
