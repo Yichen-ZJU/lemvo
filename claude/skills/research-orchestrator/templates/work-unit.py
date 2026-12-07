@@ -1294,6 +1294,7 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
         'idea_gate_rejection_triggered': False,
         'paper_matrix_triggered': False,
         't1_locked': False,
+        'smoke_churn_triggered': False,
         'tension_anomaly_triggered': False,
         'idea_cadence_triggered': False,
     }
@@ -1301,6 +1302,7 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
         return out
     ic_mode = str(strategy.get('effective_idea_checkpoint_mode') or 'auto').lower()
     t1_armed = bool(strategy.get('t1_quota_gate_armed') is True)
+    smoke_armed = bool(strategy.get('smoke_churn_armed') is True)
     cadence_armed = bool(strategy.get('idea_cadence_armed') is True)
     pm_armed = bool(strategy.get('paper_matrix_armed') is True)
     tension_armed = bool(strategy.get('tension_anomaly_armed') is True and ic_mode == 'gate')
@@ -1308,11 +1310,12 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
     if graduation_suppressed:
         return out
     if has_pending_receipts:
-        out['ideation_harvest_gate'] = bool(t1_armed or cadence_armed or pm_armed or tension_armed)
+        out['ideation_harvest_gate'] = bool(t1_armed or smoke_armed or cadence_armed or pm_armed or tension_armed)
         return out
     out['idea_gate_rejection_triggered'] = rej_armed
     out['paper_matrix_triggered'] = pm_armed
-    out['t1_locked'] = t1_armed
+    out['t1_locked'] = bool(t1_armed or smoke_armed)
+    out['smoke_churn_triggered'] = smoke_armed
     out['tension_anomaly_triggered'] = tension_armed
     out['idea_cadence_triggered'] = cadence_armed
     mode = None
@@ -1324,13 +1327,13 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
             mode = prev_mode
         elif pm_armed:
             mode = 'paper_matrix'
-        elif t1_armed or macro_review_active:
+        elif t1_armed or smoke_armed or macro_review_active:
             mode = 'hard_pivot'
         else:
             mode = 'idea_checkpoint'
     elif pm_armed:
         mode = 'paper_matrix'
-    elif t1_armed:
+    elif t1_armed or smoke_armed:
         mode = 'hard_pivot'
     elif tension_armed or cadence_armed:
         mode = 'idea_checkpoint'
@@ -1373,18 +1376,30 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
             % (vpass, str(deferred_objective or '')[:240], dec_path)
         )
     elif ideation_mode == 'hard_pivot':
+        smoke_extra = ''
+        if strategy.get('smoke_churn_armed'):
+            smoke_fams = len(strategy.get('consecutive_smoke_fail_families') or [])
+            recent_sm = ', '.join((strategy.get('smoke_fail_reasons_recent') or [])[-4:]) or 'see ledger'
+            smoke_extra = (
+                '\n- SMOKE_CHURN_BREAK (%d consecutive non-control smoke failures across %d families [%s] with 0 dev/test progression): '
+                'Audit whether the LOCKED BASELINE itself fails or caps on that smoke screen! Never apply an absolute zero-cap / zero-defect smoke veto unless paired delta vs baseline degrades. '
+                'First diagnose real-scale saved traces/trajectories to locate the failure mechanism, then implement ONE structural T3 intervention and evaluate it on full dev/dev500 (not another 5-image abort).'
+                % (int(strategy.get('consecutive_smoke_failures') or 0), smoke_fams, recent_sm)
+            )
         blocks.append(
-            'HARD_PIVOT_IDEATION_CHECKPOINT (mode=hard_pivot, t1_locked=%s, non_t0=%d/%d, t1_window=%d/%d; deferred=%s):\n'
+            'HARD_PIVOT_IDEATION_CHECKPOINT (mode=hard_pivot, t1_locked=%s, non_t0=%d/%d, t1_window=%d/%d, smoke_churn=%s; deferred=%s):\n'
             '- ZERO GPU TRAINING/EVAL LAUNCHES IN THIS TURN until a non-conservative T2/T3 blueprint passes `idea-gate.py`.\n'
             '- History logs (`research-state.yaml`, `logs/experiments.jsonl`) were intentionally withheld from inline context to break anchoring.\n'
-            '- EXPLOIT_BOUNDED is LOCKED/FORBIDDEN. You MUST compare >=2 structurally distinct candidates (at least ONE MUST be T3) and select a genuine T2 or T3 intervention addressing the physical/representation/objective bottleneck (NO reskinned T1 scalar/LR/weight/prompt wrappers).'
+            '- EXPLOIT_BOUNDED is LOCKED/FORBIDDEN. You MUST compare >=2 structurally distinct candidates (at least ONE MUST be T3) and select a genuine T2 or T3 intervention addressing the physical/representation/objective bottleneck (NO reskinned T1 scalar/LR/weight/prompt wrappers).%s'
             % (
                 str(t1_locked).lower(),
                 int(strategy.get('non_t0_logical_since_checkpoint') or 0),
                 int(strategy.get('idea_cadence_threshold') or 4),
                 int(strategy.get('t1_window_count') or 0),
                 int(strategy.get('t1_window_size') or 4),
+                str(bool(strategy.get('smoke_churn_armed'))).lower(),
                 str(deferred_objective or '')[:240],
+                smoke_extra,
             )
         )
     else:
@@ -1806,6 +1821,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     idea_gate_rejection_triggered = ic_info['idea_gate_rejection_triggered']
     paper_matrix_triggered = ic_info['paper_matrix_triggered']
     t1_locked = ic_info['t1_locked']
+    smoke_churn_triggered = bool(ic_info.get('smoke_churn_triggered'))
     tension_anomaly_triggered = ic_info['tension_anomaly_triggered']
     idea_cadence_triggered = ic_info['idea_cadence_triggered']
     cards = None
@@ -1840,8 +1856,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             origin = 'runtime-paper-matrix-checkpoint'
             objective = 'PAPER_MATRIX_CHECKPOINT: transition verified comparator wins into cross-backbone, multi-benchmark, SOTA baseline, and ablation evidence matrix'
         elif ideation_mode == 'hard_pivot':
-            origin = 'runtime-hard-pivot-checkpoint'
-            objective = 'HARD_PIVOT_IDEATION_CHECKPOINT: exit T1 sweep churn via cross-domain InsightPro collision and T2/T3 structural intervention (at least 1 T3)'
+            if smoke_churn_triggered:
+                origin = 'runtime-smoke-churn-checkpoint'
+                objective = 'HARD_PIVOT_SMOKE_CHURN_CHECKPOINT: break multi-family smoke-abortion loop; audit baseline on smoke screen, diagnose dev traces, and select T3 structural intervention'
+            else:
+                origin = 'runtime-hard-pivot-checkpoint'
+                objective = 'HARD_PIVOT_IDEATION_CHECKPOINT: exit T1 sweep churn via cross-domain InsightPro collision and T2/T3 structural intervention (at least 1 T3)'
         else:
             origin = 'runtime-idea-checkpoint'
             objective = 'PROACTIVE_IDEATION_CHECKPOINT: distill anomaly/plateau evidence, retrieve cross-domain mechanisms, and select T2/T3 intervention'
@@ -2044,6 +2064,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'ideation_checkpoint_triggered': ideation_checkpoint_triggered,
             'ideation_mode': ideation_mode,
             't1_locked': t1_locked,
+            'smoke_churn_triggered': smoke_churn_triggered,
+            'consecutive_smoke_failures': int(strategy.get('consecutive_smoke_failures') or 0),
             'idea_gate_retry': idea_gate_rejection_triggered,
             'tension_anomaly_triggered': tension_anomaly_triggered,
             'paper_matrix_triggered': paper_matrix_triggered,
@@ -2068,6 +2090,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'ideation_mode': ideation_mode,
             'ideation_harvest_gate': ideation_harvest_gate,
             't1_locked': t1_locked,
+            'smoke_churn_triggered': smoke_churn_triggered,
+            'consecutive_smoke_failures': int((strategy or {}).get('consecutive_smoke_failures') or 0),
             'idea_gate_retry': idea_gate_rejection_triggered,
             'tension_anomaly_triggered': tension_anomaly_triggered,
             'tension_anomaly_digest': (strategy or {}).get('tension_anomaly_digest') or '',

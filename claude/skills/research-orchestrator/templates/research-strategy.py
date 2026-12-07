@@ -53,6 +53,7 @@ DEFAULT_POLICY = {
     'max_consecutive_toy_runs': 6,
     'max_consecutive_diagnostic_runs': 8,
     'max_small_model_runs': 5,
+    'max_consecutive_smoke_failures': 4,
     'allow_synthetic_campaign': False,
     'allow_small_model_campaign': False,
     'target_min_model_b': None,
@@ -1682,6 +1683,46 @@ def _is_engineering_smoke(record):
     return False
 
 
+_SMOKE_CONTROL_ID_RE = re.compile(
+    r'(?:^|[-_])(off|no[-_]?trigger|control|ctrl|baseline|collect(?:ion)?|trace|dump|parity|identical|noop)(?:$|[-_])',
+    re.I,
+)
+_SMOKE_CONTROL_VERDICT_RE = re.compile(
+    r'(?:^|[^A-Za-z0-9])(?:FUNCTIONAL_(?:OFF|COLLECTION|IDENTICAL|CONTROL|ONLY|PARITY)|CONTROL_MATCH|MATCHED_QUALITY_CHECK|NO_TRIGGER)(?:$|[^A-Za-z0-9])',
+    re.I,
+)
+_SMOKE_NEUTRAL_PHRASE_RE = re.compile(
+    r'(?:NO|NON|WITHOUT|ZERO)[-_ ]+(?:FAIL(?:URE|S)?|REGRESS(?:ION|ED)?|DEGRAD(?:ED|ATION))',
+    re.I,
+)
+_SMOKE_FAIL_VERDICT_RE = re.compile(
+    r'(?:^|[^A-Za-z0-9])(?:FAIL(?:ED|URE|S)?|REJECT(?:ED)?|NEGATIVE|ABORT(?:ED)?|REGRESS(?:ION|ED)?|DEGRAD(?:ED|ATION)|CAPPED|COLLAPSE|NO[-_]?GO|HOLD[-_]?BACK|QUALITY[-_]?FAIL(?:URE)?|ZERO[-_]?SWITCH|ALL[-_]?FALLBACK)(?:$|[^A-Za-z0-9])',
+    re.I,
+)
+_SMOKE_INFLIGHT_TOKENS = (
+    'running', 'queued', 'dispatched', 'pending', 'active', 'in_progress',
+    'crash', 'oom', 'timeout', 'eng_failure', 'metric-error', 'metric_error',
+)
+
+
+def _is_candidate_smoke_failure(rec, exp_id, tier):
+    """Return True when an engineering smoke row is a non-control candidate smoke failure."""
+    if tier == 'T0':
+        return False
+    if _SMOKE_CONTROL_ID_RE.search(str(exp_id or '').lower()):
+        return False
+    out_verdict = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'verdict', 'status')).strip()
+    if _SMOKE_CONTROL_VERDICT_RE.search(out_verdict):
+        return False
+    detail_blob = ' '.join(
+        str(rec.get(k) or '') for k in ('outcome', 'verdict', 'status', 'detail', 'summary')
+    ).strip()
+    if _QUALITY_FAIL_RE.search(detail_blob.upper()):
+        return True
+    cleaned_verdict = _SMOKE_NEUTRAL_PHRASE_RE.sub('', out_verdict)
+    return bool(_SMOKE_FAIL_VERDICT_RE.search(cleaned_verdict))
+
+
 def _is_pending_eval_milestone(record):
     if _extract_metric(record) is not None:
         return False
@@ -1988,13 +2029,19 @@ def infer_prediction_group(record, fam='', explicit_ledger=None, existing_generi
     return pid, str(record.get('hypothesis') or ('Mechanism: ' + ' '.join(core_toks[:4])))
 
 
+_REOPEN_VERB_RE = re.compile(
+    r'\b(?:reopen(?:ing|ed)?|re-?open(?:ing|ed)?|reactivat(?:e|ing|ed)|reviv(?:e|ing|ed)|unfreez(?:e|ing)|lift(?:ing|ed)?)\b',
+    re.I,
+)
+
+
 def _strip_negative_proposal_clauses(text):
     """Drop negative, dormancy, avoidance, or deferral clauses before proposal-to-group matching."""
     raw = str(text or '')
     if not raw.strip():
         return ''
     chunks = re.split(
-        r'(?:[.;,\n。；，]+|\b(?:and|while|but)\s+(?=(?:keep|leave|hold|avoid|defer|skip|drop|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|preserve|run|test|evaluate|validate|proceed|investigate|implement|build|select|pivot|use|focus|pursue)\b))',
+        r'(?:[.;,\n。；，]+|\b(?:and|while|but)\s+(?=(?:keep|keeping|leave|leaving|hold|holding|avoid|avoiding|defer|deferring|skip|skipping|drop|dropping|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|preserve|preserving|retain|retaining|maintain|maintaining|respect|respecting|enforce|enforcing|honor|honoring|run|test|evaluate|validate|proceed|investigate|implement|build|select|pivot|use|focus|pursue)\b))',
         raw,
         flags=re.I,
     )
@@ -2004,13 +2051,15 @@ def _strip_negative_proposal_clauses(text):
         if not s:
             continue
         s_low = s.lower()
-        if re.match(
-            r'^(?:(?:keep|leave)\b.*\b(?:dormant|paused|inactive|disabled|off|frozen|held)\b|(?:hold|avoid|defer|skip|drop|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|instead\s+of|rather\s+than)\b|不要|别跑|避免|跳过|暂停|停用|放弃)',
+        has_reopen = bool(_REOPEN_VERB_RE.search(s_low))
+        if not has_reopen and re.match(
+            r'^(?:(?:keep|keeping|leave|leaving|preserve|preserving|retain|retaining|maintain|maintaining|respect|respecting|enforce|enforcing|honor|honoring)\b.*\b(?:dormant|dormancy|paused|inactive|disabled|off|frozen|freeze|held(?!-?out\b)|holds?(?!-?out\b)|exclusions?|excluded|ban|bans|banned|moratorium|scoped\s+negatives?)\b|(?:hold(?!-?out\b)|holding|avoid|avoiding|defer|deferring|skip|skipping|drop|dropping|abandon|stop|halt|pause|exclude|excluding|without|do\s+not|don\'t|never|instead\s+of|rather\s+than)\b|不要|别跑|避免|跳过|暂停|停用|放弃)',
             s_low,
         ):
             continue
-        if re.search(r'\b(?:dormant|exclusions?|excluded)\b', s_low) and not re.search(
-            r'\b(?:reopen|reactivate|revive|unfreeze)\b', s_low
+        if not has_reopen and re.search(
+            r'\b(?:dormant|dormancy|exclusions?|excluded|remains?\s+(?:held(?!-?out\b)|frozen|paused|off|inactive|dormant)|(?:continuation[-\s]+selection|selector|branch|prediction)\s+holds?(?!-?out\b)|holds?(?!-?out\b)\s+(?:intact|in\s+place|active|preserved|retained))\b',
+            s_low,
         ):
             continue
         s_clean = re.sub(
@@ -3444,6 +3493,9 @@ def analyze(root=Path('.')):
     non_t0_logical_keys_since_ic = []
     recent_tiers_since_ic = []
     recent_bt_since_ic = []
+    consecutive_smoke_fail_keys = []
+    consecutive_smoke_fail_families = []
+    smoke_fail_reasons_recent = []
 
     def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None):
         pid, pclaim = infer_prediction_group(
@@ -3646,13 +3698,23 @@ def analyze(root=Path('.')):
             continue
 
         if eng_smoke:
-            if is_completed(rec) or metric is not None:
+            is_smoke_done = bool(is_completed(rec) or metric is not None)
+            if is_smoke_done:
                 engineering_smoke_runs += 1
                 finfo['smoke_runs'] += 1
                 v_up = str(rec.get('outcome') or rec.get('verdict') or '').upper()
                 if _QUALITY_FAIL_RE.search(v_up) and not re.search(r'(?:^|[-_])(off|no_trigger)(?:$|[-_])', exp_id.lower()):
                     cc_smoke = _extract_charter_and_cost(rec)
                     _register_prediction_attempt(rec, fam, tier, exp_id, split, metric, m_key, False, True, cc_smoke)
+            st_chk = ' '.join(str(rec.get(k) or '') for k in ('status', 'outcome', 'verdict')).lower()
+            not_inflight_or_infra = not any(w in st_chk for w in _SMOKE_INFLIGHT_TOKENS)
+            if (is_smoke_done or not_inflight_or_infra) and _is_candidate_smoke_failure(rec, exp_id, tier):
+                s_lkey = _logical_run_key(exp_id, fam, rec)
+                if s_lkey not in consecutive_smoke_fail_keys:
+                    consecutive_smoke_fail_keys.append(s_lkey)
+                if fam and fam not in consecutive_smoke_fail_families:
+                    consecutive_smoke_fail_families.append(fam)
+                smoke_fail_reasons_recent.append('%s(%s)' % (exp_id, fam))
             continue
 
         if completed:
@@ -3936,6 +3998,17 @@ def analyze(root=Path('.')):
                     elif bt:
                         idx_lk = non_t0_logical_keys_since_ic.index(lkey)
                         recent_bt_since_ic[idx_lk] = True
+            v_done_up = str(rec.get('outcome') or rec.get('verdict') or '').upper()
+            if (bt and fid_cls == 'real_or_standard') or (
+                not diag_rec
+                and fid_cls == 'real_or_standard'
+                and tier in ('T1', 'T2', 'T3')
+                and not _is_rejected_or_invalid_baseline(rec)
+                and not _QUALITY_FAIL_RE.search(v_done_up)
+            ):
+                consecutive_smoke_fail_keys = []
+                consecutive_smoke_fail_families = []
+                smoke_fail_reasons_recent = []
 
     for slot_name, slot in slots.items():
         if not isinstance(slot, dict):
@@ -4284,6 +4357,17 @@ def analyze(root=Path('.')):
     )
     t1_quota_gate_armed = bool(t1_quota_detected and effective_ic_mode == 'gate')
 
+    max_smoke_fails = max(2, int(pol.get('max_consecutive_smoke_failures') or 4))
+    consecutive_smoke_failures = len(consecutive_smoke_fail_keys)
+    raw_last_smoke_gate = int(state.get('last_idea_checkpoint_smoke_fail_count') or 0)
+    last_smoke_fail_gate_count = 0 if consecutive_smoke_failures < raw_last_smoke_gate else raw_last_smoke_gate
+    smoke_churn_detected = bool(pol['enabled'] and consecutive_smoke_failures >= max_smoke_fails)
+    smoke_churn_armed = bool(
+        smoke_churn_detected
+        and effective_ic_mode == 'gate'
+        and (last_smoke_fail_gate_count <= 0 or consecutive_smoke_failures >= last_smoke_fail_gate_count + max_smoke_fails)
+    )
+
     tension_digest = hashlib.sha256(
         json.dumps([a['exp_id'] for a in tension_anomalies], sort_keys=True).encode('utf-8')
     ).hexdigest()[:16] if tension_anomalies else ''
@@ -4404,6 +4488,13 @@ def analyze(root=Path('.')):
         't1_window_count': t1_win_count,
         't1_quota_detected': t1_quota_detected,
         't1_quota_gate_armed': t1_quota_gate_armed,
+        'consecutive_smoke_failures': consecutive_smoke_failures,
+        'max_consecutive_smoke_failures': max_smoke_fails,
+        'consecutive_smoke_fail_families': consecutive_smoke_fail_families[-10:],
+        'smoke_fail_reasons_recent': smoke_fail_reasons_recent[-6:],
+        'last_idea_checkpoint_smoke_fail_count': last_smoke_fail_gate_count,
+        'smoke_churn_detected': smoke_churn_detected,
+        'smoke_churn_armed': smoke_churn_armed,
         'tension_anomalies': tension_anomalies[-8:],
         'tension_anomaly_digest': tension_digest,
         'tension_anomaly_armed': tension_anomaly_armed,
@@ -4594,6 +4685,14 @@ def render_ledger_text(snapshot, max_lines=32):
         ))
     if snapshot.get('paper_matrix_armed'):
         lines.append('- PAPER MATRIX READY: verified_pass_runs=%s — transition from single-benchmark sweeps to cross-model/benchmark paper matrix' % ','.join((snapshot.get('verified_pass_runs') or [])[:4]))
+    if int(snapshot.get('consecutive_smoke_failures') or 0) >= 2 or snapshot.get('smoke_churn_detected'):
+        lines.append('- Smoke churn audit: consecutive_smoke_failures=%d/%d families=%d | smoke_churn_armed=%s | recent=%s' % (
+            snapshot.get('consecutive_smoke_failures', 0),
+            snapshot.get('max_consecutive_smoke_failures', 4),
+            len(snapshot.get('consecutive_smoke_fail_families') or []),
+            'YES' if snapshot.get('smoke_churn_armed') else 'no',
+            ', '.join((snapshot.get('smoke_fail_reasons_recent') or [])[-4:]),
+        ))
     if len(lines) > max_lines:
         lines = lines[:max_lines - 1] + ['  ... (full strategy snapshot in turn strategy-snapshot.json)']
     return '\n'.join(lines)
@@ -4604,6 +4703,7 @@ def _carry_v31_state_fields(old_state):
         old_state = {}
     return {
         'last_idea_checkpoint_exp_count': int(old_state.get('last_idea_checkpoint_exp_count') or 0),
+        'last_idea_checkpoint_smoke_fail_count': int(old_state.get('last_idea_checkpoint_smoke_fail_count') or 0),
         'last_idea_checkpoint_turn_id': old_state.get('last_idea_checkpoint_turn_id'),
         'last_tension_anomaly_digest': str(old_state.get('last_tension_anomaly_digest') or ''),
         'last_paper_matrix_pass_digest': str(old_state.get('last_paper_matrix_pass_digest') or ''),
@@ -4649,6 +4749,9 @@ def mark_macro_review(root, turn_id, exp_count=None, sandbox_gate_fired=False, t
 
     count = int(exp_count) if exp_count is not None else snap['completed_experiments']
     carried = _carry_v31_state_fields(old_state)
+    cur_smoke_fails = int(snap.get('consecutive_smoke_failures') or 0)
+    if cur_smoke_fails < carried['last_idea_checkpoint_smoke_fail_count']:
+        carried['last_idea_checkpoint_smoke_fail_count'] = 0
     # Advisory ticks must NEVER wash away v3.1 ideation checkpoints.
     if not advisory_only and count > carried['last_idea_checkpoint_exp_count']:
         carried['last_idea_checkpoint_exp_count'] = count
@@ -4690,6 +4793,7 @@ def mark_idea_checkpoint(root, turn_id, exp_count=None, tension_digest=None, pap
         'last_macro_review_exp_count': max(count, int(old_state.get('last_macro_review_exp_count') or 0)),
         'last_macro_review_turn_id': old_state.get('last_macro_review_turn_id') or str(turn_id),
         'last_idea_checkpoint_exp_count': count,
+        'last_idea_checkpoint_smoke_fail_count': int(snap.get('consecutive_smoke_failures') or 0),
         'last_idea_checkpoint_turn_id': str(turn_id),
         'last_tension_anomaly_digest': tension_digest if tension_digest else str(old_state.get('last_tension_anomaly_digest') or ''),
         'last_paper_matrix_pass_digest': paper_matrix_digest if paper_matrix_digest else str(old_state.get('last_paper_matrix_pass_digest') or ''),
@@ -4728,6 +4832,7 @@ def record_idea_gate_rejection(root, turn_id, errors, mode=None, paper_matrix_di
     if new_cnt > 2:
         doc['pending_idea_gate_rejection'] = None
         doc['last_idea_checkpoint_exp_count'] = int(snap.get('completed_experiments') or 0)
+        doc['last_idea_checkpoint_smoke_fail_count'] = int(snap.get('consecutive_smoke_failures') or 0)
         doc['last_idea_checkpoint_turn_id'] = str(turn_id)
         if mode == 'paper_matrix' or paper_matrix_digest:
             doc['last_paper_matrix_pass_digest'] = paper_matrix_digest or str(snap.get('paper_matrix_pass_digest') or '')

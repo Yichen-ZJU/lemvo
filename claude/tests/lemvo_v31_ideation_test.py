@@ -786,6 +786,116 @@ class LemvoV31IdeationTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_dormant_hold_preservation_clauses_do_not_retrigger_pi_arbiter(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'exp_id': 'b0', 'family_id': 'base', 'intervention_tier': 'T0', 'split': 'dev500', 'metric': 0.50, 'outcome': 'baseline'}
+        ] + [
+            {
+                'exp_id': 'cont_branch_%d' % i,
+                'family_id': 'posthoc_cont_%d' % i,
+                'intervention_tier': 'T1',
+                'split': 'dev500',
+                'metric': 0.50,
+                'outcome': 'NULL',
+                'hypothesis': 'Posthoc continuation branch selection threshold sweep',
+            }
+            for i in range(4)
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        verdict_doc = {
+            'turn_id': 't_hold',
+            'decision': 'DORMANT_AND_PIVOT',
+            'target_prediction_id': 'posthoc_continuation_branch_selection',
+            'dormant_prediction_ids': ['posthoc_continuation_branch_selection'],
+            'summary': 'Hold continuation branch selection dormant.',
+        }
+        (self.root / strategy.PI_VERDICTS_FILE).write_text(json.dumps(verdict_doc) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        self.assertIn('posthoc_continuation_branch_selection', snap.get('dormant_groups') or [])
+        non_reopen_phrases = [
+            'Select a distinct fixed-base hypothesis, preserving the scoped negative and continuation-selection hold.',
+            'Build early entropy detector while retaining the posthoc continuation-selection hold and avoiding old sweeps.',
+            'Continuation selection remains dormant; evaluate held-out contrastive gate on dev500.',
+            'Respect continuation-selection hold intact and design a T3 internal representation intervention.',
+        ]
+        for txt in non_reopen_phrases:
+            self.assertIsNone(strategy.match_text_to_prediction_group(txt, snap), 'False dormant match on: %s' % txt)
+        reopen_phrases = [
+            'Reopen continuation-selection hold and test oracle replay',
+            'Lift continuation branch selection hold after new evidence',
+        ]
+        for txt in reopen_phrases:
+            self.assertEqual(
+                strategy.match_text_to_prediction_group(txt, snap),
+                'posthoc_continuation_branch_selection',
+                'Expected reopen match on: %s' % txt,
+            )
+
+    def test_cross_family_smoke_churn_arms_hard_pivot_and_resets_on_dev_eval(self):
+        (self.root / 'logs').mkdir(parents=True, exist_ok=True)
+        os.environ['LEMVO_IDEATION_MOCK_TOURNAMENT_JSON'] = json.dumps({
+            'recommended_candidates': [{'family_id': 'famE_t3', 'intervention_tier': 'T3'}],
+            'rationale': 'Exit smoke loop with T3 mechanism',
+        })
+        Path('CHARTER.md').write_text('# Charter\nPrimary metric: chair_i (minimize)\n', encoding='utf-8')
+        Path('research-state.yaml').write_text('research_plan:\n  method_branch: smoke_loop\nprep:\n  next_min_probe: test next T2 tweak on 5-image smoke\n', encoding='utf-8')
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'direction': 'minimize', 'max_consecutive_smoke_failures': 4}), encoding='utf-8')
+
+        rows = [
+            {'exp_id': 'base_dev', 'family_id': 'base_vts', 'intervention_tier': 'T0', 'split': 'dev500', 'metric': 0.12, 'outcome': 'baseline'},
+        ]
+        # Control/collection smokes + 3 failing candidate smokes: should NOT arm at 3
+        rows += [
+            {'exp_id': 'famA_smoke', 'family_id': 'famA', 'intervention_tier': 'T2', 'split': 'smoke', 'status': 'completed', 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+            {'exp_id': 'famA_off_smoke', 'family_id': 'famA', 'intervention_tier': 'T2', 'split': 'smoke', 'status': 'completed', 'outcome': 'FUNCTIONAL_OFF'},
+            {'exp_id': 'famA_collect_smoke', 'family_id': 'famA', 'intervention_tier': 'T2', 'split': 'smoke', 'status': 'completed', 'outcome': 'FUNCTIONAL_COLLECTION'},
+            {'exp_id': 'famB_smoke', 'family_id': 'famB', 'intervention_tier': 'T2', 'split': 'smoke5', 'status': 'completed', 'verdict': 'SMOKE_NEGATIVE'},
+            {'exp_id': 'famC_smoke', 'family_id': 'famC', 'intervention_tier': 'T3', 'split': 'smoke', 'status': 'failed', 'outcome': 'SMOKE_QUALITY_FAIL'},
+        ]
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap3 = strategy.analyze(self.root)
+        self.assertEqual(snap3['consecutive_smoke_failures'], 3)
+        self.assertFalse(snap3['smoke_churn_armed'])
+
+        # 4th rotating-family failing smoke -> arms smoke_churn and hard_pivot
+        rows.append({'exp_id': 'famD_smoke', 'family_id': 'famD', 'intervention_tier': 'T2', 'split': 'smoke', 'status': 'completed', 'outcome': 'EXPLORATORY_SELECTOR_FAIL'})
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap4 = strategy.analyze(self.root)
+        self.assertEqual(snap4['consecutive_smoke_failures'], 4)
+        self.assertEqual(len(snap4['consecutive_smoke_fail_families']), 4)
+        self.assertTrue(snap4['smoke_churn_detected'])
+        self.assertTrue(snap4['smoke_churn_armed'])
+
+        td_hp = Path('turns/t_smoke_hp')
+        td_hp.mkdir(parents=True)
+        plan_hp = work.prepare(td_hp, 'inp.md', td_hp / 'out.md', 'codex')
+        self.assertTrue(plan_hp['ideation_checkpoint_triggered'])
+        self.assertTrue(plan_hp['smoke_churn_triggered'])
+        self.assertEqual(plan_hp['ideation_mode'], 'hard_pivot')
+        self.assertTrue(plan_hp['t1_locked'])
+        self.assertIn('SMOKE_CHURN_BREAK', (td_hp / 'out.md').read_text(encoding='utf-8'))
+
+        # Passing ideation checkpoint cools down smoke_churn without wiping raw count until real dev eval
+        strategy.mark_idea_checkpoint(self.root, td_hp.name, snap4['completed_experiments'])
+        snap_cool = strategy.analyze(self.root)
+        self.assertEqual(snap_cool['last_idea_checkpoint_smoke_fail_count'], 4)
+        self.assertFalse(snap_cool['smoke_churn_armed'])
+
+        # Advisory macro review must NOT erase or advance cooldown
+        strategy.mark_macro_review(self.root, 't_adv', snap_cool['completed_experiments'], advisory_only=True)
+        self.assertEqual(strategy.analyze(self.root)['last_idea_checkpoint_smoke_fail_count'], 4)
+
+        # Substantive non-smoke dev evaluation resets consecutive_smoke_failures and cooldown to 0
+        rows.append({'exp_id': 'famE_dev500', 'family_id': 'famE', 'intervention_tier': 'T3', 'split': 'dev500', 'metric': 0.13, 'outcome': 'NULL'})
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap_reset = strategy.analyze(self.root)
+        self.assertEqual(snap_reset['consecutive_smoke_failures'], 0)
+        self.assertFalse(snap_reset['smoke_churn_detected'])
+        strategy.mark_macro_review(self.root, 't_adv2', snap_reset['completed_experiments'], advisory_only=True)
+        self.assertEqual(strategy.load_json(self.root / strategy.STRATEGY_STATE, {}).get('last_idea_checkpoint_smoke_fail_count'), 0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
