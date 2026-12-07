@@ -293,6 +293,35 @@ def _raw_jobs_list():
     return [r for r in obj if isinstance(r, dict)] if isinstance(obj, list) else []
 
 
+def _job_identity_key(row):
+    if not isinstance(row, dict):
+        return None
+    key = str(row.get('run_id') or row.get('job_id') or row.get('name') or '').strip()
+    pid = row.get('pid')
+    pid_s = str(pid).strip() if pid is not None and str(pid).strip() != '' else ''
+    pstart = str(row.get('pid_start') or row.get('start') or '').strip()
+    return (key, pid_s, pstart)
+
+
+def _job_identities_match(jobs, reconciled):
+    if len(reconciled) != len(jobs):
+        return False
+    j_ids = [_job_identity_key(j) for j in jobs]
+    r_ids = [_job_identity_key(r) for r in reconciled]
+    if any(x is None for x in j_ids) or any(x is None for x in r_ids):
+        return False
+    j_ids_s = sorted(j_ids)
+    r_ids_s = sorted(r_ids)
+    for (jk, jp, js), (rk, rp, rs) in zip(j_ids_s, r_ids_s):
+        if jk != rk:
+            return False
+        if jp and rp and jp != rp:
+            return False
+        if js and rs and js != rs:
+            return False
+    return True
+
+
 def _load_fresh_jobstates(jobs):
     jobs_path = Path('.lemvo-jobs.json')
     for sname in ('.lemvo-jobstates.json', '.lemvo-job-states.json'):
@@ -308,9 +337,7 @@ def _load_fresh_jobstates(jobs):
                     continue
             except OSError:
                 continue
-            if len(reconciled) != len(jobs):
-                continue
-        elif len(reconciled) != len(jobs):
+        if not _job_identities_match(jobs, reconciled):
             continue
         return reconciled
     return None

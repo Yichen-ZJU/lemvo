@@ -1385,5 +1385,68 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertFalse(mv_y['is_existing_artifact_eval'])
         self.assertEqual(mv_y['sunk_artifacts_detected'], [])
 
+    def test_v3011_harvest_contract_seed_cost_and_anchor_comparator_ci(self):
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        Path('results').mkdir(parents=True, exist_ok=True)
+        Path('.lemvo-strategy-policy.json').write_text(json.dumps({
+            'enabled': True, 'noise_band': 0.02, 'direction': 'maximize',
+        }), encoding='utf-8')
+
+        # 1. Running/pending rows & contract mismatch never mask unharvested candidate-test.json
+        test_res = {'run_id': 'same-run', 'split': 'test', 'metric_name': 'accuracy',
+                    'metric': 0.82, 'status': 'completed', 'eval_contract': 'target-contract'}
+        Path('results/candidate-test.json').write_text(json.dumps(test_res), encoding='utf-8')
+        for bad_row in (
+            {'exp_id': 'same-run', 'run_id': 'same-run', 'split': 'test', 'status': 'running',
+             'evaluation_pending': True, 'result_path': 'results/candidate-test.json'},
+            {'exp_id': 'same-run', 'run_id': 'same-run', 'split': 'test', 'status': 'completed',
+             'metric_name': 'accuracy', 'metric': 0.81, 'eval_contract': 'proxy-contract'},
+        ):
+            Path('logs/experiments.jsonl').write_text(json.dumps(bad_row) + '\n', encoding='utf-8')
+            self.assertEqual(strategy.analyze(self.root)['unharvested_eval_files'], ['results/candidate-test.json'])
+
+        good_row = {'exp_id': 'same-run', 'run_id': 'same-run', 'split': 'test', 'status': 'completed',
+                    'metric_name': 'accuracy', 'metric': 0.82, 'eval_contract': 'target-contract',
+                    'result_path': 'results/candidate-test.json'}
+        Path('logs/experiments.jsonl').write_text(json.dumps(good_row) + '\n', encoding='utf-8')
+        self.assertEqual(strategy.analyze(self.root)['unharvested_eval_files'], [])
+
+        # 2. Seed-matched checkpoint detection: seed42 never satisfies seed43 proposal
+        Path('checkpoints/alpha_seed42').mkdir(parents=True, exist_ok=True)
+        Path('checkpoints/alpha_seed42/adapter_model.safetensors').write_text('{}', encoding='utf-8')
+        Path('logs/experiments.jsonl').write_text(
+            json.dumps({'exp_id': 'pi_alpha_seed42', 'family_id': 'alpha', 'metric': 0.70,
+                        'metric_name': 'accuracy', 'split': 'dev', 'status': 'completed'}) + '\n',
+            encoding='utf-8',
+        )
+        snap_cost = strategy.analyze(self.root)
+        mv_wrong_seed = strategy.assess_proposal_marginal_value(
+            'Evaluate alpha seed43 on the full test split.', snap_cost, root=self.root,
+        )
+        self.assertEqual(mv_wrong_seed['sunk_artifacts_detected'], [])
+        self.assertEqual(mv_wrong_seed['action_cost_class'], 'new_training_or_sweep')
+        Path('checkpoints/alpha_seed43').mkdir(parents=True, exist_ok=True)
+        Path('checkpoints/alpha_seed43/adapter_model.safetensors').write_text('{}', encoding='utf-8')
+        mv_right_seed = strategy.assess_proposal_marginal_value(
+            'Evaluate alpha seed43 on the full test split.', snap_cost, root=self.root,
+        )
+        self.assertEqual(mv_right_seed['sunk_artifacts_detected'], ['checkpoints/alpha_seed43'])
+        self.assertEqual(mv_right_seed['action_cost_class'], 'cheap_matched_eval_of_existing_artifact')
+
+        # 3. Positive CI against unrelated weak comparator while below anchor does NOT verify improvement
+        base_row = {'exp_id': 'baseline', 'family_id': 'baseline', 'intervention_tier': 'T0',
+                    'split': 'dev', 'eval_contract': 'fixed', 'metric_name': 'accuracy', 'metric': 0.80}
+        weak_ci_row = {'exp_id': 'alpha_seed42', 'family_id': 'alpha', 'intervention_tier': 'T2',
+                       'split': 'dev', 'eval_contract': 'fixed', 'metric_name': 'accuracy',
+                       'metric': 0.70, 'comparator': 'weak-unrelated-baseline', 'paired_ci': [0.03, 0.10]}
+        Path('logs/experiments.jsonl').write_text(
+            '\n'.join(json.dumps(r) for r in (base_row, weak_ci_row)) + '\n', encoding='utf-8',
+        )
+        snap_ci = strategy.analyze(self.root)
+        self.assertFalse(snap_ci['families']['alpha']['has_verified_improvement'])
+        self.assertFalse(snap_ci['families']['alpha']['has_observed_positive_delta'])
+        mv_adv = strategy.assess_proposal_marginal_value('Launch new multi-seed training sweep for alpha', snap_ci, root=self.root)
+        self.assertTrue(mv_adv['expansion_advisory'])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

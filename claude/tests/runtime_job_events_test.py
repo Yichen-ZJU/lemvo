@@ -878,5 +878,90 @@ class JobEvents(unittest.TestCase):
         self.assertIsNone(worker_a.poll())
         self.assertIsNone(worker_b.poll())
 
+    def test_v3011_milestone_parent_ids_distinct_arms_failures_large_stream_and_scope(self):
+        # 1. failed_references + nested_run_ids + distinct_arms + retry_container + >1MiB growing JSONL
+        w_st, j_st = self.worker('study', 'study')
+        ev_jsonl = self.p / 'events.jsonl'
+        j_st['milestone_file'] = str(ev_jsonl)
+        events.atomic(self.p / 'eval.json', {'status': 'failed', 'exit_code': 137})
+        events.emit_milestone(ev_jsonl, 'eval', result_path='eval.json', run_id='study')
+        events.atomic(self.p / 'eval2.json', {'exit_code': 1})
+        events.emit_milestone(ev_jsonl, 'eval2', result_path='eval2.json', run_id='study')
+        self.journal([j_st])
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs = [r for _, r in self.receipts() if r.get('trigger') == 'job-milestone' and r.get('run_id') == 'study']
+        self.assertEqual({m['milestone_id']: m['status'] for m in recs[-1]['milestones']}, {'eval': 'failed', 'eval2': 'failed'})
+        self.consume()
+
+        # >1 MiB heartbeat noise in shared JSONL must still allow subsequent study milestone
+        hb = json.dumps({'run_id': 'other', 'status': 'running', 'completed_units': 9}) + '\n'
+        with ev_jsonl.open('a', encoding='utf-8') as stream:
+            stream.write(hb * (1048576 // len(hb) + 2))
+        events.emit_milestone(ev_jsonl, 'after-1mb', metrics_json='{"acc": 0.8}', run_id='study')
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs2 = [r for _, r in self.receipts() if r.get('trigger') == 'job-milestone' and not r.get('consumed')]
+        self.assertEqual([m['milestone_id'] for m in recs2[0]['milestones']], ['after-1mb'])
+        self.consume()
+
+        # Distinct arms & nested parent_run_id in completed_results dict sharing parent run_id or child run_ids
+        w_n, j_n = self.worker('parent-study', 'parent-study')
+        prog_n = self.p / 'parent-progress.json'
+        j_n['progress_file'] = str(prog_n)
+        refs = {}
+        for arm, sc in (('arm_a', 0.9), ('arm_b', 0.1)):
+            refs[arm] = arm + '.json'
+            events.atomic(self.p / refs[arm], {
+                'run_id': 'parent-study-' + arm,
+                'parent_run_id': 'parent-study',
+                'status': 'succeeded',
+                'metrics': {'score': sc},
+            })
+        events.atomic(prog_n, {'run_id': 'parent-study', 'completed_results': refs})
+        self.journal([j_n])
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs_n = [r for _, r in self.receipts() if r.get('run_id') == 'parent-study' and not r.get('consumed')]
+        self.assertEqual({m['milestone_id'] for m in recs_n[0]['milestones']}, {'arm_a', 'arm_b'})
+        self.consume()
+
+        # Container attempt mismatch rejected via 'attempt' key
+        j_att = dict(j_n, attempt_id='2', progress_file=str(self.p / 'retry-progress.json'))
+        events.atomic(self.p / 'retry-progress.json', {
+            'run_id': 'parent-study', 'attempt': '1',
+            'milestones': [{'milestone_id': 'stale-att1', 'metrics': {'acc': 0.5}}],
+        })
+        att_items, _, _ = events.extract_milestones(j_att, events.active_attempt(j_att), self.p)
+        self.assertEqual(att_items, [])
+
+        # Sibling autodiscovery disambiguation (study-long vs study-long-seed2)
+        w1, j1 = self.worker('study-long', 'study-long')
+        w2, j2 = self.worker('study-long-seed2', 'study-long-seed2')
+        events.atomic(self.p / 'study-long-seed2-progress.json', {
+            'milestones': [{'milestone_id': 'seed2-done', 'metrics': {'acc': 0.77}}],
+        })
+        self.journal([j1, j2])
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs_sib = [r for _, r in self.receipts() if not r.get('consumed')]
+        self.assertEqual([r['run_id'] for r in recs_sib], ['study-long-seed2'])
+        self.consume()
+
+        # >1 MiB identical eval JSON content hash deduplication & split-aware advisory
+        (self.p / 'results').mkdir(exist_ok=True)
+        (self.p / 'logs').mkdir(exist_ok=True)
+        (self.p / 'logs' / 'experiments.jsonl').write_text(
+            json.dumps({'exp_id': 'cand-dev', 'run_id': 'cand', 'split': 'dev', 'metric': 0.81, 'status': 'completed'}) + '\n',
+            encoding='utf-8',
+        )
+        big_eval = self.p / 'results' / 'cand-test.json'
+        events.atomic(big_eval, {'run_id': 'cand', 'split': 'test', 'accuracy': 0.85, 'pad': ['x' * 1024] * 1050})
+        j1['started_epoch'] = time.time() - 7200.0
+        pub_counts = []
+        for tick in range(3):
+            os.utime(str(big_eval), (1700000100 + tick, 1700000100 + tick))
+            row_j1 = dict(j1, status='running', producer_alive=True, progress={'elapsed_sec': 7200.0})
+            pub_counts.append(events.publish_telemetry_advisories([j1], [row_j1], self.p / '.lemvo-receipts', self.p))
+        self.assertEqual(pub_counts, [1, 0, 0])
+        for ww in (w_st, w_n, w1, w2):
+            self.assertIsNone(ww.poll())
+
 if __name__=='__main__':
     unittest.main(verbosity=2)

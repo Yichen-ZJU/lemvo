@@ -633,6 +633,95 @@ else:
         (self.root / 'PAUSE').touch()
         owner_proc.wait(timeout=3)
 
+    def test_v3011_batch_48_arms_chunking_and_native_registry_reports(self):
+        # 1. 48-arm milestone receipt delivers all 48 IDs, receipt name, and unstarted_remaining without truncation
+        batch_root = self.root / 'batch48'
+        batch_root.mkdir()
+        stub = batch_root / 'stub_cli.py'
+        stub.write_text(
+            'from pathlib import Path\nimport json, sys\n'
+            'prompt = sys.argv[sys.argv.index("-p") + 1]\n'
+            'sid = sys.argv[sys.argv.index("--resume") + 1]\n'
+            'log = Path("prompts.jsonl")\n'
+            'with log.open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps({"prompt": prompt}) + "\\n")\n'
+            'print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": sid}))\n',
+            encoding='utf-8',
+        )
+        owner = owner_mod.Owner(
+            batch_root,
+            launcher=[sys.executable, str(stub)],
+            engine='claude',
+            session_id=SID,
+        )
+        progress = batch_root / 'progress.json'
+        je_spec = importlib.util.spec_from_file_location('je_batch', str(HERE / 'job-events.py'))
+        je = importlib.util.module_from_spec(je_spec)
+        je_spec.loader.exec_module(je)
+        pid = os.getpid()
+        pstart = je.identity(pid)['start']
+        je.atomic(batch_root / '.lemvo-jobs.json', [{
+            'run_id': 'batch48', 'name': 'batch48', 'pid': pid, 'pid_start': pstart,
+            'done_file': str(batch_root / 'done.json'), 'progress_file': str(progress),
+        }])
+        ids = ['unit-%03d' % i for i in range(1, 49)]
+        je.atomic(progress, {
+            'run_id': 'batch48',
+            'milestones': [
+                {'milestone_id': mid, 'status': 'completed', 'split': 'dev',
+                 'comparison': 'paired comparison versus anchor',
+                 'metrics': {'accuracy': 0.80, 'changed_pairs': 3, 'wall_sec': 190.25}}
+                for mid in ids
+            ],
+            'remaining_arms': ['next-fit'],
+        })
+        recs = owner.pending_lemvo_receipts()
+        self.assertEqual(len(recs), 1)
+        rp, _ = recs[0]
+        owner.spawn('lemvo_job_milestone', receipts=recs)
+        owner.child.wait(timeout=12)
+        owner.consume_stream()
+        prompt_txt = json.loads((batch_root / 'prompts.jsonl').read_text(encoding='utf-8').splitlines()[0])['prompt']
+        for mid in ids:
+            self.assertIn(mid, prompt_txt)
+        self.assertIn('next-fit', prompt_txt)
+        self.assertIn(rp.name, prompt_txt)
+        self.assertTrue(json.loads(rp.read_text(encoding='utf-8')).get('consumed'))
+        self.assertEqual(owner.pending_lemvo_receipts(), [])
+
+        # Chunked mode stays unconsumed until every arm fits
+        chunk_txt, plan = owner._format_receipt_summaries(recs, max_chars=900)
+        self.assertTrue(plan['partial_ids'])
+        self.assertIn(rp.name, chunk_txt)
+
+        # 2. Native-registry-only job (.runtime-events/jobs.json) emits milestone wake without creating .lemvo-jobs.json,
+        # and reports/comparison.jsonl triggers native_fingerprint change while reports/progress.json stays ignored.
+        nr_root = self.root / 'native_reg'
+        nr_root.mkdir()
+        (nr_root / '.runtime-events').mkdir()
+        (nr_root / 'reports').mkdir()
+        (nr_root / 'research-state.yaml').write_text('campaign_status: ACTIVE\n', encoding='utf-8')
+        nr_prog = nr_root / 'reports' / 'progress.json'
+        nr_comp = nr_root / 'reports' / 'comparison.jsonl'
+        je.atomic(nr_prog, {'completed_units': 0, 'total_units': 20})
+        nr_comp.write_text('{"baseline": 0.5}\n', encoding='utf-8')
+        je.atomic(nr_root / '.runtime-events' / 'jobs.json', [{
+            'job_id': 'native-wrap', 'label': 'native-wrap', 'pid': pid, 'start': pstart,
+            'progress_file': str(nr_prog), 'done_files': [str(nr_root / 'done.json')],
+        }])
+        nr_owner = owner_mod.Owner(nr_root, launcher=['echo'], engine='codex', session_id=SID)
+        fp1 = nr_owner.science_fingerprint()
+        je.atomic(nr_prog, {'completed_units': 5, 'total_units': 20})
+        self.assertEqual(nr_owner.science_fingerprint(), fp1)
+        self.assertEqual(nr_owner.pending_lemvo_receipts(), [])
+        je.emit_milestone(nr_prog, 'native-arm', attempt='1', run_id='native-wrap', metrics_json='{"acc": 0.77}')
+        nr_recs = nr_owner.pending_lemvo_receipts()
+        self.assertEqual(len(nr_recs), 1)
+        self.assertEqual(nr_recs[0][1]['milestones'][0]['milestone_id'], 'native-arm')
+        self.assertFalse((nr_root / '.lemvo-jobs.json').exists())
+        nr_comp.write_text('{"baseline": 0.5}\n{"cand": 0.6}\n', encoding='utf-8')
+        self.assertNotEqual(nr_owner.science_fingerprint(), fp1)
+
 
 def read_calls(root):
     return [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]

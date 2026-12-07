@@ -457,7 +457,20 @@ def _resolve_ref_path(ref_str, src_dir, root):
     return cand_root
 
 
-def _resolve_milestone_sources(job, root):
+def _nonzero_exit_code(obj):
+    if not isinstance(obj, dict):
+        return None
+    ec = obj.get('exit_code')
+    if isinstance(ec, bool) or ec is None:
+        return None
+    try:
+        eci = int(ec)
+    except (ValueError, TypeError):
+        return None
+    return eci if eci != 0 else None
+
+
+def _resolve_milestone_sources(job, root, all_jobs=None):
     """Find declared progress/milestone files, or conservatively match a *-progress.json sibling."""
     root = Path(root)
     prog_paths = []
@@ -503,6 +516,36 @@ def _resolve_milestone_sources(job, root):
                 search_dirs.append(jp.parent)
             if jp.stem:
                 id_stems.append(jp.stem.lower())
+    sibling_stems = []
+    if isinstance(all_jobs, (list, tuple)):
+        for sj in all_jobs:
+            if not isinstance(sj, dict) or sj is job:
+                continue
+            s_same = (
+                str(sj.get('run_id') or '').strip() == str(job.get('run_id') or '').strip()
+                and str(sj.get('job_id') or '').strip() == str(job.get('job_id') or '').strip()
+                and str(sj.get('name') or '').strip() == str(job.get('name') or '').strip()
+            )
+            if s_same:
+                continue
+            s_rid = str(sj.get('run_id') or sj.get('job_id') or '').strip().lower()
+            if len(s_rid) >= 5 and s_rid not in sibling_stems:
+                sibling_stems.append(s_rid)
+            for key in SENTINEL_KEYS + RESULT_KEYS:
+                sval = sj.get(key)
+                if isinstance(sval, str) and sval.strip():
+                    s_stem = Path(sval.strip()).stem.lower()
+                    if len(s_stem) >= 5 and s_stem not in sibling_stems:
+                        sibling_stems.append(s_stem)
+
+    def _stem_match_rank(st_val, pref):
+        if st_val == pref:
+            return (2, len(st_val))
+        if (st_val.startswith(pref + '-') or st_val.startswith(pref + '_')
+                or pref.startswith(st_val + '-') or pref.startswith(st_val + '_')):
+            return (1, len(st_val))
+        return (0, 0)
+
     for d in search_dirs:
         try:
             cands = sorted(d.glob('*-progress.json'))
@@ -513,13 +556,15 @@ def _resolve_milestone_sources(job, root):
             pref = fname[:-len('-progress.json')]
             if len(pref) < 5:
                 continue
-            matched = any(
-                st == pref or st.startswith(pref + '-') or st.startswith(pref + '_')
-                or pref.startswith(st + '-') or pref.startswith(st + '_')
-                for st in id_stems if len(st) >= 5
-            )
-            if not matched:
+            self_ranks = [_stem_match_rank(st, pref) for st in id_stems if len(st) >= 5]
+            best_self = max(self_ranks) if self_ranks else (0, 0)
+            if best_self[0] == 0:
                 continue
+            if sibling_stems:
+                sib_ranks = [_stem_match_rank(ost, pref) for ost in sibling_stems if ost not in id_stems]
+                best_sib = max(sib_ranks) if sib_ranks else (0, 0)
+                if best_sib > best_self:
+                    continue
             doc, _ = _load_bounded_json(cand)
             if isinstance(doc, dict) and ('completed_results' in doc or 'milestones' in doc):
                 if cand not in prog_paths:
@@ -562,18 +607,30 @@ def _extract_milestone_metrics(obj):
 
 
 def _item_matches_job(src_dict, res_obj, job, attempt):
-    rid = str(job.get('run_id') or '').strip()
+    rid = str(job.get('run_id') or job.get('job_id') or '').strip()
     if rid and not rid.startswith(_lc.AUTO_JOB_ID_PREFIXES):
         for obj in (src_dict, res_obj):
-            if isinstance(obj, dict) and obj.get('run_id'):
-                if str(obj['run_id']).strip() != rid:
+            if not isinstance(obj, dict):
+                continue
+            parent_rid = str(obj.get('parent_run_id') or obj.get('parent_job_id') or '').strip()
+            if parent_rid:
+                if parent_rid != rid:
                     return False
+                continue
+            item_rid = str(obj.get('run_id') or obj.get('job_id') or '').strip()
+            if item_rid and item_rid != rid:
+                return False
     att_id = attempt.get('attempt_id') if isinstance(attempt, dict) else None
     if att_id is not None and str(att_id).strip() != '':
         for obj in (src_dict, res_obj):
             if isinstance(obj, dict):
-                item_att = obj.get('attempt_id') if obj.get('attempt_id') is not None else obj.get('attempt')
-                if item_att is not None and str(item_att).strip() != '' and str(item_att).strip() != str(att_id).strip():
+                item_att = None
+                for ak in ('attempt_id', 'resume_attempt_id', 'attempt'):
+                    av = obj.get(ak)
+                    if av is not None and str(av).strip() != '':
+                        item_att = av
+                        break
+                if item_att is not None and str(item_att).strip() != str(att_id).strip():
                     return False
     att_pstart = attempt.get('pid_start') if isinstance(attempt, dict) else None
     if att_pstart is not None and str(att_pstart).strip() != '':
@@ -588,12 +645,21 @@ def _item_matches_job(src_dict, res_obj, job, attempt):
 def _container_matches_job(doc, job, attempt):
     if not isinstance(doc, dict):
         return False
-    rid = job.get('run_id')
-    if rid and not str(rid).startswith(_lc.AUTO_JOB_ID_PREFIXES) and doc.get('run_id'):
-        if str(doc['run_id']) != str(rid):
+    rid = job.get('run_id') or job.get('job_id')
+    if rid and not str(rid).startswith(_lc.AUTO_JOB_ID_PREFIXES):
+        parent_rid = doc.get('parent_run_id') or doc.get('parent_job_id')
+        if parent_rid:
+            if str(parent_rid).strip() != str(rid).strip():
+                return False
+        elif doc.get('run_id') and str(doc['run_id']).strip() != str(rid).strip():
             return False
-    doc_aid = doc.get('attempt_id') if doc.get('attempt_id') is not None else doc.get('resume_attempt_id')
-    if doc_aid is not None and attempt.get('attempt_id') is not None and str(doc_aid) != str(attempt['attempt_id']):
+    doc_aid = None
+    for ak in ('attempt_id', 'resume_attempt_id', 'attempt'):
+        av = doc.get(ak)
+        if av is not None and str(av).strip() != '':
+            doc_aid = av
+            break
+    if doc_aid is not None and attempt.get('attempt_id') is not None and str(doc_aid).strip() != str(attempt['attempt_id']).strip():
         return False
     doc_pstart = doc.get('pid_start') if doc.get('pid_start') is not None else doc.get('resume_pid_start')
     if doc_pstart is not None and attempt.get('pid_start') is not None and str(doc_pstart) != str(attempt['pid_start']):
@@ -637,7 +703,7 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     )
     raw_st_src = str(src_dict.get('status') or src_dict.get('state') or '').strip().lower().replace('-', '_')
     raw_st_res = str(res_obj.get('status') or res_obj.get('state') or '').strip().lower().replace('-', '_') if isinstance(res_obj, dict) else ''
-    raw_st = raw_st_src or raw_st_res
+    raw_st = raw_st_res or raw_st_src
     if raw_st_src in ('retracted', 'invalidated') or raw_st_res in ('retracted', 'invalidated'):
         retracted = True
     if not retracted:
@@ -649,16 +715,26 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
         if pending_flag and raw_st not in _lc.SUCCEEDED_MARKER_STATES and raw_st not in _lc.FAILED_MARKER_STATES:
             return None
 
+    res_nz_ec = _nonzero_exit_code(res_obj)
+    src_nz_ec = _nonzero_exit_code(src_dict)
+    explicit_fail = (
+        raw_st_res in _lc.FAILED_MARKER_STATES
+        or raw_st_src in _lc.FAILED_MARKER_STATES
+        or (isinstance(res_obj, dict) and res_obj.get('is_error') is True)
+        or src_dict.get('is_error') is True
+        or res_nz_ec is not None
+        or src_nz_ec is not None
+    )
     if retracted:
         status = 'retracted'
-    elif raw_st in _lc.FAILED_MARKER_STATES:
+    elif explicit_fail:
         status = 'failed'
     else:
         status = 'completed'
 
     mid = None
     for src in (src_dict, res_obj if isinstance(res_obj, dict) else {}):
-        for k in ('milestone_id', 'arm_id', 'exp_id', 'id', 'name', 'run_id'):
+        for k in ('milestone_id', 'arm_id', 'exp_id', 'id', 'name'):
             v = src.get(k)
             if isinstance(v, str) and v.strip():
                 mid = v.strip()
@@ -669,8 +745,18 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
         if default_id:
             mid = str(default_id)
         elif ref_str:
+            ref_stem = Path(ref_str).stem
+            if ref_stem and ref_stem.lower() not in ('summary', 'result', 'metrics', 'done', 'output'):
+                mid = ref_stem
+        if not mid:
+            for src in (src_dict, res_obj if isinstance(res_obj, dict) else {}):
+                v = src.get('run_id')
+                if isinstance(v, str) and v.strip():
+                    mid = v.strip()
+                    break
+        if not mid and ref_str:
             mid = Path(ref_str).stem
-        else:
+        if not mid:
             return None
 
     attempt_val = None
@@ -739,10 +825,10 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     return out
 
 
-def extract_milestones(job, attempt, root):
+def extract_milestones(job, attempt, root, all_jobs=None):
     """Extract logical milestone observations and progress metadata for one job."""
     root = Path(root)
-    prog_paths, ms_paths = _resolve_milestone_sources(job, root)
+    prog_paths, ms_paths = _resolve_milestone_sources(job, root, all_jobs=all_jobs)
     by_id = {}
     ordered_ids = []
     unstarted = []
@@ -819,36 +905,39 @@ def extract_milestones(job, attempt, root):
         if doc is not None:
             _parse_doc(doc, sp.parent)
 
+    max_stream_bytes = 67108864
     for mp in ms_paths:
         if not mp.is_file():
             continue
         if mp.suffix.lower() == '.jsonl':
             try:
-                if mp.stat().st_size > 1048576:
-                    continue
-                lines = mp.read_text(encoding='utf-8', errors='replace').splitlines()
+                fsize = mp.stat().st_size
+                with mp.open('r', encoding='utf-8', errors='replace') as stream:
+                    if fsize > max_stream_bytes:
+                        stream.seek(fsize - max_stream_bytes)
+                        stream.readline()
+                    for line in stream:
+                        s = line.strip()
+                        if not s or not s.startswith('{'):
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict):
+                            if not _item_matches_job(ev, None, job, attempt):
+                                continue
+                            norm_ev = _normalize_milestone_item(ev, None, mp.parent, root, default_att, job=job, attempt=attempt)
+                            if norm_ev:
+                                _add_ms(norm_ev)
+                            ev_un = ev.get('unstarted_remaining')
+                            if isinstance(ev_un, list):
+                                unstarted = [
+                                    str(u.get('arm_id') or u.get('id') or u.get('name') if isinstance(u, dict) else u).strip()
+                                    for u in ev_un if str(u.get('arm_id') or u.get('id') or u.get('name') if isinstance(u, dict) else u).strip()
+                                ]
             except OSError:
                 continue
-            for line in lines:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    ev = json.loads(s)
-                except ValueError:
-                    continue
-                if isinstance(ev, dict):
-                    if not _item_matches_job(ev, None, job, attempt):
-                        continue
-                    norm_ev = _normalize_milestone_item(ev, None, mp.parent, root, default_att, job=job, attempt=attempt)
-                    if norm_ev:
-                        _add_ms(norm_ev)
-                    ev_un = ev.get('unstarted_remaining')
-                    if isinstance(ev_un, list):
-                        unstarted = [
-                            str(u.get('arm_id') or u.get('id') or u.get('name') if isinstance(u, dict) else u).strip()
-                            for u in ev_un if str(u.get('arm_id') or u.get('id') or u.get('name') if isinstance(u, dict) else u).strip()
-                        ]
         else:
             doc, _ = _load_bounded_json(mp)
             if doc is not None:
@@ -1102,8 +1191,15 @@ def _file_content_sig(root, rel_path):
         st = p.stat()
         if not p.is_file():
             return 'missing'
-        if st.st_size <= 1048576:
-            return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        if st.st_size <= 33554432:
+            h = hashlib.sha256()
+            with p.open('rb') as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()[:16]
         return '%d:%s' % (st.st_size, getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
     except OSError:
         return 'unreadable'
@@ -1161,8 +1257,9 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
             smod = None
         if smod is not None and hasattr(smod, 'audit_workspace_execution'):
             try:
+                logged_entries = smod.load_experiments(root) if hasattr(smod, 'load_experiments') else None
                 logged_keys = _quick_logged_keys_for_audit(root)
-                audit = smod.audit_workspace_execution(root, logged_keys)
+                audit = smod.audit_workspace_execution(root, logged_keys, logged_entries=logged_entries)
             except Exception:
                 audit = {}
             ucs = audit.get('unvalidated_candidate_scripts') or []
@@ -1762,7 +1859,7 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     now_ts = time.time()
     for job, row in zip(jobs, rows):
         attempt = active_attempt(job)
-        ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root)
+        ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root, all_jobs=jobs)
         if ms_items:
             row['_extracted_milestones'] = ms_items
         prog = _extract_job_progress(job, attempt, root, ms_meta, unstarted, now_ts)
@@ -1786,6 +1883,32 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     return 'DONE'
 
 
+def reconcile_non_terminal_job_list(jobs, states_file, receipts, root=None, write_states=True):
+    """Publish milestone/advisory receipts from an in-memory job list without mutating .lemvo-jobs.json."""
+    if not isinstance(jobs, list) or not jobs:
+        return 0
+    jobs = [j for j in jobs if isinstance(j, dict)]
+    if not jobs:
+        return 0
+    rows = [classify(j) for j in jobs]
+    root_p = Path(root).resolve() if root is not None else Path(states_file).resolve().parent
+    now_ts = time.time()
+    for job, row in zip(jobs, rows):
+        attempt = active_attempt(job)
+        ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root_p, all_jobs=jobs)
+        if ms_items:
+            row['_extracted_milestones'] = ms_items
+        prog = _extract_job_progress(job, attempt, root_p, ms_meta, unstarted, now_ts)
+        if prog is not None:
+            row['progress'] = prog
+    public_rows = [{k: v for k, v in r.items() if k != '_extracted_milestones'} for r in rows]
+    if write_states and states_file is not None:
+        atomic(states_file, public_rows)
+    emitted = publish_milestones(jobs, rows, receipts, root_p)
+    emitted += publish_telemetry_advisories(jobs, public_rows, receipts, root_p)
+    return emitted
+
+
 def reconcile_non_terminal_events(jobs_file, states_file, receipts):
     """Publish milestone/advisory receipts from live registered jobs without mutating .lemvo-jobs.json."""
     p = Path(jobs_file)
@@ -1794,22 +1917,7 @@ def reconcile_non_terminal_events(jobs_file, states_file, receipts):
     jobs = load(p, None)
     if not isinstance(jobs, list) or any(not isinstance(j, dict) for j in jobs):
         return 0
-    rows = [classify(j) for j in jobs]
-    root = p.resolve().parent
-    now_ts = time.time()
-    for job, row in zip(jobs, rows):
-        attempt = active_attempt(job)
-        ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root)
-        if ms_items:
-            row['_extracted_milestones'] = ms_items
-        prog = _extract_job_progress(job, attempt, root, ms_meta, unstarted, now_ts)
-        if prog is not None:
-            row['progress'] = prog
-    public_rows = [{k: v for k, v in r.items() if k != '_extracted_milestones'} for r in rows]
-    atomic(states_file, public_rows)
-    emitted = publish_milestones(jobs, rows, receipts, root)
-    emitted += publish_telemetry_advisories(jobs, public_rows, receipts, root)
-    return emitted
+    return reconcile_non_terminal_job_list(jobs, states_file, receipts, root=p.resolve().parent, write_states=True)
 
 
 def main():

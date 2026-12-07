@@ -2090,6 +2090,10 @@ def assess_proposal_marginal_value(proposal_str, snapshot, root=None, branch='',
                     continue
                 if owner_toks and not any(tok in cname for tok in owner_toks):
                     continue
+                if proposed_seeds:
+                    c_seeds = _extract_seed_tags(cname)
+                    if not any(s in c_seeds or s in cname for s in proposed_seeds):
+                        continue
                 if not owner_toks and proposed_seeds and not any(tok in cname for tok in proposed_seeds):
                     continue
                 if any((c / mk).exists() for mk in weight_markers):
@@ -2309,6 +2313,30 @@ def _job_elapsed_and_progress(job, states_by_id, root, now_ts):
     return info, unstarted
 
 
+def _extract_eval_contract_hint(obj):
+    if not isinstance(obj, dict):
+        return ''
+    res_d = obj.get('result') if isinstance(obj.get('result'), dict) else {}
+    raw = str(
+        obj.get('eval_contract')
+        or obj.get('eval_contract_ref')
+        or res_d.get('eval_contract')
+        or ''
+    ).strip().lower()
+    return '' if raw in ('', 'default', 'none', 'null') else raw
+
+
+def _is_harvested_eval_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    if _is_retracted(rec) or _is_truthy_flag(rec.get('evaluation_pending')) or _is_pending_eval_milestone(rec):
+        return False
+    if not is_completed(rec):
+        return False
+    val, _, _ = _extract_observations(rec)
+    return val is not None
+
+
 def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=None):
     """Detect bundled jobs, unharvested dev JSONs, idle candidate code, unstarted queue items, and live ETAs."""
     root = Path(root)
@@ -2414,9 +2442,9 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
         logged_version_stripped.add(re.sub(r'_v\d+$', '', lk))
 
     entry_specs = []
-    if logged_entries:
+    if logged_entries is not None:
         for rec in logged_entries:
-            if not isinstance(rec, dict):
+            if not _is_harvested_eval_record(rec):
                 continue
             ekeys = set()
             epaths = set()
@@ -2432,7 +2460,6 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                 if isinstance(pv, str) and pv.strip():
                     rel_ref = _norm_rel_ref(pv)
                     epaths.add(rel_ref)
-                    logged_rel_paths.add(rel_ref)
                     pp = Path(pv.strip())
                     if not first_ref_name:
                         first_ref_name = pp.name
@@ -2447,7 +2474,6 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                     if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
                         rel_ref = _norm_rel_ref(ap)
                         epaths.add(rel_ref)
-                        logged_rel_paths.add(rel_ref)
                         app = Path(ap.strip())
                         nk = _norm_key(app.stem)
                         ekeys.add(nk)
@@ -2455,8 +2481,9 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                         if app.name.lower() == 'summary.json' and app.parent.name:
                             ekeys.add(_norm_key(app.parent.name))
             esplit = _infer_split_hint(rec, fn_low=first_ref_name, exp_hint=_exp_identifier(rec))
+            econtract = _extract_eval_contract_hint(rec)
             if ekeys or epaths:
-                entry_specs.append((ekeys, esplit, epaths))
+                entry_specs.append((ekeys, esplit, epaths, econtract))
 
     scanned = 0
     for base_dir in ('experiments', 'results', 'runs'):
@@ -2513,26 +2540,32 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                 rel_fp = fp.relative_to(root).as_posix()
                 rel_fp_norm = _norm_rel_ref(rel_fp)
                 file_split = _infer_split_hint(obj, fn_low=low_fn, exp_hint=str(obj.get('exp_id') or obj.get('run_id') or ''))
-                matched = rel_fp_norm in logged_rel_paths
-                if not matched:
-                    cand_norm = []
-                    for cid in cand_ids:
-                        nc = _norm_key(cid)
-                        if nc:
-                            cand_norm.append(nc)
-                            nc_v = re.sub(r'_v\d+$', '', nc)
-                            if nc_v and nc_v not in cand_norm:
-                                cand_norm.append(nc_v)
-                    if entry_specs:
-                        for ekeys, esplit, _ in entry_specs:
-                            if file_split and esplit and file_split != esplit:
-                                continue
-                            if any(cn in ekeys for cn in cand_norm):
-                                matched = True
-                                break
-                    else:
-                        if any(cn in norm_logged or cn in logged_version_stripped for cn in cand_norm):
+                file_contract = _extract_eval_contract_hint(obj)
+                cand_norm = []
+                for cid in cand_ids:
+                    nc = _norm_key(cid)
+                    if nc:
+                        cand_norm.append(nc)
+                        nc_v = re.sub(r'_v\d+$', '', nc)
+                        if nc_v and nc_v not in cand_norm:
+                            cand_norm.append(nc_v)
+                matched = False
+                if logged_entries is not None:
+                    for ekeys, esplit, epaths, econtract in entry_specs:
+                        if file_contract and econtract and file_contract != econtract:
+                            continue
+                        if rel_fp_norm in epaths:
                             matched = True
+                            break
+                        if file_split and esplit and file_split != esplit:
+                            continue
+                        if any(cn in ekeys for cn in cand_norm):
+                            matched = True
+                            break
+                else:
+                    matched = rel_fp_norm in logged_rel_paths
+                    if not matched and any(cn in norm_logged or cn in logged_version_stripped for cn in cand_norm):
+                        matched = True
                 if not matched:
                     unharvested.append(rel_fp)
 
@@ -3130,7 +3163,7 @@ def analyze(root=Path('.')):
     seen_logical_attempts = {}
     logged_result_stems = set()
 
-    def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False):
+    def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None):
         pid, pclaim = infer_prediction_group(
             rec_obj, fam=fam_name, explicit_ledger=ledger_doc, existing_generic=generic_pred_registry
         )
@@ -3185,7 +3218,11 @@ def analyze(root=Path('.')):
         if ci_inf is not None and not _has_null_verdict(rec_obj) and not _is_explicit_false_flag(rec_obj.get('significant')) and not diag_flag and fid_c == 'real_or_standard':
             r_dir = _normalize_direction(rec_obj.get('direction')) or direction
             fav = (ci_inf[1] < 0.0) if r_dir == 'minimize' else (ci_inf[0] > 0.0)
-            if fav:
+            comp_ok = _comparator_matches_anchor(ci_inf[2], anchor_exp, anchor_fam)
+            point_ok = True
+            if anchor_val is not None and m_val is not None:
+                point_ok = (m_val < anchor_val - 1e-12) if r_dir == 'minimize' else (m_val > anchor_val + 1e-12)
+            if fav and comp_ok and point_ok:
                 pg['positive_ci_splits'].append('%s(%s:%.4g)' % (exp_name, split_val, m_val if m_val is not None else 0.0))
         txt_blob = ' '.join(str(rec_obj.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary')).lower()
         if (
@@ -3500,8 +3537,13 @@ def analyze(root=Path('.')):
                     finfo['has_observed_positive_delta'] = True
                 sig_false = _is_explicit_false_flag(rec.get('significant'))
                 ci_inf_fam = _extract_ci_info(rec)
+                ci_comp_ok = bool(ci_inf_fam is not None and _comparator_matches_anchor(ci_inf_fam[2], cur_exp, cur_fam))
+                ci_point_ok = True
+                if cur_val is not None:
+                    ci_point_ok = (metric < cur_val - 1e-12) if rec_dir == 'minimize' else (metric > cur_val + 1e-12)
                 ci_pos_fam = bool(
-                    ci_inf_fam is not None and not _has_null_verdict(rec) and not sig_false and (
+                    ci_inf_fam is not None and ci_comp_ok and ci_point_ok
+                    and not _has_null_verdict(rec) and not sig_false and (
                         ci_inf_fam[1] < 0.0 if rec_dir == 'minimize' else ci_inf_fam[0] > 0.0
                     )
                 )
@@ -3510,7 +3552,8 @@ def analyze(root=Path('.')):
                     finfo['has_observed_positive_delta'] = True
             is_dup_rec = any(d['exp_id'] == exp_id for d in duplicate_warnings)
             _register_prediction_attempt(
-                rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost, is_dup=is_dup_rec
+                rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost,
+                is_dup=is_dup_rec, anchor_val=cur_val, anchor_exp=cur_exp, anchor_fam=cur_fam,
             )
             slot_for_audit = explore_families.get(fam)
             audit_inc_budget = int(slot_for_audit.get('incubation_budget') or pol['incubation_budget']) if slot_for_audit else pol['incubation_budget']

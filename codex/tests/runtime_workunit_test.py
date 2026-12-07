@@ -1188,6 +1188,16 @@ class WorkUnits(unittest.TestCase):
             else:
                 os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = old_mock
 
+    def test_v3011_fresh_jobstates_rejects_mismatched_identity(self):
+        job_b = {'run_id': 'B', 'pid': 222, 'pid_start': '20', 'status': 'running'}
+        job_a_done = {'run_id': 'A', 'pid': 111, 'pid_start': '10', 'status': 'succeeded', 'producer_alive': False}
+        Path('.lemvo-jobs.json').write_text(json.dumps([job_b]), encoding='utf-8')
+        time.sleep(.02)
+        Path('.lemvo-jobstates.json').write_text(json.dumps([job_a_done]), encoding='utf-8')
+        self.assertIsNone(work._load_fresh_jobstates([job_b]))
+        sig = work._active_jobs_signature([job_b])
+        self.assertTrue(any('B' in row for row in sig))
+
 
 if __name__ == '__main__':
     unittest.main()

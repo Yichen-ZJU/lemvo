@@ -296,14 +296,72 @@ class Owner:
         except Exception:
             return None
 
+    @staticmethod
+    def _to_job_event_entry(nj):
+        if not isinstance(nj, dict):
+            return None
+        rid = nj.get('run_id') or nj.get('job_id') or nj.get('label') or nj.get('name')
+        out = dict(nj)
+        if rid and not out.get('run_id'):
+            out['run_id'] = rid
+        if nj.get('label') and not out.get('name'):
+            out['name'] = nj['label']
+        if nj.get('start') is not None and not out.get('pid_start'):
+            out['pid_start'] = nj['start']
+        if isinstance(nj.get('done_files'), (list, tuple)) and nj['done_files'] and not out.get('done_file'):
+            out['done_file'] = nj['done_files'][0]
+        if isinstance(nj.get('failed_files'), (list, tuple)) and nj['failed_files'] and not out.get('failed_file'):
+            out['failed_file'] = nj['failed_files'][0]
+        if isinstance(nj.get('result_files'), (list, tuple)) and nj['result_files'] and not out.get('result_file'):
+            out['result_file'] = nj['result_files'][0]
+        return out
+
     def pending_lemvo_receipts(self):
         je = self._load_job_events()
         jobs_file = self.root / '.lemvo-jobs.json'
+        lemvo_raw = []
         if je is not None and jobs_file.is_file() and hasattr(je, 'reconcile_non_terminal_events'):
             try:
+                loaded_jobs = read(jobs_file, [])
+                if isinstance(loaded_jobs, dict):
+                    loaded_jobs = loaded_jobs.get('jobs', [])
+                if isinstance(loaded_jobs, list):
+                    lemvo_raw = [j for j in loaded_jobs if isinstance(j, dict)]
                 je.reconcile_non_terminal_events(
                     jobs_file, self.root / '.lemvo-jobstates.json', self.root / '.lemvo-receipts',
                 )
+            except Exception:
+                pass
+        if je is not None and hasattr(je, 'reconcile_non_terminal_job_list'):
+            try:
+                lemvo_ids = set()
+                lemvo_pids = set()
+                for lj in lemvo_raw:
+                    for lk in ('run_id', 'job_id', 'name'):
+                        lv = lj.get(lk)
+                        if lv:
+                            lemvo_ids.add(str(lv))
+                    lp, ls = lj.get('pid'), lj.get('pid_start', lj.get('start'))
+                    if lp is not None and ls is not None:
+                        lemvo_pids.add((str(lp), str(ls)))
+                extra_jobs = []
+                for nj in self.jobs():
+                    jid = str(nj.get('job_id') or '')
+                    srcp = str(nj.get('source_path') or '').replace('\\', '/')
+                    if jid.startswith('lemvo:') or srcp == '.lemvo-jobs.json' or srcp.endswith('/.lemvo-jobs.json'):
+                        continue
+                    rid = str(nj.get('run_id') or jid or nj.get('label') or '')
+                    pair = (str(nj.get('pid')), str(nj.get('start') or nj.get('pid_start') or ''))
+                    if (rid and rid in lemvo_ids) or pair in lemvo_pids:
+                        continue
+                    conv = self._to_job_event_entry(nj)
+                    if conv is not None:
+                        extra_jobs.append(conv)
+                if extra_jobs:
+                    je.reconcile_non_terminal_job_list(
+                        extra_jobs, None, self.root / '.lemvo-receipts',
+                        root=self.root, write_states=False,
+                    )
             except Exception:
                 pass
         rdir = self.root / '.lemvo-receipts'
@@ -342,7 +400,10 @@ class Owner:
                 if p.name.startswith('.') or lname.endswith(('.tmp', '.lock', '.bak')) or '.tmp.' in lname:
                     continue
                 if has_registered and 'reports' in p.parts:
-                    if lname == 'progress.json' or lname.endswith('-progress.json') or lname.endswith('.jsonl'):
+                    if (
+                        lname in ('progress.json', 'milestones.jsonl', 'events.jsonl', 'telemetry.jsonl')
+                        or lname.endswith(('-progress.json', '_progress.json', '-milestones.jsonl', '_milestones.jsonl', '-events.jsonl', '_events.jsonl'))
+                    ):
                         continue
                 paths.append(p)
         allowed = {'.py', '.sh', '.md', '.yaml', '.yml', '.toml'}
@@ -499,6 +560,141 @@ class Owner:
             return dict(event_id=str(event_id), reason=str(event.get('reason', 'runtime event')))
         return None
 
+    def _format_receipt_summaries(self, receipt_items, max_chars=9600):
+        """Serialize receipt summaries without mid-JSON truncation; chunk cleanly if huge."""
+        delivered_map = self.state.get('delivered_receipt_milestones')
+        if not isinstance(delivered_map, dict):
+            delivered_map = {}
+
+        def _rel_receipt(rp):
+            try:
+                return rp.relative_to(self.root).as_posix()
+            except ValueError:
+                return str(rp)
+
+        def _compact_ms(m):
+            if not isinstance(m, dict):
+                return m
+            cm = {}
+            for k in ('milestone_id', 'status', 'metrics', 'result_path', 'split'):
+                if m.get(k) is not None:
+                    cm[k] = m.get(k)
+            if m.get('retracted'):
+                cm['retracted'] = True
+            return cm
+
+        def _base_summary(rp, rec, ev_key):
+            item = {k: rec.get(k) for k in (
+                'trigger', 'status', 'advisory_kind', 'name', 'run_id',
+                'producer_alive', 'milestone_count', 'has_retraction',
+                'unstarted_remaining', 'job_telemetry', 'alternatives',
+            ) if rec.get(k) is not None}
+            item['receipt_file'] = _rel_receipt(rp)
+            item['receipt_name'] = rp.name
+            item['event_key'] = ev_key
+            return item
+
+        prepared = []
+        full_summaries = []
+        compact_summaries = []
+        all_keys = []
+        all_paths = []
+        for rp, rec in receipt_items:
+            ev_key = str(rec.get('event_key') or rp.name)
+            all_keys.append(ev_key)
+            all_paths.append(str(rp))
+            prev_ids = set(str(x) for x in (delivered_map.get(ev_key) or []) if x)
+            base_full = _base_summary(rp, rec, ev_key)
+            base_compact = dict(base_full)
+            raw_ms = rec.get('milestones')
+            if isinstance(raw_ms, list):
+                rem_ms = [
+                    m for m in raw_ms
+                    if not (isinstance(m, dict) and m.get('milestone_id') and str(m.get('milestone_id')) in prev_ids)
+                ]
+                if not rem_ms and raw_ms:
+                    rem_ms = list(raw_ms)
+                base_full['milestones'] = rem_ms
+                base_compact['milestones'] = [_compact_ms(m) for m in rem_ms]
+                if prev_ids:
+                    base_full['chunk_resume'] = True
+                    base_compact['chunk_resume'] = True
+                prepared.append((rp, rec, ev_key, base_compact, rem_ms))
+            else:
+                prepared.append((rp, rec, ev_key, base_compact, None))
+            full_summaries.append(base_full)
+            compact_summaries.append(base_compact)
+
+        full_json = json.dumps(full_summaries, ensure_ascii=False)
+        if len(full_json) <= max_chars:
+            return full_json, {
+                'fully_delivered_keys': all_keys,
+                'fully_delivered_paths': all_paths,
+                'partial_ids': {},
+            }
+
+        compact_json = json.dumps(compact_summaries, ensure_ascii=False)
+        if len(compact_json) <= max_chars:
+            return compact_json, {
+                'fully_delivered_keys': all_keys,
+                'fully_delivered_paths': all_paths,
+                'partial_ids': {},
+            }
+
+        # Huge batch fallback: deliver a valid JSON subset of complete milestones and keep
+        # remaining arms unconsumed until delivered on subsequent turns.
+        out_list = []
+        fully_keys = []
+        fully_paths = []
+        partial_ids = {}
+        used_chars = 2
+        for rp, rec, ev_key, base_compact, rem_ms in prepared:
+            if not isinstance(rem_ms, list) or not rem_ms:
+                item_json = json.dumps(base_compact, ensure_ascii=False)
+                if not out_list or used_chars + len(item_json) + 1 <= max_chars:
+                    out_list.append(base_compact)
+                    used_chars += len(item_json) + 1
+                    fully_keys.append(ev_key)
+                    fully_paths.append(str(rp))
+                continue
+            skeleton = dict(base_compact)
+            skeleton['milestones'] = []
+            skel_len = len(json.dumps(skeleton, ensure_ascii=False)) + 64
+            if out_list and used_chars + skel_len >= max_chars:
+                continue
+            packed_ms = []
+            packed_ids = []
+            local_used = used_chars + skel_len
+            for m in rem_ms:
+                cm = _compact_ms(m)
+                m_len = len(json.dumps(cm, ensure_ascii=False)) + 2
+                if packed_ms and local_used + m_len > max_chars:
+                    break
+                packed_ms.append(cm)
+                mid = m.get('milestone_id') if isinstance(m, dict) else None
+                if mid:
+                    packed_ids.append(str(mid))
+                local_used += m_len
+            if packed_ms:
+                chunk_item = dict(base_compact)
+                chunk_item['milestones'] = packed_ms
+                if len(packed_ms) < len(rem_ms):
+                    chunk_item['chunk_partial'] = True
+                    chunk_item['pending_remaining_milestones'] = len(rem_ms) - len(packed_ms)
+                    partial_ids[ev_key] = packed_ids
+                else:
+                    fully_keys.append(ev_key)
+                    fully_paths.append(str(rp))
+                out_list.append(chunk_item)
+                used_chars = local_used + 1
+                if len(packed_ms) < len(rem_ms):
+                    break
+        return json.dumps(out_list, ensure_ascii=False), {
+            'fully_delivered_keys': fully_keys,
+            'fully_delivered_paths': fully_paths,
+            'partial_ids': partial_ids,
+        }
+
     def acknowledge_delivery(self):
         delivery = self.state.pop('pending_delivery', {})
         if not delivery:
@@ -507,11 +703,24 @@ class Owner:
             self.state['consumed'][event['job_id']] = event['signature']
         if delivery.get('wake'):
             self.state.setdefault('consumed_wakes', []).append(delivery['wake']['event_id'])
+        full_keys = delivery.get('fully_delivered_receipt_keys')
+        if full_keys is None:
+            full_keys = delivery.get('receipt_keys', [])
+        full_paths = delivery.get('fully_delivered_receipt_paths')
+        if full_paths is None:
+            full_paths = delivery.get('receipt_paths', [])
+        delivered_map = self.state.setdefault('delivered_receipt_milestones', {})
+        for ev_key, mids in (delivery.get('partial_ids') or {}).items():
+            cur_list = delivered_map.setdefault(str(ev_key), [])
+            for mid in mids:
+                if mid and str(mid) not in cur_list:
+                    cur_list.append(str(mid))
         consumed_rkeys = self.state.setdefault('consumed_receipt_keys', [])
-        for rkey in delivery.get('receipt_keys', []):
+        for rkey in full_keys:
             if rkey and rkey not in consumed_rkeys:
                 consumed_rkeys.append(rkey)
-        for rp_str in delivery.get('receipt_paths', []):
+            delivered_map.pop(str(rkey), None)
+        for rp_str in full_paths:
             rp = Path(rp_str)
             rec = read(rp, None)
             if isinstance(rec, dict) and not rec.get('consumed', False):
@@ -521,7 +730,8 @@ class Owner:
         self.event('continuation_delivery_acknowledged',
                    event_signatures=[e['signature'] for e in delivery.get('events', [])],
                    wake=delivery.get('wake'),
-                   receipt_keys=delivery.get('receipt_keys', []))
+                   receipt_keys=list(full_keys),
+                   partial_receipt_keys=list((delivery.get('partial_ids') or {}).keys()))
 
     def adopt(self):
         entry = read(self.root / 'EXECUTION_PRODUCER.json')
@@ -639,6 +849,10 @@ class Owner:
             return
         sid = valid_session_id(self.state.get('session_id'))
         receipt_items = list(receipts or [])
+        receipt_summary_text = ''
+        delivery_plan = {'fully_delivered_keys': [], 'fully_delivered_paths': [], 'partial_ids': {}}
+        if receipt_items:
+            receipt_summary_text, delivery_plan = self._format_receipt_summaries(receipt_items)
         if events or wake or receipt_items:
             self.state['pending_delivery'] = dict(
                 reason=reason,
@@ -646,6 +860,9 @@ class Owner:
                 wake=wake,
                 receipt_paths=[str(rp) for rp, _ in receipt_items],
                 receipt_keys=[str(rec.get('event_key') or rp.name) for rp, rec in receipt_items],
+                fully_delivered_receipt_paths=delivery_plan['fully_delivered_paths'],
+                fully_delivered_receipt_keys=delivery_plan['fully_delivered_keys'],
+                partial_ids=delivery_plan['partial_ids'],
                 at=time.time(),
             )
             save(self.path, self.state)
@@ -663,14 +880,7 @@ class Owner:
             'and park without timed model polling. Do not terminate other jobs. '
             'Runtime owner—not the model—will wake this same session on the next event.')
         if receipt_items:
-            receipt_summaries = []
-            for rp, rec in receipt_items:
-                receipt_summaries.append({k: rec.get(k) for k in (
-                    'trigger', 'status', 'advisory_kind', 'name', 'run_id',
-                    'producer_alive', 'milestones', 'milestone_count', 'has_retraction',
-                    'unstarted_remaining', 'job_telemetry', 'alternatives',
-                ) if rec.get(k) is not None})
-            prompt += '\nRuntime milestone/advisory receipts: ' + json.dumps(receipt_summaries, ensure_ascii=False)[:8000]
+            prompt += '\nRuntime milestone/advisory receipts: ' + receipt_summary_text
         if wake:
             prompt += '\nExplicit operational wake event: ' + json.dumps(wake, ensure_ascii=False)
         if not sid:
