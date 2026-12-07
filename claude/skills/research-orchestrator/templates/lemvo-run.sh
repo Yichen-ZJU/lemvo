@@ -341,7 +341,8 @@ steer_archive_consumed() {  # 仅归档本轮快照清单内的（轮中提交�
 reconcile_gate() {
   ST=$(jobs_reconcile_once) || ST=CORRUPT
   case "$ST" in
-    EVENTS) export LEMVO_RESOURCE_WAKE=job-terminal;;  # Preserve mixed live registrations.
+    EVENTS)
+      export LEMVO_RESOURCE_WAKE="$(python3 "$RUNTIME_SUPPORT" receipts-wake-kind "$RECEIPTS" 2>/dev/null || echo job-terminal)";;  # Preserve mixed live registrations.
     PENDING*) say "有作业在跑（${ST#PENDING }）——本轮不推进，等待完成"; return 1;;
     TIMEOUT) write_receipts timeout; mv "$JOBS" "$JOBS.pending-receipt-$(date +%s)" 2>/dev/null;;
     ENDED)   write_receipts ended;   mv "$JOBS" "$JOBS.pending-receipt-$(date +%s)" 2>/dev/null;;
@@ -667,8 +668,8 @@ while :; do
   ST=$(jobs_reconcile_once) || ST=CORRUPT
   case "$ST" in
     EVENTS)
-      export LEMVO_RESOURCE_WAKE=job-terminal
-      log "A job terminal event is ready; preserve live sibling registrations and deliver once";;
+      export LEMVO_RESOURCE_WAKE="$(python3 "$RUNTIME_SUPPORT" receipts-wake-kind "$RECEIPTS" 2>/dev/null || echo job-terminal)"
+      log "A job runtime event ($LEMVO_RESOURCE_WAKE) is ready; preserve live sibling registrations and deliver once";;
     PENDING*)
       # C2：等待作业期间同样读取模式请求（切 guided 则转等人态）
       if [ "$(mode_now)" = "guided" ]; then set_status "WAITING_USER|jobs-running"; else set_status "WAITING_JOB|${ST#PENDING }"; fi

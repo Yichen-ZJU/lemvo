@@ -996,5 +996,105 @@ class WorkUnits(unittest.TestCase):
             else:
                 os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = old_mock
 
+    def test_v309_pi_cache_invalidates_stale_wait_inflight_on_receipt_proposal_or_job_clear(self):
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        exp_rows = [
+            {'exp_id': 'clip_g_1', 'family_id': 'clip-phrase-grounding', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'NULL 39/39 zero switch'},
+            {'exp_id': 'clip_g_2', 'family_id': 'clip-article-lookahead', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+            {'exp_id': 'clip_g_3', 'family_id': 'clip-continuation-selector', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.0, 'outcome': 'NULL selected 0 pairs'},
+            {'exp_id': 'clip_g_4', 'family_id': 'paired-sentence-evidence', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'composite', 'metric': 46.1, 'outcome': 'EXPLORATORY_QUALITY_FAILURE'},
+        ]
+        Path('logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve selective contrast\n'
+            'research_plan:\n  stage: experiment\n  method_branch: clip-selector\n'
+            'prep:\n  next_min_probe: Run CLIP selector variant 5 while Job A runs\n',
+            encoding='utf-8',
+        )
+        Path('.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'job_A', 'name': 'job_A', 'status': 'running', 'pid': os.getpid()},
+        ]), encoding='utf-8')
+
+        old_mock = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
+        try:
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'WAIT_INFLIGHT',
+                'target_prediction_id': 'posthoc_continuation_branch_selection',
+                'dormant_prediction_ids': [],
+                'preserve_prediction_ids': [],
+                'approved_next_action': 'Wait for Job A to finish.',
+                'rationale': 'Job A currently in flight.',
+            })
+            td1 = Path('turns/t_wait1')
+            plan1 = work.prepare(td1, self.input, td1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertTrue(plan1['pi_arbiter_invoked'])
+            self.assertFalse(plan1['pi_arbiter_reused_cached'])
+            self.assertEqual(plan1['pi_arbiter_decision'], 'WAIT_INFLIGHT')
+
+            # GPT counterexample: same evidence_digests, changed proposal, Job A receipt arrives, active jobs cleared -> MUST invalidate!
+            Path('research-state.yaml').write_text(
+                'project:\n  objective: Improve selective contrast\n'
+                'research_plan:\n  stage: experiment\n  method_branch: clip-selector\n'
+                'prep:\n  next_min_probe: Pivot away from CLIP selector after Job A result\n',
+                encoding='utf-8',
+            )
+            Path('.lemvo-jobs.json').write_text('[]', encoding='utf-8')
+            Path('.lemvo-receipts').mkdir(parents=True, exist_ok=True)
+            Path('.lemvo-receipts/job-event-a.json').write_text(json.dumps({
+                'name': 'job_A', 'run_id': 'job_A', 'status': 'succeeded', 'consumed': False,
+            }), encoding='utf-8')
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'DORMANT_AND_PIVOT',
+                'target_prediction_id': 'posthoc_continuation_branch_selection',
+                'dormant_prediction_ids': ['posthoc_continuation_branch_selection'],
+                'preserve_prediction_ids': [],
+                'approved_next_action': 'Mark CLIP selector dormant and pivot after Job A.',
+                'rationale': 'Job A completed without breakthrough; active jobs cleared.',
+            })
+            td2 = Path('turns/t_wait2')
+            plan2 = work.prepare(td2, self.input, td2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertTrue(plan2['pi_arbiter_invoked'])
+            self.assertFalse(plan2['pi_arbiter_reused_cached'], 'Stale WAIT_INFLIGHT must never be reused after Job A completes')
+            self.assertEqual(plan2['pi_arbiter_decision'], 'DORMANT_AND_PIVOT')
+            v2 = work.load(td2 / 'pi-verdict.json')
+            self.assertEqual(v2['approved_next_action'], 'Mark CLIP selector dormant and pivot after Job A.')
+        finally:
+            if old_mock is None:
+                os.environ.pop('LEMVO_PI_MOCK_VERDICT_JSON', None)
+            else:
+                os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = old_mock
+
+    def test_v309_opd_milestone_receipt_opens_dag_handoff_while_parent_alive(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve OPD visual reasoning\n'
+            'research_plan:\n  stage: experiment\n'
+            'prep:\n  next_min_probe: Continue monitoring scale300 batch\n',
+            encoding='utf-8',
+        )
+        Path('.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'scale300-v2', 'name': 'scale300-v2', 'status': 'running', 'pid': os.getpid()},
+        ]), encoding='utf-8')
+        Path('.lemvo-receipts').mkdir(parents=True, exist_ok=True)
+        Path('.lemvo-receipts/ms1.json').write_text(json.dumps({
+            'trigger': 'job-milestone',
+            'status': 'milestone',
+            'name': 'scale300-v2',
+            'run_id': 'scale300-v2',
+            'producer_alive': True,
+            'milestones': [
+                {'milestone_id': 'arm1_seed42', 'status': 'completed', 'retracted': False, 'metrics': {'both_correct': 36}},
+            ],
+            'unstarted_remaining': ['arm3_seed43', 'arm4_seed43'],
+            'consumed': False,
+        }), encoding='utf-8')
+        td = Path('turns/t_opd_ms')
+        work.prepare(td, self.input, td / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        prompt_txt = (td / 'prompt.md').read_text(encoding='utf-8')
+        pkt = json.loads(prompt_txt.splitlines()[1])
+        self.assertIn('previously_suggested_next_task', pkt)
+        self.assertIn('DECISION-POINT MILESTONE RULE', prompt_txt)
+        self.assertIn('PARALLEL DAG HANDOFF RULE', prompt_txt)
+
+
 if __name__ == '__main__':
     unittest.main()

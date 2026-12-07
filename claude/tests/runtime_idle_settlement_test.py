@@ -105,7 +105,7 @@ class IdleSettlementAndArchTests(unittest.TestCase):
         return False
 
     def start_controller(self, proj, engine='claude'):
-        out = open(self.root / ('ctrl-%s-%d.log' % (engine, time.time_ns())), 'w', encoding='utf-8')
+        out = open(self.root / ('ctrl-%s-%d.log' % (engine, int(time.time() * 1e9))), 'w', encoding='utf-8')
         self.addCleanup(out.close)
         env = dict(self.env, ENGINE=engine)
         proc = subprocess.Popen(
@@ -147,7 +147,7 @@ class IdleSettlementAndArchTests(unittest.TestCase):
                 steer_src = self.root / f'steer-{engine}.md'
                 steer_src.write_text('Handle new scoped direction once and park again.', encoding='utf-8')
                 r = subprocess.run(['bash', str(RUN), 'steer', str(proj), str(steer_src)],
-                                   env=dict(self.env, ENGINE=engine), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                   env=dict(self.env, ENGINE=engine), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
                 self.assertEqual(r.returncode, 0, r.stdout)
                 self.assertTrue(self.until(lambda: len(self.calls(proj)) == 2))
                 time.sleep(0.35)
@@ -195,7 +195,7 @@ class IdleSettlementAndArchTests(unittest.TestCase):
         r = subprocess.run(
             ['bash', str(AUTO), str(self.p), str(msg)],
             env=dict(self.env, LEMVO_CAMPAIGN_LOG_MAX_BYTES='200'),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=20,
         )
         self.assertEqual(r.returncode, 0, r.stdout)
         turn_dirs = list((self.p / 'turns').glob('*'))
@@ -212,7 +212,7 @@ class IdleSettlementAndArchTests(unittest.TestCase):
         cp = subprocess.run(
             [sys.executable, str(TEMPLATES / 'runtime-idle.py'), '--root', str(self.p),
              'capture-worker', str(Path('turns') / turn_dirs[0].name)],
-            env=bad_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=bad_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
         )
         self.assertEqual(cp.returncode, 0, cp.stderr)
         snap = json.loads((turn_dirs[0] / 'idle-worker-snapshot.json').read_text(encoding='utf-8'))

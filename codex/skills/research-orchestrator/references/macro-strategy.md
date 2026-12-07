@@ -89,3 +89,10 @@ python3 <templates>/research-strategy.py log-experiment \
 - **结构化台账必填**：每次 GPU/训练实验完成后，必须在同轮写入 `logs/experiments.jsonl`（含 `exp_id`、`family_id`、`intervention_tier`、`model`、`eval_contract`、`split` 与实测数值指标）。若 `completed_experiments == 0` 而 `.lemvo-jobs-history.jsonl` 已有 `>= 3` 条已成功作业，运行时自动从作业历史与轻量结果 JSON 回填规模、保真度与诊断遥测并注入 `UNLOGGED JOB TELEMETRY WARNING`，防止“不写台账即绕过策略门”。
 - **模型规模升级门（`MODEL_SCALE_GRADUATION_GATE`）**：`analyze()` 从配置/实验名与 `CHARTER.md` 显存预算解析参数量（忽略 git hex 哈希）。当 `CHARTER.md` 声明了显存可容纳的 `>= target_min_model_b`（默认 `2.0B`）模型，且连续 `< 2.0B` 代理实验达到 `max_small_model_runs`（默认 `5`）时，触发 `MODEL_SCALE_GRADUATION_GATE` 强制升级至目标规模模型（`allow_small_model_campaign: true` 可针对确属超小模型课题豁免）。
 - **反无限诊断空转与指标轮换闭环（`DIAGNOSTIC_CHURN_GATE`）**：`move: diagnose`、`T0` 微缩探针以及含 `diag`/`factorial`/`audit`/`smoke`/`probe`/`retention`/`wording`/`sensitivity`/`margin_dist` 的已完成运行计入 `consecutive_diagnostic_runs`。达到 `max_consecutive_diagnostic_runs`（默认 `8`）时触发 `DIAGNOSTIC_CHURN_GATE`，要求将已有证据收敛为一项可证伪的 `T2`/`T3` 实质方法改动并锁定主基准；同时，微缩实验、诊断实验及轮换新指标作用域不再因 `cur_anchor is None` 或标为 `T2` 而清零 `incremental_streak`。
+
+## 9. 边际价值评估、可执行替代方案与并行选择权（v3.0.9）
+
+- **看清沉没成本与剩余成本**：`assess_proposal_marginal_value()` 与 PI 仲裁包明确区分“对**已训好**检查点/适配器做低成本匹配评估（如十几分钟完结既有 `seed43` 对照并决定去留）”与“新开多 seed 全量重训/跨基准扫描”。**不设刚性的“单 seed 未赢即硬封锁多 seed”一刀切规则**；当存在统计方差估计、效率优势、用户锁定协议或跨域主问题时允许扩展，但**禁止靠多 seed 抽奖挑偶然赢家并用同一 dev 验证有效**。
+- **可执行替代方案与在途遥测并陈**：`audit_workspace_execution()` 汇总在途作业 ETA、未收割磁盘评测、零沉没成本的未启动队列项（`unstarted_queue_items`），以及当长基线在跑时已编写却零运行的候选脚本（`unvalidated_candidate_scripts`），供主控与 PI 并列权衡——**不因耗时长或慢实现告警自动杀作业**，GPU 小时默认仅作统计字段。
+- **并行选择权（Optionality）**：项目章程区分“最多可使用的授权 GPU”与“必须同时塞满所有 seed/arm/benchmark”。允许保留空闲 GPU，也允许将空卡先用于一个正交候选或新方法首轮有界验证，同时保留有价值的在途基线。
+- **PI 仲裁缓存与决策点一致性**：PI 缓存指纹纳入活跃作业、未消费终态/里程碑回执与未启动队列摘要；任何新回执到达或活跃作业/提案变化时，旧的 `WAIT_INFLIGHT` 裁决自动失效。

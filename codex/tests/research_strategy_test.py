@@ -1247,5 +1247,92 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertAlmostEqual(snap['families']['rh_filter']['best_metric'], 74.0 / 181.0)
         self.assertAlmostEqual(snap['families']['mhal_ctx']['best_metric'], 0.8)
 
+    def test_v309_posttrain_cheap_checkpoint_eval_vs_new_training_and_nonblocking_marginal_value(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve MovingDirection without retention loss\n'
+            'research_plan:\n  stage: experiment\n  method_branch: balanced_broad\n',
+            encoding='utf-8',
+        )
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        Path('checkpoints/balanced_broad_seed43').mkdir(parents=True, exist_ok=True)
+        (Path('checkpoints/balanced_broad_seed43') / 'adapter_config.json').write_text('{"r": 8}', encoding='utf-8')
+        rows = [
+            {'exp_id': 'target_motion_seed42', 'family_id': 'target_motion', 'intervention_tier': 'T0', 'split': 'full9', 'metric_name': 'acc', 'metric': 0.612, 'outcome': 'baseline'},
+            {'exp_id': 'balanced_broad_seed42', 'family_id': 'balanced_broad', 'intervention_tier': 'T2', 'split': 'full9', 'metric_name': 'acc', 'metric': 0.610, 'outcome': 'NULL'},
+            {'exp_id': 'balanced_broad_seed43_train', 'family_id': 'balanced_broad', 'intervention_tier': 'T0', 'status': 'completed', 'evaluation_pending': True},
+        ]
+        Path('logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+
+        # 1. Evaluating already-trained seed43 adapter is cheap matched eval of sunk artifact, never blocked
+        mv_eval = strategy.assess_proposal_marginal_value(
+            'Evaluate already-trained balanced_broad seed43 adapter on fixed nine-task benchmark (no new training)',
+            snap, root=self.root,
+        )
+        self.assertNotIn('blocked', mv_eval)
+        self.assertEqual(mv_eval['action_cost_class'], 'cheap_matched_eval_of_existing_artifact')
+        self.assertTrue(mv_eval['is_existing_artifact_eval'])
+        self.assertTrue(mv_eval['sunk_artifacts_detected'])
+
+        # 2. Launching a fresh multi-seed training sweep produces non-blocking advisory, never hard block
+        mv_train = strategy.assess_proposal_marginal_value(
+            'Launch fresh multi-seed training sweep for balanced_broad across seed44 seed45',
+            snap, root=self.root,
+        )
+        self.assertNotIn('blocked', mv_train)
+        self.assertEqual(mv_train['action_cost_class'], 'new_training_or_sweep')
+        self.assertFalse(mv_train['is_existing_artifact_eval'])
+        self.assertTrue(mv_train['expansion_advisory'])
+
+        # 3. work.prepare surfaces marginal value context cleanly
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve MovingDirection without retention loss\n'
+            'prep:\n  next_min_probe: Evaluate already-trained balanced_broad seed43 adapter on fixed nine-task benchmark\n',
+            encoding='utf-8',
+        )
+        td = Path('turns/t_pt_mv')
+        td.mkdir(parents=True)
+        work.prepare(td, 'inp.md', td / 'out.md', 'codex')
+        prompt_txt = (td / 'out.md').read_text(encoding='utf-8')
+        self.assertIn('MARGINAL VALUE & EXECUTABLE OPTIONS', prompt_txt)
+        self.assertIn('already sunk', prompt_txt)
+
+    def test_v309_decoding_executable_options_surfaced_without_autokill(self):
+        Path('scripts').mkdir(parents=True, exist_ok=True)
+        (Path('scripts') / 'eval_grounded_steps_policy.py').write_text('print("ready")\n', encoding='utf-8')
+        Path('experiments').mkdir(parents=True, exist_ok=True)
+        Path('experiments/queue_state.json').write_text(json.dumps({
+            'jobs': [
+                {'id': 'unstarted_arm_next', 'status': 'pending'},
+                {'id': 'done_arm_0', 'status': 'completed'},
+            ]
+        }), encoding='utf-8')
+        import time as _t
+        Path('.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'rhbench-4b', 'status': 'running', 'pid': os.getpid(), 'started_epoch': _t.time() - 7200.0},
+        ]), encoding='utf-8')
+
+        snap = strategy.analyze(self.root)
+        self.assertIn('scripts/eval_grounded_steps_policy.py', snap['unvalidated_candidate_scripts'])
+        self.assertEqual([u['id'] for u in snap['unstarted_queue_items']], ['unstarted_arm_next'])
+        opt_ids = [o['option_id'] for o in snap['executable_options']]
+        self.assertIn('run_candidate_first_validation_on_idle_gpu', opt_ids)
+        self.assertIn('adjust_or_cancel_unstarted_queue', opt_ids)
+
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Reduce MLLM hallucination\n'
+            'prep:\n  next_min_probe: Monitor RH-Bench baselines\n',
+            encoding='utf-8',
+        )
+        Path('inp.md').write_text('runtime tick', encoding='utf-8')
+        td = Path('turns/t_dec_opts')
+        td.mkdir(parents=True)
+        work.prepare(td, 'inp.md', td / 'out.md', 'codex')
+        prompt_txt = (td / 'out.md').read_text(encoding='utf-8')
+        self.assertIn('MARGINAL VALUE & EXECUTABLE OPTIONS', prompt_txt)
+        self.assertIn('run_candidate_first_validation_on_idle_gpu', prompt_txt)
+        self.assertIn('no auto-kill on runtime', prompt_txt)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

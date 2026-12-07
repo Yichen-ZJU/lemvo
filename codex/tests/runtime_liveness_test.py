@@ -27,7 +27,7 @@ if kind=='garbage':
 if kind=='blocked-text':
     Path('STATE.md').write_text('ready_blocker\n')
 if kind=='construct':
-    Path('method.py').write_text('# method change '+str(time.time_ns()))
+    Path('method.py').write_text('# method change '+str(int(time.time()*1e9)))
 if os.environ.get('FAKE_DONE')=='1': Path('CAMPAIGN-DONE').write_text('test done')
 event={'type':'result','session_id':'11111111-2222-4333-8444-555555555555',
        'is_error':False, 'result':'ready_blocker' if kind=='blocked-text' else 'work done'}
@@ -72,7 +72,7 @@ class Liveness(unittest.TestCase):
             universal_newlines=True,timeout=15)
 
     def start(self, *args, **env):
-        out=open(self.root/('controller-%s.log'%time.time_ns()),'w')
+        out=open(self.root/('controller-%s.log'%int(time.time()*1e9)),'w')
         self.addCleanup(out.close)
         proc=subprocess.Popen(['bash',str(RUN),'start',str(self.p),*map(str,args)],
             env=dict(self.env,**env),stdout=out,stderr=out,start_new_session=True)
@@ -200,7 +200,7 @@ class Liveness(unittest.TestCase):
             'info':{'total_token_usage':{'input_tokens':50,'output_tokens':3,'cached_input_tokens':20}}}})+'\n'+
             json.dumps({'type':'turn.completed','usage':{'input_tokens':50,'output_tokens':3,'cached_input_tokens':20}})+'\n')
         r=subprocess.run(['python3',str(self.p/'.autoloop-helper.py'),'usage-from',str(output),'none','codex'],
-            cwd=str(self.p),capture_output=True,text=True,check=True)
+            cwd=str(self.p),stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,check=True)
         self.assertIn('TOKENS_IN=50',r.stdout)
         self.assertIn('TOKENS_OUT=3',r.stdout)
         self.assertIn('MODELUSAGE=absent',r.stdout)
@@ -290,7 +290,7 @@ class Liveness(unittest.TestCase):
         arc=next(self.p.glob('poisoned-archive-*'))
         td=arc/'turns'/old.name
         r=subprocess.run(['bash',str(AUTO),'--recover',str(self.p),str(td)],
-            env=self.env,capture_output=True,text=True,timeout=10)
+            env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,timeout=10)
         self.assertEqual(r.returncode,9,r.stdout+r.stderr)
         self.assertFalse((self.p/'.autoloop-session-id').exists())
 
@@ -347,7 +347,7 @@ class Liveness(unittest.TestCase):
         self.state('WAITING_RESOURCE')
         support=TEMPLATES/'runtime-support.py'
         env=dict(self.env,LEMVO_WAIT_RECHECK_SEC='9999')
-        def check(): return subprocess.check_output(['python3',str(support),'wait-check','WAITING_RESOURCE'],cwd=str(self.p),env=env,text=True).strip()
+        def check(): return subprocess.check_output(['python3',str(support),'wait-check','WAITING_RESOURCE'],cwd=str(self.p),env=env,universal_newlines=True).strip()
         self.assertEqual(check(),'wait')
         path=self.p/'.lemvo-resource-wait.json'; saved=json.loads(path.read_text())
         self.assertEqual(check(),'wait')

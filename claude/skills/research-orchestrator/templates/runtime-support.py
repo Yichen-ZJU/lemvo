@@ -923,11 +923,54 @@ def receipts_pending(directory='.lemvo-receipts', limit=20):
         print('\n'.join(out))
 
 
+def receipts_wake_kind(directory='.lemvo-receipts'):
+    d = Path(directory)
+    has_ms = False
+    has_adv = False
+    if d.is_dir():
+        for p in sorted(d.glob('*.json')):
+            rec = load(p, None)
+            if not isinstance(rec, dict) or rec.get('consumed'):
+                continue
+            trig = str(rec.get('trigger') or '')
+            if trig == 'job-milestone' or rec.get('status') == 'milestone':
+                has_ms = True
+            elif trig == 'runtime-advisory' or rec.get('status') == 'advisory':
+                has_adv = True
+            else:
+                return 'job-terminal'
+    if has_ms:
+        return 'job-milestone'
+    if has_adv:
+        return 'runtime-advisory'
+    return 'job-terminal'
+
+
 def receipts_format(out_file, receipt_paths):
     lines = ['以下后台作业已出结果（回执，未消费）：']
     for rp in receipt_paths:
         r = load(rp, None)
         if not isinstance(r, dict):
+            continue
+        trig = str(r.get('trigger') or '')
+        if trig == 'job-milestone' or r.get('status') == 'milestone':
+            lines.append('- [MILESTONE] %s (run_id=%s producer_alive=%s, %d completed/updated arm(s); parent wrapper still active — harvest arm result(s) and update/cancel unstarted downstream arms before launch if decision changes):' % (
+                r.get('name'), r.get('run_id'), bool(r.get('producer_alive')), len(r.get('milestones') or [])))
+            for m in (r.get('milestones') or [])[:8]:
+                m_str = json.dumps(m.get('metrics'), ensure_ascii=False)[:400] if m.get('metrics') is not None else 'none'
+                lines.append('  * arm=%s status=%s retracted=%s attempt=%s result_path=%s split=%s condition=%s metrics=%s' % (
+                    m.get('milestone_id'), m.get('status'), bool(m.get('retracted')),
+                    m.get('attempt'), m.get('result_path'), m.get('split'), m.get('condition'), m_str))
+            if r.get('unstarted_remaining'):
+                lines.append('  * unstarted_remaining (0 sunk cost; adjust or cancel before launch): ' + json.dumps(r.get('unstarted_remaining'), ensure_ascii=False)[:600])
+            continue
+        if trig == 'runtime-advisory' or r.get('status') == 'advisory':
+            lines.append('- [MONITORING ADVISORY] %s (run_id=%s advisory_kind=%s; CPU telemetry only — never auto-kill authorized running jobs for duration or slow-kernel logs; prioritize idle GPU allocation or unstarted queue adjustment):' % (
+                r.get('name'), r.get('run_id'), r.get('advisory_kind')))
+            if r.get('job_telemetry'):
+                lines.append('  * telemetry: ' + json.dumps(r.get('job_telemetry'), ensure_ascii=False)[:1200])
+            if r.get('alternatives'):
+                lines.append('  * executable_alternatives: ' + json.dumps(r.get('alternatives'), ensure_ascii=False)[:1200])
             continue
         rf = r.get('result_file')
         rf_note = (' result_file=%s' % rf) if rf else ''
@@ -1232,6 +1275,7 @@ if __name__ == '__main__':
     elif cmd == 'renew-turn': renew_turn(sys.argv[2])
     elif cmd == 'execution-lease': raise SystemExit(execution_lease(*sys.argv[2:6]))
     elif cmd == 'receipts-pending': receipts_pending(*sys.argv[2:4])
+    elif cmd == 'receipts-wake-kind': print(receipts_wake_kind(sys.argv[2] if len(sys.argv) > 2 else '.lemvo-receipts'))
     elif cmd == 'receipts-format': receipts_format(sys.argv[2], sys.argv[3:])
     elif cmd == 'receipts-consume': receipts_consume(sys.argv[2])
     elif cmd == 'turn-manifest-begin': turn_manifest_begin(*sys.argv[2:7])

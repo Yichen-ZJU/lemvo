@@ -338,13 +338,17 @@ def pending_receipts_context(max_items=10):
     if not d.is_dir():
         return []
     out = []
+    keys = (
+        'name', 'run_id', 'trigger', 'status', 'exit_code', 'event_key',
+        'done_file', 'result_file', 'metrics', 'result',
+        'milestones', 'milestone_count', 'has_retraction', 'unstarted_remaining',
+        'advisory_kind', 'job_telemetry', 'alternatives',
+    )
     for p in sorted(d.glob('*.json')):
         obj = load(p)
         if not isinstance(obj, dict) or obj.get('consumed', True):
             continue
-        item = {k: obj.get(k) for k in ('name', 'run_id', 'status', 'exit_code',
-                                        'done_file', 'result_file', 'metrics', 'result')
-                if obj.get(k) is not None}
+        item = {k: obj.get(k) for k in keys if obj.get(k) is not None}
         out.append(item)
         if len(out) >= max_items:
             break
@@ -587,16 +591,21 @@ def next_task(fields, source, last):
 
 
 def _dag_handoff_override(last, raw_jobs, pending_receipts):
-    """Allow partial-receipt re-planning when unstarted queue items or explicit DAG signals exist."""
+    """Allow partial-receipt re-planning when unstarted queue items, milestones, or DAG signals exist."""
     if not pending_receipts:
         return False
     if isinstance(last, dict):
         nxt = last.get('next_task')
         if isinstance(nxt, dict) and (nxt.get('dag_independent') or nxt.get('depends_on')):
             return True
-    if any(str(j.get('status') or '').strip().lower() in ('pending', 'queued') for j in raw_jobs):
+    if any(str(j.get('status') or '').strip().lower() in ('pending', 'queued', 'unstarted') for j in raw_jobs):
         return True
-    if any(str(r.get('status') or '').strip().lower() in ('failed', 'timeout', 'ended') for r in pending_receipts):
+    if any(
+        str(r.get('status') or '').strip().lower() in ('failed', 'timeout', 'ended', 'milestone', 'advisory')
+        or str(r.get('trigger') or '').strip().lower() in ('job-milestone', 'runtime-advisory')
+        or bool(r.get('unstarted_remaining'))
+        for r in pending_receipts
+    ):
         return True
     return False
 
@@ -775,6 +784,50 @@ def _pi_verdict_already_delivered(verdict, td):
     return False
 
 
+def _active_jobs_signature(jobs):
+    terminal_st = frozenset((
+        'succeeded', 'success', 'ok', 'complete', 'completed',
+        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
+    ))
+    sig = []
+    states_path = Path('.lemvo-jobstates.json')
+    reconciled = load(states_path, None) if states_path.is_file() else None
+    if isinstance(reconciled, list) and len(reconciled) == len(jobs):
+        for r in reconciled:
+            if not isinstance(r, dict):
+                continue
+            rst = str(r.get('status') or '').strip().lower()
+            if rst == 'running' or r.get('producer_alive'):
+                sig.append((str(r.get('run_id') or r.get('job_id') or r.get('name') or ''), rst, str(r.get('pid') or ''), str(r.get('pid_start') or '')))
+    if not sig and jobs:
+        for j in jobs:
+            if not isinstance(j, dict):
+                continue
+            jst = str(j.get('status') or '').strip().lower()
+            if jst in terminal_st:
+                continue
+            if jst in ('running', 'pending', 'queued', 'active', 'unstarted') or not jst:
+                sig.append((str(j.get('run_id') or j.get('job_id') or j.get('name') or ''), jst or 'unknown', str(j.get('pid') or ''), str(j.get('pid_start') or '')))
+    sig.sort()
+    return sig
+
+
+def _pending_receipts_signature(pending_receipts):
+    out = []
+    for r in pending_receipts or ():
+        if not isinstance(r, dict):
+            continue
+        ms_fps = [str(m.get('milestone_id') or '') + ':' + str(m.get('fingerprint') or '') for m in (r.get('milestones') or ()) if isinstance(m, dict)]
+        out.append((
+            str(r.get('event_key') or r.get('run_id') or r.get('name') or ''),
+            str(r.get('trigger') or ''),
+            str(r.get('status') or ''),
+            ms_fps,
+        ))
+    out.sort()
+    return out
+
+
 def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields, strategy, jobs, pending_receipts, smod, run_pi_arbiter=False):
     if not isinstance(strategy, dict):
         return None
@@ -817,10 +870,22 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
         return None
 
     ev_digests = {pid: (pgs.get(pid) or {}).get('evidence_digest', '') for pid in sorted(triggered)}
+    active_jobs_sig = _active_jobs_signature(jobs)
+    receipts_sig = _pending_receipts_signature(pending_receipts)
+    unstarted_sig = sorted(str(u.get('id') or '') for u in (strategy.get('unstarted_queue_items') or [])[:12] if isinstance(u, dict))
+    ctx_src = {
+        'active_jobs': active_jobs_sig,
+        'pending_receipts': receipts_sig,
+        'unstarted_queue': unstarted_sig,
+    }
+    context_digest = hashlib.sha256(
+        json.dumps(ctx_src, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()[:16]
     prop_src = {
         'triggered': sorted(triggered),
         'evidence_digests': ev_digests,
         'proposed_objective': str(objective or '')[:400],
+        'context_digest': context_digest,
     }
     proposal_digest = hashlib.sha256(
         json.dumps(prop_src, sort_keys=True, separators=(',', ':')).encode('utf-8')
@@ -828,9 +893,28 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
 
     existing_verdicts = smod.load_pi_verdicts(Path('.')) if (smod is not None and hasattr(smod, 'load_pi_verdicts')) else []
     for old_v in reversed(existing_verdicts):
-        if old_v.get('proposal_digest') == proposal_digest or (
-            old_v.get('evidence_digests') == ev_digests and old_v.get('decision') in VALID_PI_DECISIONS
-        ):
+        old_dec = old_v.get('decision')
+        if old_dec not in VALID_PI_DECISIONS:
+            continue
+        exact_match = (old_v.get('proposal_digest') == proposal_digest)
+        if exact_match and old_dec == 'WAIT_INFLIGHT':
+            if pending_receipts or not active_jobs_sig or old_v.get('context_digest') != context_digest:
+                exact_match = False
+        fallback_dormant_match = (
+            not exact_match
+            and old_v.get('evidence_digests') == ev_digests
+            and old_dec in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION')
+            and not pending_receipts
+            and (
+                old_v.get('context_digest') is None
+                or old_v.get('context_digest') == context_digest
+            )
+            and (
+                trigger_reasons == ['multi_dormant_plateau']
+                or (matched_obj_pid and matched_obj_pid in (old_v.get('dormant_prediction_ids') or []))
+            )
+        )
+        if exact_match or fallback_dormant_match:
             cached = dict(old_v)
             cached['reused_cached'] = True
             cached['current_trigger_reasons'] = trigger_reasons
@@ -839,6 +923,13 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
                 return None
             atomic(td / 'pi-verdict.json', cached)
             return cached
+
+    mv_ctx = None
+    if smod is not None and hasattr(smod, 'assess_proposal_marginal_value'):
+        try:
+            mv_ctx = smod.assess_proposal_marginal_value(objective, strategy, root=Path('.'), branch=branch, kind=branch_kind)
+        except Exception:
+            mv_ctx = None
 
     charter_raw = text('CHARTER.md', '')
     charter_excerpt, _ = excerpt(charter_raw, 3500) if charter_raw else ('(no CHARTER.md)', False)
@@ -859,10 +950,12 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
     packet = {
         'turn_id': td.name,
         'proposal_digest': proposal_digest,
+        'context_digest': context_digest,
         'trigger_reasons': trigger_reasons,
         'project_objective': first(fields, ['project.objective', 'project.question', 'objective', 'question']),
         'charter_excerpt': charter_excerpt,
         'proposed_next_task': {'kind': branch_kind, 'objective': objective, 'matched_prediction': matched_obj_pid},
+        'marginal_value': mv_ctx,
         'verified_pass_runs': strategy.get('verified_pass_runs') or [],
         'promising_bounded_groups': strategy.get('promising_bounded_groups') or [],
         'review_required_groups': rev,
@@ -884,17 +977,25 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
         },
         'scoped_families': scoped_fams,
         'active_jobs': jobs,
+        'active_job_telemetry': strategy.get('active_job_telemetry') or [],
+        'unstarted_queue_items': strategy.get('unstarted_queue_items') or [],
+        'executable_options': strategy.get('executable_options') or [],
+        'unharvested_eval_files': strategy.get('unharvested_eval_files') or [],
+        'unvalidated_candidate_scripts': strategy.get('unvalidated_candidate_scripts') or [],
         'pending_receipts': pending_receipts,
     }
     atomic(td / 'pi-arbiter-packet.json', packet)
     prompt_txt = (
         'You are the Independent Research PI Second-Opinion Arbiter. You have NO prior conversation baggage.\n'
-        'Inspect ONLY the verified scoped evidence packet below and make an unbiased budget-allocation judgment.\n\n'
+        'Inspect ONLY the verified scoped evidence packet below and make an unbiased marginal-value allocation judgment.\n\n'
         'Rules:\n'
         '1. Never discard or dormant a sibling prediction that already has verified charter passes, positive paired CI splits, or >=15% measured latency/cost gains (e.g. promising_bounded_groups).\n'
-        '2. Do mark `dormant_prediction_ids` as DORMANT_AND_PIVOT when multiple cross-name attempts (>=4 logical variants/diagnostics) repeated the same underlying prediction with zero quality breakthroughs, zero efficiency gains, or zero-switch / quality failures.\n'
-        '3. If choosing ALLOW_BOUNDED_PROBE, specify a concrete falsifiable end-condition; if fixed CHARTER constraints appear exhausted across multiple independent predictions, choose REQUEST_USER_DECISION with concrete relaxation options.\n'
-        '4. Reply with STRICT JSON ONLY (no markdown prose outside JSON) matching:\n'
+        '2. Weigh sunk cost vs remaining cost using `marginal_value` and `active_job_telemetry`: distinguish a cheap matched evaluation of already-trained checkpoints from launching a fresh multi-seed training batch, and avoid selecting a lucky single-seed dev winner to validate on the same dev.\n'
+        '3. Prioritize updating or cancelling 0-sunk-cost `unstarted_queue_items` over killing healthy authorized in-flight jobs; never kill authorized long jobs solely for wall-clock duration, slow-kernel logs, or a single dev negative.\n'
+        '4. When `executable_options` / `unvalidated_candidate_scripts` show an already-coded method waiting behind long baselines, consider allocating an idle authorized GPU to a bounded matched first-validation run while keeping running baselines undisturbed.\n'
+        '5. Mark `dormant_prediction_ids` as DORMANT_AND_PIVOT when multiple cross-name attempts (>=4 logical variants/diagnostics) repeated the same underlying prediction with zero quality breakthroughs, zero efficiency gains, or zero-switch / quality failures.\n'
+        '6. If choosing ALLOW_BOUNDED_PROBE, specify a concrete falsifiable end-condition; if fixed CHARTER constraints appear exhausted across multiple independent predictions, choose REQUEST_USER_DECISION with concrete relaxation options.\n'
+        '7. Reply with STRICT JSON ONLY (no markdown prose outside JSON) matching:\n'
         '{"decision":"ALLOW_BOUNDED_PROBE|DORMANT_AND_PIVOT|WAIT_INFLIGHT|REQUEST_USER_DECISION",'
         '"target_prediction_id":"<id>","dormant_prediction_ids":["..."],"preserve_prediction_ids":["..."],'
         '"bounded_extra_attempts":2,"approved_next_action":"<concrete single action>","rationale":"<concise justification>",'
@@ -957,6 +1058,7 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
         return None
     verdict = dict(verdict)
     verdict['proposal_digest'] = proposal_digest
+    verdict['context_digest'] = context_digest
     verdict['evidence_digests'] = ev_digests
     verdict['trigger_reasons'] = trigger_reasons
     target_pid = verdict.get('target_prediction_id') or (triggered[0] if triggered else '')
@@ -1218,6 +1320,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'result_path': str(td / 'work-result.json')}
     if pending_receipts:
         task['delivered_receipts'] = pending_receipts
+    mv_work = None
+    if isinstance(strategy, dict) and smod is not None and hasattr(smod, 'assess_proposal_marginal_value'):
+        try:
+            mv_work = smod.assess_proposal_marginal_value(objective, strategy, root=Path('.'), branch=branch, kind=kind)
+        except Exception:
+            mv_work = None
     if has_strategy_data:
         atomic(td/'strategy-snapshot.json', strategy)
         incubating = [
@@ -1260,7 +1368,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'duplicate_warnings_count': len(strategy.get('duplicate_warnings') or []),
             'unreadable_result_warnings_count': len(strategy.get('unreadable_result_warnings') or []),
             'incubating_families': incubating,
+            'unstarted_queue_items_count': len(strategy.get('unstarted_queue_items') or []),
+            'unvalidated_candidate_scripts': strategy.get('unvalidated_candidate_scripts') or [],
+            'unharvested_eval_files': strategy.get('unharvested_eval_files') or [],
         }
+        if isinstance(mv_work, dict):
+            strategy_summary['marginal_value'] = mv_work
         if deferred_objective:
             strategy_summary['deferred_tactical_next_task'] = deferred_objective
         task['strategy'] = strategy_summary
@@ -1333,6 +1446,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
                      'Follow current user guidance and assigned replications. In guided mode, return the proposed next move to the user.\n' +
                      json.dumps(pending_receipts, ensure_ascii=False)[:6000])
+        if any(
+            str(r.get('trigger') or '').lower() == 'job-milestone' or str(r.get('status') or '').lower() == 'milestone'
+            for r in pending_receipts
+        ):
+            parts.append(
+                'DECISION-POINT MILESTONE RULE: A still-running wrapper/batch job emitted completed logical arm receipt(s). '
+                'Harvest the finished arm metric(s) right now, keep healthy running work undisturbed unless authorized to stop, '
+                'and update or cancel any unstarted downstream arms/waiters BEFORE they launch if this evidence settles or pivots the branch.'
+            )
     if active_job_running and has_pending_receipts:
         parts.append(
             'PARALLEL DAG HANDOFF RULE: Sibling job(s) remain running in the background. Keep healthy running siblings '
@@ -1340,6 +1462,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'was resolved by the delivered receipt above, and wait (status="waiting") only if the decision strictly requires '
             'pairing with a still-running sibling.'
         )
+    if isinstance(strategy, dict):
+        mv_lines = []
+        if isinstance(mv_work, dict):
+            if mv_work.get('is_existing_artifact_eval'):
+                mv_lines.append('- ACTION COST (sunk vs remaining): existing trained checkpoint/adapter detected (%s) — cheap matched evaluation has high marginal decision value; distinct from launching fresh multi-seed training.' % (', '.join(mv_work.get('sunk_artifacts_detected') or []) or 'pending_eval'))
+            elif mv_work.get('expansion_advisory'):
+                mv_lines.append('- ' + str(mv_work['expansion_advisory']))
+        for opt in (strategy.get('executable_options') or [])[:4]:
+            mv_lines.append('- EXECUTABLE OPTION [%s]: %s targets=%s' % (opt.get('option_id'), opt.get('description'), ','.join((opt.get('targets') or [])[:4])))
+        tlm = strategy.get('active_job_telemetry') or []
+        if tlm and (strategy.get('executable_options') or strategy.get('unstarted_queue_items')):
+            tlm_s = ', '.join('%s(elapsed=%ss,done=%s/%s,eta=%ss)' % (
+                t.get('run_id'), t.get('elapsed_sec'), t.get('completed_units'), t.get('total_units'), t.get('eta_remaining_sec')
+            ) for t in tlm[:3])
+            mv_lines.append('- ACTIVE JOB TELEMETRY (info only; no auto-kill on runtime): ' + tlm_s)
+        if mv_lines:
+            parts.append('MARGINAL VALUE & EXECUTABLE OPTIONS:\n' + '\n'.join(mv_lines))
     if has_strategy_data:
         delta_lines = _decision_evidence_summary(strategy)
         if delta_lines:

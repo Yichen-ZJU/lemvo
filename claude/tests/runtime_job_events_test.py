@@ -104,7 +104,7 @@ class JobEvents(unittest.TestCase):
         key = self.receipts()[0][1]['event_key']
         result = subprocess.run([sys.executable, str(base.TEMPLATES/'job-events.py'),
             'reconcile', str(self.p/'.lemvo-jobs.json'), str(self.p/'.lemvo-jobstates.json'),
-            str(self.p/'.lemvo-receipts')], text=True, capture_output=True, check=True)
+            str(self.p/'.lemvo-receipts')], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True)
         self.assertEqual(result.stdout.strip(), 'EVENTS')
         self.assertEqual([r[1]['event_key'] for r in self.receipts()], [key])
         (self.p/'.lemvo-jobs.json').unlink()
@@ -606,6 +606,150 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(tag_sp, 'EVENTS')
         recs_sp = [json.loads(x.read_text(encoding='utf-8')) for x in (sub_sp / '.lemvo-receipts').glob('*.json')]
         self.assertEqual([(r.get('run_id'), r.get('status')) for r in recs_sp], [('eval', 'succeeded')])
+
+    def test_v309_opd_milestone_receipt_while_wrapper_alive_coalesce_dedup_retract(self):
+        exp_dir = self.p / 'experiments' / 'star6k_v1'
+        exp_dir.mkdir(parents=True)
+        worker, live = self.worker('scale300-v2', 'scale300-v2')
+        live['done_file'] = str(exp_dir / 'scale300-v2-done.json')
+        arm1 = exp_dir / 'arm1-dev.json'
+        arm2 = exp_dir / 'arm2-dev.json'
+        events.atomic(arm1, {'arm_id': 'arm1_seed42', 'attempt': 1, 'status': 'succeeded', 'split': 'dev298', 'comparison': 'arm1 vs base(39)', 'metrics': {'both_correct': 36}})
+        events.atomic(arm2, {'arm_id': 'arm2_seed42', 'attempt': 1, 'status': 'succeeded', 'split': 'dev298', 'comparison': 'arm2 vs base(39)', 'metrics': {'both_correct': 37}})
+        prog = exp_dir / 'scale300-progress.json'
+        events.atomic(prog, {
+            'run_id': 'scale300-v2',
+            'steps_completed': 100,
+            'total_arms': 4,
+            'completed_results': ['experiments/star6k_v1/arm1-dev.json', 'experiments/star6k_v1/arm2-dev.json'],
+            'unstarted_remaining': ['arm3_seed43', 'arm4_seed43'],
+        })
+        self.journal([live])
+
+        # Wrapper stays alive, yet completed logical arms coalesce into ONE milestone receipt
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        self.assertIsNone(worker.poll())
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        ms_rec = recs[0][1]
+        self.assertEqual(ms_rec['trigger'], 'job-milestone')
+        self.assertEqual(ms_rec['status'], 'milestone')
+        self.assertEqual(ms_rec['milestone_count'], 2)
+        self.assertEqual([m['milestone_id'] for m in ms_rec['milestones']], ['arm1_seed42', 'arm2_seed42'])
+        self.assertEqual(ms_rec['unstarted_remaining'], ['arm3_seed43', 'arm4_seed43'])
+
+        # Check runtime-support formatting for [MILESTONE]
+        sup_spec = importlib.util.spec_from_file_location('rt_sup_ms', str(base.TEMPLATES / 'runtime-support.py'))
+        sup_mod = importlib.util.module_from_spec(sup_spec)
+        sup_spec.loader.exec_module(sup_mod)
+        fmt_p = self.p / 'fmt_ms.md'
+        sup_mod.receipts_format(str(fmt_p), [str(recs[0][0])])
+        fmt_txt = fmt_p.read_text(encoding='utf-8')
+        self.assertIn('[MILESTONE]', fmt_txt)
+        self.assertIn('arm1_seed42', fmt_txt)
+        self.assertIn('arm3_seed43', fmt_txt)
+
+        # Consuming + ordinary step-count change + fresh subprocess restart produces ZERO duplicates
+        self.consume()
+        events.atomic(prog, {
+            'run_id': 'scale300-v2',
+            'steps_completed': 180,
+            'total_arms': 4,
+            'completed_results': ['experiments/star6k_v1/arm1-dev.json', 'experiments/star6k_v1/arm2-dev.json'],
+            'unstarted_remaining': ['arm3_seed43', 'arm4_seed43'],
+        })
+        r_sub = subprocess.run(
+            [sys.executable, str(base.TEMPLATES / 'job-events.py'),
+             'reconcile', str(self.p / '.lemvo-jobs.json'),
+             str(self.p / '.lemvo-jobstates.json'), str(self.p / '.lemvo-receipts')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        self.assertEqual(r_sub.stdout.strip(), 'PENDING scale300-v2')
+        self.assertEqual(len(self.receipts()), 1)
+
+        # Retracting arm2 emits a retraction milestone receipt with supersedes_fingerprint
+        events.atomic(arm2, {'arm_id': 'arm2_seed42', 'attempt': 1, 'status': 'retracted', 'retracted': True, 'split': 'dev298', 'metrics': {'both_correct': 37}})
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs2 = sorted(self.receipts(), key=lambda x: x[1].get('ended_epoch', 0))
+        self.assertEqual(len(recs2), 2)
+        ret_rec = [r for _, r in recs2 if r.get('has_retraction')][0]
+        self.assertEqual(ret_rec['milestones'][0]['milestone_id'], 'arm2_seed42')
+        self.assertTrue(ret_rec['milestones'][0]['retracted'])
+        self.assertTrue(ret_rec['milestones'][0].get('supersedes_fingerprint'))
+
+    def test_v309_decoding_executable_alternative_one_shot_advisory_no_autokill(self):
+        (self.p / 'scripts').mkdir()
+        cand_py = self.p / 'scripts' / 'eval_grounded_steps_policy.py'
+        cand_py.write_text('print("candidate eval script")\n', encoding='utf-8')
+        worker, live = self.worker('rhbench-4b', 'rhbench-4b')
+        live['started_epoch'] = time.time() - 7200.0
+        self.journal([live])
+
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        self.assertIsNone(worker.poll(), 'Authorized long baseline must never be auto-killed')
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        adv = recs[0][1]
+        self.assertEqual(adv['trigger'], 'runtime-advisory')
+        self.assertEqual(adv['advisory_kind'], 'executable_alternative_available')
+        self.assertIn('scripts/eval_grounded_steps_policy.py', adv['alternatives']['unvalidated_candidate_scripts'])
+
+        # Strictly one-shot: consumed advisory never re-emits on repeated polls
+        self.consume()
+        for _ in range(2):
+            self.assertEqual(self.reconcile(), 'PENDING rhbench-4b')
+        self.assertEqual(len(self.receipts()), 1)
+        self.assertIsNone(worker.poll())
+
+    def test_v309_emit_milestone_cli_and_severe_eta_deviation_one_shot(self):
+        worker, live = self.worker('slow-bench', 'slow-bench')
+        live['started_epoch'] = time.time() - 1000.0
+        live['expected_duration_sec'] = 1200.0
+        ms_file = self.p / 'slow-progress.json'
+        live['progress_file'] = str(ms_file)
+        subprocess.run(
+            [sys.executable, str(base.TEMPLATES / 'job-events.py'),
+             'emit-milestone', '--file', str(ms_file), '--run-id', 'slow-bench',
+             '--milestone-id', 'arm_fast', '--attempt', '1',
+             '--metrics-json', '{"acc": 0.61}', '--unstarted-json', '["arm_next"]'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        doc = json.loads(ms_file.read_text(encoding='utf-8'))
+        doc['completed_units'] = 5
+        doc['total_units'] = 100
+        events.atomic(ms_file, doc)
+        self.journal([live])
+
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs = [r for _, r in self.receipts()]
+        triggers = {r.get('trigger') for r in recs}
+        self.assertIn('job-milestone', triggers)
+        self.assertIn('runtime-advisory', triggers)
+        adv = next(r for r in recs if r.get('trigger') == 'runtime-advisory')
+        self.assertEqual(adv['advisory_kind'], 'severe_eta_deviation')
+        self.consume()
+        self.assertEqual(self.reconcile(), 'PENDING slow-bench')
+        self.assertEqual(len(self.receipts()), 2)
+        self.assertIsNone(worker.poll())
+
+    def test_v309_sync_runtime_event_jobs_skips_lemvo_mirror_echo(self):
+        worker, live = self.worker('worker', 'r1')
+        jobs = self.journal([live])
+        before = jobs.read_bytes()
+        rt_dir = self.p / '.runtime-events'
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        events.atomic(rt_dir / 'jobs.json', [{
+            'job_id': 'lemvo:r1:' + str(live['pid_start']),
+            'run_id': 'r1',
+            'pid': live['pid'],
+            'start': live['pid_start'],
+            'label': 'worker',
+            'done_files': [live['done_file']],
+            'source_path': str(self.p / '.lemvo-jobs.json'),
+        }])
+        self.assertEqual(self.reconcile(), 'PENDING worker')
+        self.assertEqual(jobs.read_bytes(), before)
+        self.assertIsNone(worker.poll())
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

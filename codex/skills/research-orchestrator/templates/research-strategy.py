@@ -176,6 +176,31 @@ _MICRO_SAMPLE_KEYS = (
     'reviewed_targets', 'provisional_visual_pass_scenes', 'examples',
 )
 _MICRO_STEP_KEYS = ('updates', 'max_steps', 'train_steps', 'optimizer_steps', 'steps')
+_SEED_TAG_RE = re.compile(r'(?:^|[^a-z0-9])seed[-_ ]?(\d+)(?:$|[^a-z0-9])', re.I)
+_SCALING_INTENT_RE = re.compile(
+    r'(?:'
+    r'\b(?:two|three|four|multi|extra|additional)[-_ ]*seeds?\b|'
+    r'\b(?:both|multiple|all)[-_ ]*seeds?\b|'
+    r'\bseed[-_ ]?(?:43|44|45|456|789|1011|2|3|4|5|6|7|8|9)\b|'
+    r'\bmulti[-_ ]?bench(?:mark)?s?\b|'
+    r'\b(?:all[-_ ]*arm|four[-_ ]*arm)[-_ ]*(?:two[-_ ]*seed|eval\w*|sweep\w*)\b|'
+    r'\bheld[-_ ]*out[-_ ]+(?:all[-_ ]*arm|two[-_ ]*seed|multi[-_ ]*bench)|'
+    r'\b(?:cross[-_ ]?benchmark|ood[-_ ]*sweep|scale[-_ ]*up[-_ ]*seeds?)\b'
+    r')',
+    re.I,
+)
+_BASELINE_ONLY_RE = re.compile(
+    r'\b(?:baseline|base[-_ ]*model|student[-_ ]*base|teacher[-_ ]*base|control)\b',
+    re.I,
+)
+_BUNDLED_JOB_RE = re.compile(
+    r'(?:(?:four|all|multi)[-_ ]*(?:arm|seed)|two[-_ ]?seed|seed\d+[-_ ]\d+|789[-_ ]1011)',
+    re.I,
+)
+_CANDIDATE_SCRIPT_RE = re.compile(
+    r'^(?!audit_|score_|test_)(?:.*(?:step|policy|grounded|candidate|verifier)[_-]?eval|.*eval[_-]?(?:step|grounded|policy)|.*_steps?[_-]?(?:policy|eval)\.py$|grounded[_-]stage\d+\.py$)',
+    re.I,
+)
 
 
 def now_utc():
@@ -1939,6 +1964,435 @@ def match_text_to_prediction_group(query_text, snapshot):
     return best_pid
 
 
+def _is_baseline_or_control_family(fid, fdata=None):
+    f_low = re.sub(r'[^a-z0-9_]+', '_', str(fid or '').lower()).strip('_')
+    if f_low in (
+        'base', 'baseline', 'control', 'student_base', 'teacher_base',
+        'greedy', 'zero_shot', 'sft_base', 'base_model', 'reference', 'ref',
+    ):
+        return True
+    if f_low.endswith(('_base', '_baseline', '_control')) and (
+        not isinstance(fdata, dict) or all(t == 'T0' for t in (fdata.get('tiers') or ('T0',)))
+    ):
+        return True
+    return False
+
+
+def _extract_seed_tags(raw_str):
+    out = []
+    for m in _SEED_TAG_RE.finditer(str(raw_str or '')):
+        tag = 'seed' + str(m.group(1))
+        if tag not in out:
+            out.append(tag)
+    return out
+
+
+def assess_proposal_marginal_value(proposal_str, snapshot, root=None, branch='', kind=''):
+    """Non-blocking marginal-value context distinguishing sunk-ckpt eval from new batch training."""
+    out = {
+        'action_cost_class': 'unknown',
+        'is_existing_artifact_eval': False,
+        'matched_family': None,
+        'matched_prediction': None,
+        'sunk_artifacts_detected': [],
+        'expansion_advisory': None,
+        'marginal_value_notes': [],
+    }
+    if not isinstance(snapshot, dict) or not str(proposal_str or '').strip():
+        return out
+    fams = snapshot.get('families') or {}
+    pgs = snapshot.get('prediction_groups') or {}
+    raw_full = str(proposal_str or '')
+    cleaned = _strip_negative_proposal_clauses(raw_full)
+    if not cleaned.strip():
+        return out
+    check_txt = (cleaned + ' ' + str(branch or '')).strip()
+    q_low = check_txt.lower()
+    raw_low = raw_full.lower()
+
+    matched_pid = match_text_to_prediction_group(check_txt, snapshot)
+    out['matched_prediction'] = matched_pid
+
+    matched_fid = None
+    q_norm = re.sub(r'[^a-z0-9]+', ' ', q_low)
+    q_toks = set(q_norm.split())
+    best_overlap = 0
+    for fid, fd in fams.items():
+        ftoks = set(re.sub(r'[^a-z0-9]+', ' ', str(fid).lower()).split())
+        ftoks = {t for t in ftoks if len(t) >= 3 and t not in ('seed', 'base', 'eval', 'full', 'test')}
+        if not ftoks:
+            continue
+        inter = len(ftoks & q_toks)
+        if inter > best_overlap and (inter >= 2 or (len(ftoks) == 1 and inter == 1)):
+            best_overlap = inter
+            matched_fid = fid
+    out['matched_family'] = matched_fid
+
+    proposed_seeds = _extract_seed_tags(check_txt)
+    sunk_hits = []
+    if matched_fid and isinstance(fams.get(matched_fid), dict):
+        if int(fams[matched_fid].get('pending_eval_runs') or 0) > 0:
+            sunk_hits.append('family:%s(pending_eval_runs=%d)' % (matched_fid, fams[matched_fid]['pending_eval_runs']))
+    if not sunk_hits and int(snapshot.get('pending_eval_runs') or 0) > 0:
+        if any(tok in q_low for tok in ('seed43', 'adapter', 'checkpoint', 'ckpt', 'existing', 'trained')):
+            sunk_hits.append('ledger:pending_eval_runs=%d' % int(snapshot.get('pending_eval_runs') or 0))
+    if root is not None:
+        rpath = Path(root)
+        search_toks = [t for t in proposed_seeds]
+        if matched_fid:
+            search_toks.extend(t for t in re.split(r'[^a-z0-9]+', matched_fid.lower()) if len(t) >= 4)
+        for sub_dir in ('checkpoints', 'outputs', 'results', 'experiments'):
+            sdir = rpath / sub_dir
+            if not sdir.is_dir():
+                continue
+            try:
+                children = sorted(sdir.iterdir(), key=lambda x: x.name)
+            except OSError:
+                continue
+            for c in children[:120]:
+                if not c.is_dir():
+                    continue
+                cname = c.name.lower()
+                if search_toks and not any(tok in cname for tok in search_toks):
+                    continue
+                if any((c / mk).exists() for mk in ('adapter_config.json', 'adapter_model.safetensors', 'adapter_model.bin', 'config.json', 'model.safetensors')):
+                    rel_c = c.relative_to(rpath).as_posix()
+                    if rel_c not in sunk_hits:
+                        sunk_hits.append(rel_c)
+                    if len(sunk_hits) >= 4:
+                        break
+    out['sunk_artifacts_detected'] = sunk_hits
+
+    has_eval_verb = bool(re.search(r'\b(?:eval|evaluate|evaluating|evaluation|assess|benchmark|compare|score|harvest)\b', q_low))
+    mentions_existing_ckpt = bool(re.search(
+        r'\b(?:already[-_\s]*trained|existing[-_\s]*(?:checkpoint|adapter|ckpt|model)|'
+        r'trained[-_\s]*(?:checkpoint|adapter|ckpt|model)|saved[-_\s]*(?:checkpoint|adapter|ckpt|control)|'
+        r'pending[-_\s]*eval)\b',
+        q_low,
+    ))
+    negates_new_train = bool(re.search(
+        r'\b(?:no\s+new\s+train|without\s+(?:fresh\s+|new\s+)?retrain|do\s+not\s+(?:re)?train|not\s+(?:a\s+)?(?:fresh|new)\s+train)\b',
+        raw_low,
+    ))
+    explicit_new_train = bool(re.search(
+        r'\b(?:retrain|train\s+(?:a\s+)?(?:fresh|new|from\s+scratch|multi[-_\s]*seed|batch)|'
+        r'launch\s+(?:a\s+)?(?:fresh|new)\s+train|from\s+scratch)\b',
+        q_low,
+    )) and not negates_new_train
+    is_existing_eval = bool(has_eval_verb and not explicit_new_train and (mentions_existing_ckpt or bool(sunk_hits)))
+    out['is_existing_artifact_eval'] = is_existing_eval
+
+    if is_existing_eval:
+        out['action_cost_class'] = 'cheap_matched_eval_of_existing_artifact'
+        out['marginal_value_notes'].append(
+            'Training cost is already sunk; executing a bounded matched evaluation on existing checkpoint/adapter gives high decision value per remaining compute unit.'
+        )
+        return out
+
+    alt_seed_for_matched = False
+    if proposed_seeds and matched_fid and isinstance(fams.get(matched_fid), dict):
+        seen_seeds = set(fams[matched_fid].get('real_run_seeds') or [])
+        if seen_seeds and any(s not in seen_seeds for s in proposed_seeds):
+            alt_seed_for_matched = True
+    kind_low = str(kind or '').strip().lower()
+    is_baseline_only = bool(_BASELINE_ONLY_RE.search(cleaned)) and (
+        not matched_fid or (fams.get(matched_fid) or {}).get('is_baseline_or_control')
+    )
+    has_scale_intent = bool(
+        _SCALING_INTENT_RE.search(check_txt)
+        or explicit_new_train
+        or alt_seed_for_matched
+    )
+    if has_scale_intent and not is_baseline_only:
+        out['action_cost_class'] = 'new_training_or_sweep'
+        fam_info = fams.get(matched_fid) if matched_fid else None
+        pg_info = pgs.get(matched_pid) if matched_pid else None
+        unimproved_fam = bool(
+            isinstance(fam_info, dict)
+            and not fam_info.get('is_baseline_or_control')
+            and fam_info.get('real_scale_runs', 0) >= 1
+            and not fam_info.get('has_verified_improvement')
+        )
+        unimproved_pg = bool(
+            isinstance(pg_info, dict)
+            and matched_pid not in (snapshot.get('promising_bounded_groups') or [])
+            and any((fams.get(f) or {}).get('real_scale_runs', 0) >= 1 and not (fams.get(f) or {}).get('is_baseline_or_control') for f in (pg_info.get('families') or ()))
+            and not pg_info.get('has_verified_improvement')
+        )
+        if kind_low in ('confirmation', 'replication'):
+            out['marginal_value_notes'].append(
+                'Assigned confirmation/replication scope: honor user-fixed protocol while avoiding post-hoc seed filtering.'
+            )
+        elif unimproved_fam or unimproved_pg:
+            tgt = matched_fid if unimproved_fam else matched_pid
+            out['expansion_advisory'] = (
+                'Expansion advisory (non-blocking): %s has %d real-scale run(s) without verified improvement so far. '
+                'Prefer a discriminating comparison or justify new multi-seed/sweep spend by variance estimation, '
+                'user-fixed protocol, measured efficiency gain, or cross-domain objective — never pick a lucky single-seed '
+                'winner on dev and claim effectiveness on the same dev.'
+            ) % (tgt, (fam_info or {}).get('real_scale_runs', 1))
+        else:
+            out['marginal_value_notes'].append(
+                'New multi-seed or cross-benchmark expansion: ensure remaining cost adds discriminating evidence toward the objective.'
+            )
+    else:
+        out['action_cost_class'] = 'standard'
+    return out
+
+
+def _norm_key(val):
+    return re.sub(r'[^a-z0-9]+', '_', str(val or '').lower()).strip('_')
+
+
+def _job_elapsed_and_progress(job, states_by_id, root, now_ts):
+    rid = str(job.get('run_id') or job.get('job_id') or job.get('name') or '')
+    started_ep = _to_float(job.get('started_epoch'))
+    elapsed_sec = round(max(0.0, now_ts - started_ep), 1) if started_ep is not None else None
+    has_ms_src = any(bool(job.get(k)) for k in ('progress_file', 'progress_path', 'milestone_file', 'milestones_file', 'progress_files', 'milestone_files'))
+    st_row = states_by_id.get(rid) or {}
+    prog = st_row.get('progress') if isinstance(st_row.get('progress'), dict) else {}
+    unstarted = list(prog.get('unstarted_remaining') or []) if prog else []
+    if not prog and isinstance(job.get('progress_file'), str) and job['progress_file'].strip():
+        pf = Path(job['progress_file'].strip())
+        if not pf.is_absolute():
+            pf = root / pf
+        pdoc = load_json(pf, None)
+        if isinstance(pdoc, dict):
+            has_ms_src = True
+            if isinstance(pdoc.get('completed_results'), (list, dict)):
+                prog['completed_units'] = len(pdoc['completed_results'])
+            for uk in ('unstarted_remaining', 'pending_arms', 'remaining_arms'):
+                if isinstance(pdoc.get(uk), list):
+                    for u in pdoc[uk]:
+                        us = str(u) if not isinstance(u, dict) else str(u.get('arm_id') or u.get('id') or '')
+                        if us.strip() and us.strip() not in unstarted:
+                            unstarted.append(us.strip())
+    info = {'run_id': rid, 'elapsed_sec': elapsed_sec, 'has_milestone_source': has_ms_src}
+    if prog.get('completed_units') is not None:
+        info['completed_units'] = prog.get('completed_units')
+    if prog.get('total_units') is not None:
+        info['total_units'] = prog.get('total_units')
+    if prog.get('eta_remaining_sec') is not None:
+        info['eta_remaining_sec'] = prog.get('eta_remaining_sec')
+    if unstarted:
+        info['unstarted_remaining'] = unstarted[:12]
+    return info, unstarted
+
+
+def audit_workspace_execution(root, logged_keys, now_ts=None):
+    """Detect bundled jobs, unharvested dev JSONs, idle candidate code, unstarted queue items, and live ETAs."""
+    root = Path(root)
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    bundled = []
+    unharvested = []
+    unvalidated_scripts = []
+    active_telemetry = []
+    unstarted_items = []
+    seen_unstarted = set()
+
+    def _add_unstarted(item_id, src_label):
+        s_id = str(item_id or '').strip()
+        if not s_id or (s_id, src_label) in seen_unstarted or len(unstarted_items) >= 16:
+            return
+        seen_unstarted.add((s_id, src_label))
+        unstarted_items.append({'id': s_id, 'source': src_label, 'sunk_cost': 0, 'status': 'pending'})
+
+    raw_jobs = []
+    jp = root / '.lemvo-jobs.json'
+    jdata = load_json(jp, None)
+    if isinstance(jdata, list):
+        raw_jobs = [x for x in jdata if isinstance(x, dict)]
+    elif isinstance(jdata, dict) and isinstance(jdata.get('jobs'), list):
+        raw_jobs = [x for x in jdata['jobs'] if isinstance(x, dict)]
+
+    states_by_id = {}
+    sdata = load_json(root / '.lemvo-jobstates.json', None)
+    if isinstance(sdata, list):
+        for srow in sdata:
+            if isinstance(srow, dict):
+                sk = str(srow.get('run_id') or srow.get('job_id') or srow.get('name') or '')
+                if sk:
+                    states_by_id[sk] = srow
+
+    active_job_blob_parts = []
+    has_long_active_job = False
+    for job in raw_jobs:
+        st = str(job.get('status') or '').strip().lower()
+        rid = str(job.get('run_id') or job.get('job_id') or '')
+        nm = str(job.get('name') or '')
+        if st in ('pending', 'queued', 'unstarted', 'scheduled'):
+            _add_unstarted(rid or nm, 'lemvo-jobs')
+            continue
+        if st in ('failed', 'cancelled', 'succeeded', 'completed', 'ended', 'timed_out'):
+            continue
+        active_job_blob_parts.extend((rid, nm))
+        t_info, j_unstarted = _job_elapsed_and_progress(job, states_by_id, root, now_ts)
+        active_telemetry.append(t_info)
+        for ju in j_unstarted:
+            _add_unstarted(ju, 'progress_file:' + (rid or nm))
+        elapsed_ep = t_info.get('elapsed_sec')
+        if elapsed_ep is not None and elapsed_ep >= 3600.0:
+            has_long_active_job = True
+        txt_id = (rid + ' ' + nm).strip()
+        if _BUNDLED_JOB_RE.search(txt_id):
+            bundled.append({
+                'run_id': rid or nm,
+                'reason': 'bundled_multi_arm_or_seed_job',
+                'has_milestone_source': t_info['has_milestone_source'],
+            })
+        for sk in ('script', 'command', 'cmd', 'cmdline'):
+            sv = job.get(sk)
+            if isinstance(sv, str) and sv.strip():
+                active_job_blob_parts.append(sv)
+                m_py = re.search(r'([A-Za-z0-9_./-]+\.py)\b', sv)
+                if m_py:
+                    sp = Path(m_py.group(1))
+                    if not sp.is_absolute():
+                        sp = root / sp
+                    if sp.is_file():
+                        try:
+                            src = sp.read_text(encoding='utf-8', errors='replace')[:32768]
+                            has_seed_loop = bool(re.search(r'for\s+\w*seed\w*\s+in\b', src))
+                            has_arm_loop = bool(re.search(r'for\s+.*\b(arm|mode|label|ds|benchmark)\b.*\s+in\b', src))
+                            has_wait_loop = bool(re.search(r'while\s+not\b.*(?:done|exists).*sleep', src, re.S))
+                            if (has_seed_loop and has_arm_loop and 'subprocess' in src) or has_wait_loop:
+                                if not any(b['run_id'] == (rid or nm) for b in bundled):
+                                    bundled.append({
+                                        'run_id': rid or nm,
+                                        'script': str(sp.name),
+                                        'reason': 'bundled_script_loop_or_private_wait',
+                                        'has_milestone_source': t_info['has_milestone_source'],
+                                    })
+                        except OSError:
+                            pass
+
+    for qcand in (root / '.lemvo-queue-state.json', root / 'queue_state.json', root / 'experiments/queue_state.json'):
+        if qcand.is_file():
+            qdoc = load_json(qcand, None)
+            if isinstance(qdoc, dict) and isinstance(qdoc.get('jobs'), list):
+                for qj in qdoc['jobs']:
+                    if isinstance(qj, dict) and str(qj.get('status') or '').lower() == 'pending':
+                        _add_unstarted(qj.get('id') or qj.get('job_id'), qcand.name)
+
+    norm_logged = {_norm_key(k) for k in (logged_keys or ()) if k}
+    logged_stripped = set(norm_logged)
+    for lk in list(norm_logged):
+        logged_stripped.add(re.sub(r'(?:_dev|_test|_v\d+)$', '', lk))
+
+    scanned = 0
+    for base_dir in ('experiments', 'results', 'runs'):
+        bpath = root / base_dir
+        if not bpath.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(str(bpath)):
+            rel_d = Path(dirpath).relative_to(root)
+            if len(rel_d.parts) > 3:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith('.') and d != '__pycache__']
+            for fn in sorted(filenames):
+                if scanned >= 400 or len(unharvested) >= 16:
+                    break
+                if not fn.endswith('.json'):
+                    continue
+                low_fn = fn.lower()
+                if any(tok in low_fn for tok in ('done.json', 'failed.json', 'progress.json', 'audit', 'overlap', 'comparison', '-vs-', 'telemetry')):
+                    continue
+                if not (low_fn.endswith('-dev.json') or low_fn.endswith('-test.json') or low_fn == 'summary.json'):
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    st = fp.stat()
+                    if st.st_size < 100 or st.st_size > 262144:
+                        continue
+                    scanned += 1
+                    obj = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get('evaluation_pending') or str(obj.get('status') or '').lower() in ('failed', 'running', 'queued'):
+                    continue
+                if 'steps' in obj and 'metrics' not in obj and 'accuracy' not in obj and 'results' not in obj:
+                    continue
+                val, _, _ = _extract_observations(obj)
+                if val is None:
+                    continue
+                cand_ids = []
+                for k in ('run_id', 'exp_id'):
+                    if obj.get(k):
+                        cand_ids.append(str(obj.get(k)))
+                stem = fp.stem if low_fn != 'summary.json' else fp.parent.name
+                cand_ids.append(stem)
+                matched = False
+                for cid in cand_ids:
+                    nc = _norm_key(cid)
+                    nc_s = re.sub(r'(?:_dev|_test|_v\d+)$', '', nc)
+                    if nc in norm_logged or nc in logged_stripped or nc_s in logged_stripped:
+                        matched = True
+                        break
+                if not matched:
+                    unharvested.append(fp.relative_to(root).as_posix())
+
+    active_blob_low = ' '.join(active_job_blob_parts).lower()
+    if has_long_active_job:
+        sc_files = 0
+        for sdir in ('scripts', 'src'):
+            spath = root / sdir
+            if not spath.is_dir():
+                continue
+            for p in sorted(spath.glob('*.py')):
+                if sc_files >= 120 or len(unvalidated_scripts) >= 8:
+                    break
+                sc_files += 1
+                if not _CANDIDATE_SCRIPT_RE.search(p.name):
+                    continue
+                stem_n = _norm_key(p.stem)
+                stem_base = re.sub(r'_(?:eval|policy|job|runner)$', '', stem_n)
+                if stem_n in norm_logged or stem_base in norm_logged:
+                    continue
+                if any(stem_base and (stem_base in lk or lk in stem_base) for lk in norm_logged if len(lk) >= 6):
+                    continue
+                if p.name.lower() in active_blob_low or p.stem.lower() in active_blob_low:
+                    continue
+                unvalidated_scripts.append(p.relative_to(root).as_posix())
+
+    executable_options = []
+    if unharvested:
+        executable_options.append({
+            'option_id': 'harvest_unlogged_evals',
+            'kind': 'cpu_analysis',
+            'remaining_gpu_cost': '0',
+            'targets': unharvested[:6],
+            'description': 'Harvest already-finished evaluation JSON(s) on disk into logs/experiments.jsonl before allocating new GPU spend.',
+        })
+    if unvalidated_scripts and has_long_active_job:
+        executable_options.append({
+            'option_id': 'run_candidate_first_validation_on_idle_gpu',
+            'kind': 'bounded_experiment',
+            'keep_running_baselines_undisturbed': True,
+            'targets': unvalidated_scripts[:4],
+            'description': 'Give an already-coded candidate mechanism a fast matched first-validation run on an idle authorized GPU while keeping long running baselines undisturbed.',
+        })
+    if unstarted_items:
+        executable_options.append({
+            'option_id': 'adjust_or_cancel_unstarted_queue',
+            'kind': 'queue_replan',
+            'sunk_cost': 0,
+            'targets': [u['id'] for u in unstarted_items[:8]],
+            'description': 'Review 0-sunk-cost unstarted downstream items and update or cancel any superseded arms before they launch.',
+        })
+
+    return {
+        'bundled_job_warnings': bundled[:8],
+        'unharvested_eval_files': unharvested[:12],
+        'unvalidated_candidate_scripts': unvalidated_scripts[:8],
+        'active_job_telemetry': active_telemetry[:8],
+        'unstarted_queue_items': unstarted_items[:16],
+        'executable_options': executable_options[:6],
+    }
+
+
 def _is_diagnostic_record(record, fam=None, fid_cls=None, tier=None):
     """Detect completed diagnostic/factorial/audit/probe/retention churn rows."""
     ident = _exp_identifier(record).lower()
@@ -2461,10 +2915,12 @@ def analyze(root=Path('.')):
     noise_band = pol['noise_band']
 
     anchors_by_scope = {}
+    scope_baselines = {}
     primary_scope_key = None
     prediction_groups = {}
     generic_pred_registry = {}
     seen_logical_attempts = {}
+    logged_result_stems = set()
 
     def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False):
         pid, pclaim = infer_prediction_group(
@@ -2538,6 +2994,21 @@ def analyze(root=Path('.')):
             lv = str(rec.get(lk) or '').strip().lower()
             if lv:
                 logged_job_keys.add(lv)
+        for pk in ('result_path', 'result_file', 'done_file'):
+            pv = rec.get(pk)
+            if isinstance(pv, str) and pv.strip():
+                pp = Path(pv.strip())
+                logged_result_stems.add(pp.stem.lower())
+                if pp.parent.name:
+                    logged_result_stems.add(pp.parent.name.lower())
+        art_refs = rec.get('artifact_refs')
+        if isinstance(art_refs, list):
+            for ap in art_refs:
+                if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
+                    app = Path(ap.strip())
+                    logged_result_stems.add(app.stem.lower())
+                    if app.parent.name:
+                        logged_result_stems.add(app.parent.name.lower())
         tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
         eng_smoke = _is_engineering_smoke(rec)
@@ -2612,6 +3083,9 @@ def analyze(root=Path('.')):
             'unreadable_runs': 0,
             'smoke_runs': 0,
             'pending_eval_runs': 0,
+            'real_scale_runs': 0,
+            'has_verified_improvement': False,
+            'real_run_seeds': [],
             'tiers': [],
             'best_metric': None,
             'best_by_scope': {},
@@ -2799,6 +3273,28 @@ def analyze(root=Path('.')):
                 anchor_exp_id=cur_exp,
                 anchor_family=cur_fam,
             )
+            if scope_key not in scope_baselines and not _is_rejected_or_invalid_baseline(rec):
+                scope_baselines[scope_key] = metric
+            if fid_cls == 'real_or_standard' and not diag_rec:
+                finfo['real_scale_runs'] += 1
+                cfg_s = rec.get('config') if isinstance(rec.get('config'), dict) else {}
+                for stag in _extract_seed_tags('%s %s %s' % (exp_id, rec.get('seed') or '', cfg_s.get('seed') or '')):
+                    if stag not in finfo['real_run_seeds']:
+                        finfo['real_run_seeds'].append(stag)
+                base_val = scope_baselines.get(scope_key)
+                strictly_better = bool(
+                    base_val is not None and cur_anchor is not None and (
+                        metric < base_val - 1e-12 if rec_dir == 'minimize' else metric > base_val + 1e-12
+                    )
+                )
+                ci_inf_fam = _extract_ci_info(rec)
+                ci_pos_fam = bool(
+                    ci_inf_fam is not None and not _has_null_verdict(rec) and (
+                        ci_inf_fam[1] < 0.0 if rec_dir == 'minimize' else ci_inf_fam[0] > 0.0
+                    )
+                )
+                if bt or charter_cost['charter_pass'] or charter_cost['efficiency_desc'] or ci_pos_fam or (strictly_better and not _has_null_verdict(rec) and not _is_rejected_or_invalid_baseline(rec)):
+                    finfo['has_verified_improvement'] = True
             is_dup_rec = any(d['exp_id'] == exp_id for d in duplicate_warnings)
             _register_prediction_attempt(
                 rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost, is_dup=is_dup_rec
@@ -2883,6 +3379,9 @@ def analyze(root=Path('.')):
             'unreadable_runs': 0,
             'smoke_runs': 0,
             'pending_eval_runs': 0,
+            'real_scale_runs': 0,
+            'has_verified_improvement': False,
+            'real_run_seeds': [],
             'tiers': [slot.get('tier')] if slot.get('tier') in VALID_TIERS else [],
             'best_metric': None,
             'best_by_scope': {},
@@ -2945,6 +3444,8 @@ def analyze(root=Path('.')):
         else:
             finfo['status'] = 'ACTIVE'
             finfo['incubation_remaining'] = 0
+        is_base_fam = _is_baseline_or_control_family(fam, finfo)
+        finfo['is_baseline_or_control'] = is_base_fam
         finfo.pop('recent_outcomes', None)
         finfo.pop('explicit_family_closed', None)
 
@@ -3163,6 +3664,11 @@ def analyze(root=Path('.')):
             promising_bounded_groups.append(pid)
         else:
             pg['status'] = 'ACTIVE'
+        fam_objs = [families.get(f) for f in pg.get('families') or () if f in families]
+        pg_fam_win = any(bool(fo.get('has_verified_improvement')) for fo in fam_objs if fo)
+        pg['has_verified_improvement'] = bool(has_positive or pg_fam_win)
+
+    exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems)
 
     return {
         'schema': 'lemvo-strategy-snapshot',
@@ -3236,6 +3742,12 @@ def analyze(root=Path('.')):
         'last_small_model_gate_count': last_small_model_gate_count,
         'small_model_retention_detected': small_model_retention_detected,
         'model_scale_graduation_armed': model_scale_graduation_armed,
+        'bundled_job_warnings': exec_audit['bundled_job_warnings'],
+        'unharvested_eval_files': exec_audit['unharvested_eval_files'],
+        'unvalidated_candidate_scripts': exec_audit['unvalidated_candidate_scripts'],
+        'active_job_telemetry': exec_audit['active_job_telemetry'],
+        'unstarted_queue_items': exec_audit['unstarted_queue_items'],
+        'executable_options': exec_audit['executable_options'],
     }
 
 
@@ -3380,6 +3892,26 @@ def render_ledger_text(snapshot, max_lines=32):
             str(tax.get('summary', ''))[:160],
             json.dumps(tax.get('modes', []), ensure_ascii=False)[:180],
         ))
+    bjw = snapshot.get('bundled_job_warnings') or []
+    no_ms_bjw = [b for b in bjw if not b.get('has_milestone_source')]
+    if no_ms_bjw:
+        lines.append('- MILESTONE RECEIPT NOTICE (%d multi-arm/wait job(s) without progress/milestone source): %s' % (
+            len(no_ms_bjw),
+            ', '.join(str(b.get('run_id')) for b in no_ms_bjw[:3]),
+        ))
+    uhf = snapshot.get('unharvested_eval_files') or []
+    if uhf:
+        lines.append('- UNHARVESTED EVAL FILES (%d result(s) on disk not in logs): %s' % (
+            len(uhf), ', '.join(uhf[:4]),
+        ))
+    uqi = snapshot.get('unstarted_queue_items') or []
+    if uqi:
+        lines.append('- UNSTARTED QUEUE ITEMS (0 sunk cost; cancellable/adjustable): %s' % (
+            ', '.join(str(u.get('id')) for u in uqi[:5]),
+        ))
+    ucs = snapshot.get('unvalidated_candidate_scripts') or []
+    if ucs:
+        lines.append('- EXECUTABLE ALTERNATIVE AUDIT (coded candidate script(s) with 0 logged runs while >=1h baseline runs): %s' % ', '.join(ucs[:3]))
     if len(lines) > max_lines:
         lines = lines[:max_lines - 1] + ['  ... (full strategy snapshot in turn strategy-snapshot.json)']
     return '\n'.join(lines)
