@@ -1,3 +1,10 @@
+## 2026-12-07 (v3.0.10) — Native/Shell Event Parity, Milestone Identity/Cycle/Size Fixes, Full-Objective PI Cache Invalidation & Split-Aware Strategy Audit
+
+- `native-event-owner.py` + `job-events.py`: achieved full event-route parity between native session owner and `lemvo-run.sh` shell controller by excluding registered `progress_file`/`milestone_file`/report progress telemetry from `science_fingerprint()` (0 spurious dispatches on progress ticks), adding `reconcile_non_terminal_events()`, and having `Owner` consume, summarize, and acknowledge `job-milestone` / `runtime-advisory` `.lemvo-receipts/*.json` files once.
+- `job-events.py`: raised milestone JSON reader cap to 16 MiB, rejected `{}` / `state=running` / non-matching `run_id` / `attempt` / `pid_start` items, preferred file metrics over dict path stubs so metric updates re-trigger receipts, restricted sibling `*-progress.json` auto-discovery to delimited prefix boundaries, preserved `run_id` and `unstarted_remaining` in `emit-milestone` JSONL rows, tracked per-milestone revisions so `completed -> retracted -> completed -> retracted` re-instatements re-emit properly, and switched `executable_alternative_available` advisory deduplication from live-job-set signatures to content signatures per script/eval file.
+- `work-unit.py`: replaced 400-char truncated objective in `proposal_digest` with full normalized objective text so late-clause changes never replay stale `WAIT_INFLIGHT`, and honored authoritative reconciled empty `.lemvo-jobstates.json` without falling back to stale raw `.lemvo-jobs.json` entries.
+- `research-strategy.py`: prevented `_dev`/`_test` split stripping from hiding unharvested held-out `test` JSONs behind logged `dev` entries, handled string `"false"` / `"retracted"` flags consistently, filtered non-runnable comment/pass/import-only placeholder scripts via AST, tightened weight-checkpoint ownership detection in `assess_proposal_marginal_value()` (recognizing adjective+training phrasings and requiring real weight markers + matching owner tokens), and separated `has_observed_positive_delta` from `has_verified_improvement` so noise-band gains no longer masquerade as verified improvements.
+
 ## 2026-12-07 (v3.0.9) — Decision-Point Milestone Receipts, PI Cache Invalidation & Marginal-Value Allocation
 
 - Added decision-point milestone receipts and one-shot CPU telemetry advisories to `skills/research-orchestrator/templates/job-events.py`, `runtime-support.py`, and `lemvo-run.sh`: supports declared `progress_file` / `milestone_file` (or conservatively discovered `*-progress.json` `completed_results`) and `emit-milestone` CLI to publish coalesced, deduplicated, restart-safe, retraction-aware `job-milestone` receipts while shared-loader or multi-arm wrapper processes remain alive; ordinary step logs/heartbeats stay CPU-only; emits strictly one-shot `runtime-advisory` notices only on severe ETA deviation (`>3x` explicit expectation) or unvalidated candidate scripts / unharvested evals alongside long running baselines (no 6h or slow-kernel auto-killing).
@@ -43,6 +50,7 @@
 - Preserve campaign state, authorization, job IDs and accounting across safe fresh/resume session selection.
 - Reuse unchanged source material, project bounded context and return existing producer metrics without guessing missing values.
 - Prevent stale recovered work, queue metadata and purged handoffs from reviving old tasks; retain interrupted first-session identity.
+- Pro native Arbor pruning follows the active message list; AutoScientists uses compact role dispatch and on-demand full references.
 - Validation: all four distribution suites and desktop installation tests passed. Real Claude CPU two-work-unit loop passed; Codex runtime fixtures passed, while real tool execution is blocked by host sandbox/network conditions. No fixed token savings claim.
 
 
@@ -73,7 +81,123 @@
 - Remove automatic verifier/reviewer chains for narrow research and mandatory two-input checks for unrelated changes.
 - No runtime, approval, resource-limit or running-campaign changes.
 
-# Changelog
+# CHANGELOG — codex-for-research-pro
+
+## 2026-10-28 — Incremental ideation and route choice
+
+- Allow incremental extensions of existing work as a starting point; the research
+  agent chooses refinement, composition, transfer or a new direction from the
+  goal, expected value, implementation cost and development feedback.
+- Compare actual operations and conditions rather than names; preserve scoped
+  novelty claims and help half-formed candidates become concrete next steps.
+- Keep provisional deltas eligible for exploration and align the dispatched
+  literature verifier with that policy. No new skill or review gate.
+- Give the real-process queue regression fixture a unique run namespace so
+  concurrent engine suites cannot terminate each other's test sessions.
+
+- Team proposals compare real implementation/condition differences, including
+  revisions of existing modules, without fixed bold-move or cold-axis quotas.
+- The shared native Arbor backend records execution-time comparator identity
+  and completion order; legacy/changed-contract values stay unknown. Small
+  positive changes count as progress. The agent selects a useful revision,
+  different route or conclusion without a mandatory family-level novelty claim.
+
+## 2026-10-21 — Constructive ideation handoffs
+
+- Carry source operations/conditions, actual parent code and scoped observations
+  from ideation into Forge/Autoresearch implementation; reuse existing records.
+- Add a read-only context renderer: explicit same-candidate/scope corrections
+  separate current interpretations from history, without deleting measurements.
+  Ambiguous links and legacy Markdown remain readable, never a permission gate.
+- Offer repair/transfer/composition/objective/information design moves, without
+  fixed novelty/effect thresholds, new skills or compulsory diagnostic stages.
+- Add CPU regression coverage. This is an interface change, not a demonstrated
+  increase in research success; no automatic migration of running campaigns.
+- Align generated Forge programs with the same development contract: retain
+  measured small gains, reuse authorized setup, and keep evaluation integrity
+  separate from editable training operations. Ordinary repairs do not require
+  another protocol or approval round.
+- Load method-construction guidance at the actual Arbor coordinator entrypoint,
+  not only in strict mode. Historical verdicts do not ban untested relatives;
+  native and skill executors preserve observations and their tested scope.
+
+- Align Arbor construction guidance and fallback tooling: preserve source/results
+  in executor context and support an explicit pinned parent implementation via
+  worktree --base-node-id. No silent fallback when that parent cannot be resolved.
+
+
+## 2026-10-21 — Runtime failure accounting follow-up
+
+- Ordinary nonzero CLI exits no longer increment or clear prep/stall/poison
+  counters. Preserve partial files, guidance and usage, without accepting an
+  incomplete turn as a successful progress baseline.
+- Waiting and runtime-error categories now participate in same-session
+  cumulative cost deltas; a category change cannot charge the earlier turn again.
+- Missing USD fields are inserted into the budget section, never appended under
+  GPU statistics; ledger deltas and state totals are both regression-checked.
+- Added crash/counter/receipt and waiting/error cumulative-cost regressions.
+  No resource caps, research gates or blanket engineering bypass were added.
+
+## 2026-10-20 — Runtime wait, construction and instruction contracts
+
+- Human waiting states share one gate: no model polling; a reply/advance allows
+  one assessment, without granting resources or clearing hard pauses.
+- Prep and stall accounting consume the same before/after engineering evidence.
+  Code, configuration, launchers and analysis count; bookkeeping and repeated
+  content do not. Explicit file registration covers deep/external implementations.
+- Optional scoped instruction IDs and explicit supersession preserve immutable
+  history and freeze the active revision at each turn boundary. Legacy steer
+  remains append-only; global permissions are not overwritten by task replacement.
+- Structured three-line runtime receipts separate operational failure/waiting
+  from scientific conclusions. Existing watchdog and cumulative accounting stay.
+- Isolated regression coverage includes restart, failed delivery, same-clock
+  ordering, orphan progress recovery and mid-turn replacement.
+
+## 2026-10-19 In-flight turn supervision
+
+- Observe streaming CLI activity with persistent heartbeat/status, soft idle warnings and identity-checked hard idle interruption. Absolute turn duration remains unlimited by default.
+- Add turn-scoped operator renewal. Retain SID and pending guidance after timeout; interrupted calls do not increment or reset prep/stall/poison counters.
+- Protect registered attached experiments from CLI cancellation cascades; independent jobs are never signalled. Expose a safety hold rather than claiming every silent tool can be interrupted safely.
+- Retain real elapsed/available usage accounting and prevent timeout-orphan success acknowledgement. Add deterministic CPU tests; no real model/GPU calls required.
+
+## 2026-10-19 Bounded runtime inspection and recovery
+
+- Bound progress inspection by directory entries, bytes and time; cache content hashes and support project exclusions. Incomplete inspection is unknown, not proof of research stagnation.
+- Index pending recovery, quarantine failed recovery for explicit retry, and archive unlaunched preflight turns without consuming guidance or deleting evidence.
+- Add resource-wait backoff and optional time/process/heartbeat/memory observations. Preserve periodic reassessment; resource waiting is not a negative research verdict.
+- Keep real resource-reassessment usage in accounting without incrementing research-stall counters. Consume continuation authorization once and expose a dry-run-first, evidence-bound historical prep repair.
+- Verify the complete invoked runtime bundle, document detached operation, and add 19 deterministic CPU regression cases. No new research permission gates or GPU/model-dollar caps.
+
+## 2026-10-17 Runtime liveness and recovery
+
+- Bootstrap machine accounting independently of the model, including caller-supplied first turns.
+- Persist resource recheck deadlines, expose unobservable jobs, and retain non-success job evidence.
+- Fence session resets with an epoch; record queued/submitted/delivered guidance and reject unknown terminal events.
+- Add opt-in inline delegation, takeover/runtime-path diagnostics and 27 CPU runtime regressions.
+- Resource statistics and scientific verdict policies are unchanged. This validates deterministic runtime behavior, not research outcomes.
+
+## 2026-10-14 Runtime recovery and policy consistency
+
+- Preserve cumulative model costs across recovered turns, including old string snapshots; missing authorization sources do not activate a monetary limit. GPU usage remains statistics only.
+- Generate the accounting helper version from one source and migrate existing 4.8 helpers once to 4.9; handle NUL-containing process identities explicitly.
+- Judge baselines by the task and contribution rather than publication year; keep exploration separate from paper-level comparisons.
+- Add isolated CPU adapter regression tests to the standard test command. Source validation does not imply live deployment or a real-model research-loop acceptance.
+
+## 2026-10-14 — opt-in shared GPU pool
+
+- Per-user pool shared by both CLIs: configurable target, idle-memory holding, foreground-job handoff, own-holder-only release, lease cleanup and status. Default target 4, exclusions 0/5. No new skill or research gate; existing campaigns unchanged.
+- CPU-only regression plus isolated real CUDA hold/handoff/daemon-death smoke; fleet evidence is maintained separately from source tests.
+
+## 2026-10-14 — on-demand GPU reservation skill correction
+
+- Add discoverable gpu-reserve for 占卡/蹲卡/释放显卡; installation/configuration is inert, and run refuses implicit service startup.
+- New defaults: no excluded indices, target four on current host, compute occupancy via finite CUDA arithmetic. Memory-only mode remains available; explicit user exclusions are preserved.
+- Fleet installation leaves all pools stopped. This supersedes the earlier deployment's automatic activation and default 0/5 exclusions.
+
+## 2026-10-14 — configurable utilization target
+
+- Compute occupancy defaults to a 75% utilization target, regulated with real NVML samples and finite CUDA pulses; --utilization adjusts the target without starting a stopped pool.
+- No activation on installation: retain on-demand gpu-reserve semantics, no fixed excluded indices. CPU tests cover feedback direction and target validation.
 
 ## 2026-11-02 — Windows decision worker and SSH handoff
 

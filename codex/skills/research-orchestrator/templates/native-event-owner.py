@@ -242,8 +242,91 @@ class Owner:
             return 'over_budget', 'authorized_usd_budget_exhausted'
         return None
 
+    def _registered_telemetry_paths(self):
+        tel_paths = set()
+        has_registered = False
+        keys = (
+            'progress_file', 'progress_path', 'milestone_file', 'milestones_file',
+            'log_file', 'output_file',
+        )
+        list_keys = ('progress_files', 'milestone_files')
+        for reg_path in (self.root / '.lemvo-jobs.json', self.runtime / 'jobs.json'):
+            reg = read(reg_path, None)
+            items = reg.get('jobs', []) if isinstance(reg, dict) else (reg if isinstance(reg, list) else [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                has_registered = True
+                for k in keys:
+                    val = item.get(k)
+                    if isinstance(val, str) and val.strip():
+                        p = Path(val.strip())
+                        rp = (p if p.is_absolute() else (self.root / p))
+                        try:
+                            tel_paths.add(str(rp.resolve()))
+                        except OSError:
+                            tel_paths.add(str(rp))
+                for lk in list_keys:
+                    vals = item.get(lk)
+                    if isinstance(vals, (list, tuple)):
+                        for val in vals:
+                            if isinstance(val, str) and val.strip():
+                                p = Path(val.strip())
+                                rp = (p if p.is_absolute() else (self.root / p))
+                                try:
+                                    tel_paths.add(str(rp.resolve()))
+                                except OSError:
+                                    tel_paths.add(str(rp))
+        return tel_paths, has_registered
+
+    def _load_job_events(self):
+        mod = getattr(self, '_job_events_mod', None)
+        if mod is not None:
+            return mod
+        je_path = Path(__file__).resolve().with_name('job-events.py')
+        if not je_path.is_file():
+            return None
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('lemvo_native_job_events', str(je_path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self._job_events_mod = mod
+            return mod
+        except Exception:
+            return None
+
+    def pending_lemvo_receipts(self):
+        je = self._load_job_events()
+        jobs_file = self.root / '.lemvo-jobs.json'
+        if je is not None and jobs_file.is_file() and hasattr(je, 'reconcile_non_terminal_events'):
+            try:
+                je.reconcile_non_terminal_events(
+                    jobs_file, self.root / '.lemvo-jobstates.json', self.root / '.lemvo-receipts',
+                )
+            except Exception:
+                pass
+        rdir = self.root / '.lemvo-receipts'
+        if not rdir.is_dir():
+            return []
+        consumed_keys = set(str(k) for k in (self.state.get('consumed_receipt_keys') or []) if k)
+        out = []
+        for rp in sorted(rdir.glob('*.json')):
+            rec = read(rp, None)
+            if not isinstance(rec, dict) or rec.get('consumed', True):
+                continue
+            trig = rec.get('trigger')
+            if trig not in ('job-milestone', 'runtime-advisory'):
+                continue
+            ev_key = str(rec.get('event_key') or rp.name)
+            if ev_key in consumed_keys:
+                continue
+            out.append((rp, rec))
+        return out
+
     def science_fingerprint(self):
         """Bounded stat-only change detection; excludes telemetry/weights/images."""
+        tel_paths, has_registered = self._registered_telemetry_paths()
         paths = []
         for name in ['TASK.md', 'CLAUDE.md', 'AGENTS.md', 'CHARTER.md', 'START.md',
                      'runbook.md', 'RUNBOOK.md', '.claude/settings.local.json']:
@@ -252,7 +335,16 @@ class Owner:
                 paths.append(p)
         for pattern in ['USER*.md', 'task/*.md', 'teams/**/*.md',
                         'reports/**/*', 'champion/*', '*.py', '*.sh', '*.yaml', '*.yml', '*.toml']:
-            paths.extend(p for p in self.root.glob(pattern) if p.is_file())
+            for p in self.root.glob(pattern):
+                if not p.is_file():
+                    continue
+                lname = p.name.lower()
+                if p.name.startswith('.') or lname.endswith(('.tmp', '.lock', '.bak')) or '.tmp.' in lname:
+                    continue
+                if has_registered and 'reports' in p.parts:
+                    if lname == 'progress.json' or lname.endswith('-progress.json') or lname.endswith('.jsonl'):
+                        continue
+                paths.append(p)
         allowed = {'.py', '.sh', '.md', '.yaml', '.yml', '.toml'}
         for base in self.root.glob('agents/*/workspace'):
             seen = 0
@@ -273,6 +365,9 @@ class Owner:
         values = []
         for p in sorted(set(paths)):
             try:
+                rp_str = str(p.resolve())
+                if rp_str in tel_paths:
+                    continue
                 st = p.stat()
                 values.append([str(p), st.st_mtime_ns, st.st_size])
             except OSError:
@@ -412,10 +507,21 @@ class Owner:
             self.state['consumed'][event['job_id']] = event['signature']
         if delivery.get('wake'):
             self.state.setdefault('consumed_wakes', []).append(delivery['wake']['event_id'])
+        consumed_rkeys = self.state.setdefault('consumed_receipt_keys', [])
+        for rkey in delivery.get('receipt_keys', []):
+            if rkey and rkey not in consumed_rkeys:
+                consumed_rkeys.append(rkey)
+        for rp_str in delivery.get('receipt_paths', []):
+            rp = Path(rp_str)
+            rec = read(rp, None)
+            if isinstance(rec, dict) and not rec.get('consumed', False):
+                rec['consumed'] = True
+                save(rp, rec)
         save(self.path, self.state)
         self.event('continuation_delivery_acknowledged',
                    event_signatures=[e['signature'] for e in delivery.get('events', [])],
-                   wake=delivery.get('wake'))
+                   wake=delivery.get('wake'),
+                   receipt_keys=delivery.get('receipt_keys', []))
 
     def adopt(self):
         entry = read(self.root / 'EXECUTION_PRODUCER.json')
@@ -520,7 +626,7 @@ class Owner:
                             'Write', 'Edit', 'NotebookEdit', 'Agent', 'Task', 'SendMessage'):
                         self.useful = True
 
-    def spawn(self, reason, events=None, wake=None):
+    def spawn(self, reason, events=None, wake=None, receipts=None):
         blocked = self.dispatch_blocked(wake=wake)
         if blocked:
             phase, fault = blocked
@@ -532,9 +638,16 @@ class Owner:
         if self.adopt():
             return
         sid = valid_session_id(self.state.get('session_id'))
-        if events or wake:
-            self.state['pending_delivery'] = dict(reason=reason, events=events or [],
-                                                  wake=wake, at=time.time())
+        receipt_items = list(receipts or [])
+        if events or wake or receipt_items:
+            self.state['pending_delivery'] = dict(
+                reason=reason,
+                events=events or [],
+                wake=wake,
+                receipt_paths=[str(rp) for rp, _ in receipt_items],
+                receipt_keys=[str(rec.get('event_key') or rp.name) for rp, rec in receipt_items],
+                at=time.time(),
+            )
             save(self.path, self.state)
         brief = json.dumps(events or [], ensure_ascii=False)[:10000]
         prompt = (
@@ -549,6 +662,15 @@ class Owner:
             'register real producer identities/DONE/FAILED using the runtime wait tools '
             'and park without timed model polling. Do not terminate other jobs. '
             'Runtime owner—not the model—will wake this same session on the next event.')
+        if receipt_items:
+            receipt_summaries = []
+            for rp, rec in receipt_items:
+                receipt_summaries.append({k: rec.get(k) for k in (
+                    'trigger', 'status', 'advisory_kind', 'name', 'run_id',
+                    'producer_alive', 'milestones', 'milestone_count', 'has_retraction',
+                    'unstarted_remaining', 'job_telemetry', 'alternatives',
+                ) if rec.get(k) is not None})
+            prompt += '\nRuntime milestone/advisory receipts: ' + json.dumps(receipt_summaries, ensure_ascii=False)[:8000]
         if wake:
             prompt += '\nExplicit operational wake event: ' + json.dumps(wake, ensure_ascii=False)
         if not sid:
@@ -732,7 +854,11 @@ class Owner:
                         wait_intent = bool(re.search(
                             r'quiet|wait|await|turn ended|ending turn|in.flight|等待|待.*完成',
                             last.lower()))
-                        event_pending = bool(self.pending_terminals(jobs) or self.pending_wake())
+                        event_pending = bool(
+                            self.pending_terminals(jobs)
+                            or self.pending_wake()
+                            or self.pending_lemvo_receipts()
+                        )
                         if (self.useful or changed) and not wait_intent and not event_pending:
                             self.state['handoff_repair_used'] = False
                             self.spawn('native_work_handoff')
@@ -766,14 +892,28 @@ class Owner:
                 delivery = self.state.get('pending_delivery')
                 if delivery:
                     self.state['retry_not_before'] = 0
-                    self.spawn(delivery['reason'], delivery.get('events'), delivery.get('wake'))
+                    retry_receipts = []
+                    for rp_str in delivery.get('receipt_paths', []):
+                        rp = Path(rp_str)
+                        rec = read(rp, None)
+                        if isinstance(rec, dict):
+                            retry_receipts.append((rp, rec))
+                    self.spawn(delivery['reason'], delivery.get('events'), delivery.get('wake'), receipts=retry_receipts)
                     continue
                 events = self.pending_terminals(jobs)
-                if events or wake:
+                lemvo_recs = self.pending_lemvo_receipts()
+                if events or wake or lemvo_recs:
                     self.state['handoff_repair_used'] = False
                     self.state['retry_not_before'] = 0
-                    self.spawn('explicit_operational_wake' if wake else
-                               'registered_producer_terminal', events, wake)
+                    if wake:
+                        spawn_reason = 'explicit_operational_wake'
+                    elif events:
+                        spawn_reason = 'registered_producer_terminal'
+                    elif any(rec.get('trigger') == 'job-milestone' for _, rec in lemvo_recs):
+                        spawn_reason = 'lemvo_job_milestone'
+                    else:
+                        spawn_reason = 'lemvo_runtime_advisory'
+                    self.spawn(spawn_reason, events, wake, receipts=lemvo_recs)
                     continue
                 if retry:
                     if time.time() >= retry:

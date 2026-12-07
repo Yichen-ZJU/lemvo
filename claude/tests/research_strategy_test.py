@@ -1334,5 +1334,56 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertIn('run_candidate_first_validation_on_idle_gpu', prompt_txt)
         self.assertIn('no auto-kill on runtime', prompt_txt)
 
+    def test_v3010_split_aware_harvest_flags_runnable_ast_action_cost_and_noise_band(self):
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        Path('results').mkdir(parents=True, exist_ok=True)
+        Path('scripts').mkdir(parents=True, exist_ok=True)
+        Path('checkpoints/other_family_seed43').mkdir(parents=True, exist_ok=True)
+        (Path('checkpoints/other_family_seed43') / 'config.json').write_text('{"hidden_size": 64}', encoding='utf-8')
+
+        Path('.lemvo-strategy-policy.json').write_text(json.dumps({
+            'enabled': True, 'noise_band': 0.02, 'direction': 'maximize',
+        }), encoding='utf-8')
+        rows = [
+            {'exp_id': 'base-0', 'family_id': 'base', 'intervention_tier': 'T0', 'split': 'dev', 'metric_name': 'acc', 'metric': 0.800000, 'outcome': 'baseline'},
+            {'exp_id': 'augment-v1', 'family_id': 'augment', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'acc', 'metric': 0.800001, 'significant': False, 'paired_ci': [-0.1, 0.1], 'outcome': 'within noise'},
+            {'exp_id': 'candidate-dev', 'family_id': 'candidate', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'acc', 'metric': 0.71, 'result_path': 'results/candidate-dev.json', 'outcome': 'KEEP'},
+        ]
+        Path('logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+        # 1. dev record must NOT mask candidate-test.json; string "false" is actionable; status="retracted" is skipped
+        Path('results/candidate-dev.json').write_text(json.dumps({'exp_id': 'candidate-dev', 'split': 'dev', 'accuracy': 0.71, 'evaluation_pending': 'false'}), encoding='utf-8')
+        Path('results/candidate-test.json').write_text(json.dumps({'exp_id': 'candidate-test', 'split': 'test', 'accuracy': 0.72, 'evaluation_pending': 'false'}), encoding='utf-8')
+        Path('results/retracted-test.json').write_text(json.dumps({'exp_id': 'retracted-test', 'split': 'test', 'accuracy': 0.99, 'status': 'retracted'}), encoding='utf-8')
+
+        # 2. Comment/pass-only script is excluded from unvalidated_candidate_scripts even during a long active job
+        (Path('scripts') / 'candidate_eval.py').write_text('"""stub"""\nimport os\npass\n', encoding='utf-8')
+        import time as _t
+        Path('.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'long-base', 'status': 'running', 'pid': os.getpid(), 'started_epoch': _t.time() - 7200.0},
+        ]), encoding='utf-8')
+
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['unharvested_eval_files'], ['results/candidate-test.json'])
+        self.assertEqual(snap['unvalidated_candidate_scripts'], [])
+
+        # 3. Noise-band delta (+1e-6 with significant=False & crossing CI) is NOT a verified improvement & preserves advisory
+        fam_aug = snap['families']['augment']
+        self.assertTrue(fam_aug['has_observed_positive_delta'])
+        self.assertFalse(fam_aug['has_verified_improvement'])
+        mv_aug = strategy.assess_proposal_marginal_value(
+            'Launch fresh multi-seed training for augment', snap, root=self.root,
+        )
+        self.assertEqual(mv_aug['action_cost_class'], 'new_training_or_sweep')
+        self.assertTrue(mv_aug['expansion_advisory'])
+
+        # 4. Bare config.json in other_family_seed43 does NOT classify fresh family_y training as sunk eval
+        mv_y = strategy.assess_proposal_marginal_value(
+            'Run fresh multi-seed training for family_y and evaluate all seeds', snap, root=self.root,
+        )
+        self.assertEqual(mv_y['action_cost_class'], 'new_training_or_sweep')
+        self.assertFalse(mv_y['is_existing_artifact_eval'])
+        self.assertEqual(mv_y['sunk_artifacts_detected'], [])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

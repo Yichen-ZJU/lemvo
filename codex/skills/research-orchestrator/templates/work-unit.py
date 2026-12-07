@@ -293,29 +293,40 @@ def _raw_jobs_list():
     return [r for r in obj if isinstance(r, dict)] if isinstance(obj, list) else []
 
 
-def _has_active_job(raw_jobs):
-    """Return True when reconciled .lemvo-job-states.json, job-events.classify, or raw status shows a live job."""
-    states_path = Path('.lemvo-job-states.json')
+def _load_fresh_jobstates(jobs):
     jobs_path = Path('.lemvo-jobs.json')
-    reconciled = load(states_path, None) if states_path.is_file() else None
-    if isinstance(reconciled, list):
-        states_fresh = True
+    for sname in ('.lemvo-jobstates.json', '.lemvo-job-states.json'):
+        states_path = Path(sname)
+        if not states_path.is_file():
+            continue
+        reconciled = load(states_path, None)
+        if not isinstance(reconciled, list):
+            continue
         if jobs_path.is_file():
             try:
                 if jobs_path.stat().st_mtime > states_path.stat().st_mtime + 1e-6:
-                    states_fresh = False
+                    continue
             except OSError:
-                states_fresh = False
-            if len(reconciled) != len(raw_jobs):
-                states_fresh = False
-        if states_fresh:
-            return any(
-                isinstance(r, dict) and (
-                    str(r.get('status') or '').lower() == 'running'
-                    or bool(r.get('producer_alive'))
-                )
-                for r in reconciled
+                continue
+            if len(reconciled) != len(jobs):
+                continue
+        elif len(reconciled) != len(jobs):
+            continue
+        return reconciled
+    return None
+
+
+def _has_active_job(raw_jobs):
+    """Return True when reconciled .lemvo-jobstates.json, job-events.classify, or raw status shows a live job."""
+    reconciled = _load_fresh_jobstates(raw_jobs)
+    if reconciled is not None:
+        return any(
+            isinstance(r, dict) and (
+                str(r.get('status') or '').lower() == 'running'
+                or bool(r.get('producer_alive'))
             )
+            for r in reconciled
+        )
     if not raw_jobs:
         return False
     jmod = _load_job_events_module()
@@ -790,16 +801,17 @@ def _active_jobs_signature(jobs):
         'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
     ))
     sig = []
-    states_path = Path('.lemvo-jobstates.json')
-    reconciled = load(states_path, None) if states_path.is_file() else None
-    if isinstance(reconciled, list) and len(reconciled) == len(jobs):
+    reconciled = _load_fresh_jobstates(jobs)
+    if reconciled is not None:
         for r in reconciled:
             if not isinstance(r, dict):
                 continue
             rst = str(r.get('status') or '').strip().lower()
             if rst == 'running' or r.get('producer_alive'):
                 sig.append((str(r.get('run_id') or r.get('job_id') or r.get('name') or ''), rst, str(r.get('pid') or ''), str(r.get('pid_start') or '')))
-    if not sig and jobs:
+        sig.sort()
+        return sig
+    if jobs:
         for j in jobs:
             if not isinstance(j, dict):
                 continue
@@ -884,7 +896,7 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
     prop_src = {
         'triggered': sorted(triggered),
         'evidence_digests': ev_digests,
-        'proposed_objective': str(objective or '')[:400],
+        'proposed_objective': ' '.join(str(objective or '').split()),
         'context_digest': context_digest,
     }
     proposal_digest = hashlib.sha256(

@@ -546,6 +546,93 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,result='Wai
         self.assertEqual(1, len(events))
         self.assertEqual('failed_marker', events[0]['observation'])
 
+    def test_v3010_native_owner_ignores_reports_progress_ticks_and_delivers_milestones_once(self):
+        (self.root / 'START.md').write_text('AUTHORIZED FIRST TASK', encoding='utf-8')
+        cli_script = self.root / 'milestone_fake_cli.py'
+        cli_script.write_text('''import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]; engine = args.pop(0); root = Path.cwd()
+prompt = args[args.index('-p') + 1] if '-p' in args else args[-1]
+sid = '96540c97-33d2-4e6e-b810-902c352ccedd'
+with (root / 'calls.jsonl').open('a') as out:
+    out.write(json.dumps(dict(engine=engine, prompt=prompt, at=time.time())) + '\\n')
+if engine == 'claude':
+    print(json.dumps(dict(type='system', session_id=sid)), flush=True)
+    print(json.dumps(dict(type='result', subtype='success', is_error=False, session_id=sid, result='Waiting for producer, no independent work')), flush=True)
+else:
+    print(json.dumps(dict(type='thread.started', thread_id=sid)), flush=True)
+    print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text='Waiting for producer, no independent work'))), flush=True)
+    print(json.dumps(dict(type='turn.completed', usage=dict(input_tokens=10, output_tokens=2))), flush=True)
+''', encoding='utf-8')
+
+        producer = self.sleeper(seconds=30)
+        (self.root / 'reports').mkdir(parents=True, exist_ok=True)
+        progress = self.root / 'reports' / 'progress.json'
+        wait_mod.atomic(progress, {'completed_units': 0, 'total_units': 100})
+        wait_mod.atomic(self.root / '.lemvo-jobs.json', [{
+            'run_id': 'wrapper',
+            'name': 'wrapper',
+            'pid': producer.pid,
+            'pid_start': owner_mod.identity(producer.pid)['start'],
+            'done_file': str(self.root / 'wrapper-done.json'),
+            'progress_file': str(progress),
+            'started_epoch': time.time(),
+        }])
+
+        owner_proc = subprocess.Popen(
+            [sys.executable, str(HERE / 'native-event-owner.py'),
+             '--root', str(self.root), '--poll', '.025', '--engine', 'codex',
+             '--session-id', SID,
+             '--launcher-json', json.dumps([sys.executable, str(cli_script), 'codex'])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.children.append(owner_proc)
+        heart_path = self.root / '.runtime-events' / 'native_owner_heartbeat.json'
+        until(lambda: heart_path.is_file() and json.loads(heart_path.read_text()).get('state') == 'cpu_waiting_registered_jobs')
+
+        for step in (1, 2, 3):
+            wait_mod.atomic(progress, {'completed_units': step, 'total_units': 100})
+            time.sleep(.08)
+        self.assertFalse((self.root / 'calls.jsonl').exists(), 'reports/progress.json ticks must not spawn native calls')
+
+        subprocess.run(
+            [sys.executable, str(HERE / 'job-events.py'),
+             'emit-milestone', '--file', str(progress), '--run-id', 'wrapper',
+             '--milestone-id', 'arm-one', '--attempt', '1',
+             '--metrics-json', '{"score": 0.9}'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        until(lambda: (self.root / 'calls.jsonl').exists())
+        until(lambda: any(e.get('type') == 'cli_os_exit' for e in owner_events(self.root)))
+        time.sleep(.18)
+        calls = read_calls(self.root)
+        self.assertEqual(1, len(calls))
+        self.assertIn('arm-one', calls[0]['prompt'])
+        spawned_reasons = [e.get('reason') for e in owner_events(self.root) if e.get('type') == 'cli_spawned']
+        self.assertIn('lemvo_job_milestone', spawned_reasons)
+        recs = list((self.root / '.lemvo-receipts').glob('*.json'))
+        self.assertTrue(recs)
+        self.assertTrue(all(json.loads(p.read_text()).get('consumed') for p in recs))
+
+        # Pre-existing unconsumed receipt also delivers once and marks consumed=True
+        extra_rec = self.root / '.lemvo-receipts' / 'preexisting-ms.json'
+        wait_mod.atomic(extra_rec, {
+            'trigger': 'job-milestone',
+            'event_key': 'preexisting:arm-two',
+            'name': 'wrapper',
+            'run_id': 'wrapper',
+            'status': 'milestone',
+            'milestones': [{'milestone_id': 'arm-two', 'status': 'completed', 'metrics': {'score': 0.95}}],
+            'consumed': False,
+        })
+        until(lambda: len(read_calls(self.root)) >= 2)
+        until(lambda: json.loads(extra_rec.read_text()).get('consumed') is True)
+        time.sleep(.15)
+        self.assertEqual(2, len(read_calls(self.root)))
+        self.assertIn('arm-two', read_calls(self.root)[1]['prompt'])
+        (self.root / 'PAUSE').touch()
+        owner_proc.wait(timeout=3)
+
 
 def read_calls(root):
     return [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]

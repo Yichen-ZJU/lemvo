@@ -8,6 +8,7 @@ persistence, and plateau/incrementalism detection for Lemvo v2.2.
 Python 3.6+ stdlib only.
 """
 import argparse
+import ast
 import datetime
 try:
     import fcntl
@@ -2038,9 +2039,41 @@ def assess_proposal_marginal_value(proposal_str, snapshot, root=None, branch='',
             sunk_hits.append('ledger:pending_eval_runs=%d' % int(snapshot.get('pending_eval_runs') or 0))
     if root is not None:
         rpath = Path(root)
-        search_toks = [t for t in proposed_seeds]
+        weight_markers = (
+            'adapter_config.json',
+            'adapter_model.safetensors',
+            'adapter_model.bin',
+            'model.safetensors',
+            'pytorch_model.bin',
+            'model.safetensors.index.json',
+            'pytorch_model.bin.index.json',
+        )
+        generic_toks = {
+            'seed', 'seeds', 'base', 'baseline', 'control', 'eval', 'evaluate',
+            'evaluating', 'evaluation', 'assess', 'benchmark', 'compare', 'score',
+            'harvest', 'full', 'test', 'dev', 'train', 'training', 'retrain',
+            'model', 'models', 'ckpt', 'checkpoint', 'checkpoints', 'adapter',
+            'family', 'method', 'run', 'runs', 'fresh', 'multi', 'launch', 'start',
+            'existing', 'already', 'trained', 'saved', 'pending', 'from', 'scratch',
+            'batch', 'sweep', 'fixed', 'task', 'all', 'for', 'and', 'the', 'with',
+            'without', 'new', 'no',
+        }
+        owner_toks = []
         if matched_fid:
-            search_toks.extend(t for t in re.split(r'[^a-z0-9]+', matched_fid.lower()) if len(t) >= 4)
+            mf_low = matched_fid.lower()
+            if len(mf_low) >= 4 and mf_low not in generic_toks:
+                owner_toks.append(mf_low)
+            for t in re.split(r'[^a-z0-9]+', mf_low):
+                if len(t) >= 4 and t not in generic_toks and t not in owner_toks:
+                    owner_toks.append(t)
+        else:
+            for t in re.findall(r'[a-z0-9]+(?:_[a-z0-9]+)+', q_low):
+                if len(t) >= 4 and t not in generic_toks and t not in owner_toks:
+                    owner_toks.append(t)
+            for t in q_toks:
+                if len(t) >= 4 and t not in generic_toks and t not in owner_toks:
+                    owner_toks.append(t)
+        search_toks = list(owner_toks) if owner_toks else list(proposed_seeds)
         for sub_dir in ('checkpoints', 'outputs', 'results', 'experiments'):
             sdir = rpath / sub_dir
             if not sdir.is_dir():
@@ -2053,9 +2086,13 @@ def assess_proposal_marginal_value(proposal_str, snapshot, root=None, branch='',
                 if not c.is_dir():
                     continue
                 cname = c.name.lower()
-                if search_toks and not any(tok in cname for tok in search_toks):
+                if not search_toks:
                     continue
-                if any((c / mk).exists() for mk in ('adapter_config.json', 'adapter_model.safetensors', 'adapter_model.bin', 'config.json', 'model.safetensors')):
+                if owner_toks and not any(tok in cname for tok in owner_toks):
+                    continue
+                if not owner_toks and proposed_seeds and not any(tok in cname for tok in proposed_seeds):
+                    continue
+                if any((c / mk).exists() for mk in weight_markers):
                     rel_c = c.relative_to(rpath).as_posix()
                     if rel_c not in sunk_hits:
                         sunk_hits.append(rel_c)
@@ -2071,12 +2108,13 @@ def assess_proposal_marginal_value(proposal_str, snapshot, root=None, branch='',
         q_low,
     ))
     negates_new_train = bool(re.search(
-        r'\b(?:no\s+new\s+train|without\s+(?:fresh\s+|new\s+)?retrain|do\s+not\s+(?:re)?train|not\s+(?:a\s+)?(?:fresh|new)\s+train)\b',
+        r'\b(?:no\s+(?:fresh\s+|new\s+)?train(?:ing)?|without\s+(?:fresh\s+|new\s+)?(?:re)?train(?:ing)?|do\s+not\s+(?:re)?train|not\s+(?:a\s+)?(?:fresh|new)\s+train(?:ing)?)\b',
         raw_low,
     ))
     explicit_new_train = bool(re.search(
         r'\b(?:retrain|train\s+(?:a\s+)?(?:fresh|new|from\s+scratch|multi[-_\s]*seed|batch)|'
-        r'launch\s+(?:a\s+)?(?:fresh|new)\s+train|from\s+scratch)\b',
+        r'(?:fresh|new)[-_\s]+(?:multi[-_\s]*seed[-_\s]+)?(?:train(?:ing)?|sweep)|'
+        r'(?:run|launch|start)\s+(?:a\s+)?(?:fresh|new)\s+(?:[\w-]+\s+){0,2}(?:train(?:ing)?|sweep)|from\s+scratch)\b',
         q_low,
     )) and not negates_new_train
     is_existing_eval = bool(has_eval_verb and not explicit_new_train and (mentions_existing_ckpt or bool(sunk_hits)))
@@ -2144,6 +2182,98 @@ def _norm_key(val):
     return re.sub(r'[^a-z0-9]+', '_', str(val or '').lower()).strip('_')
 
 
+def _is_truthy_flag(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s or s in ('0', 'false', 'no', 'off', 'none', 'null', 'n/a'):
+            return False
+        return s in ('1', 'true', 'yes', 'on')
+    return bool(val)
+
+
+def _is_explicit_false_flag(val):
+    if val is False:
+        return True
+    if isinstance(val, str) and val.strip().lower() in ('0', 'false', 'no', 'off'):
+        return True
+    return False
+
+
+def _norm_rel_ref(val):
+    s = str(val or '').strip().replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    return s.lower()
+
+
+def _infer_split_hint(obj, fn_low='', exp_hint=''):
+    if isinstance(obj, dict):
+        res_d = obj.get('result') if isinstance(obj.get('result'), dict) else {}
+        for cand in (obj.get('split'), obj.get('eval_split'), res_d.get('split')):
+            s = _norm_key(cand)
+            if s and s != 'default':
+                return s
+    fn_l = str(fn_low or '').lower()
+    if fn_l.endswith('-dev.json') or fn_l.endswith('_dev.json') or '-dev.' in fn_l or '_dev.' in fn_l:
+        return 'dev'
+    if fn_l.endswith('-test.json') or fn_l.endswith('_test.json') or '-test.' in fn_l or '_test.' in fn_l:
+        return 'test'
+    exp_n = _norm_key(exp_hint)
+    if exp_n.endswith('_dev'):
+        return 'dev'
+    if exp_n.endswith('_test'):
+        return 'test'
+    return ''
+
+
+def _script_is_runnable_candidate(path):
+    """Return True only when path parses cleanly and executes logic beyond docstrings/imports/pass."""
+    try:
+        src = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    if not src.strip():
+        return False
+    try:
+        tree = ast.parse(src, filename=str(path))
+    except SyntaxError:
+        return False
+
+    def _is_str_expr(node):
+        if not isinstance(node, ast.Expr):
+            return False
+        val = getattr(node, 'value', None)
+        tname = type(val).__name__
+        if tname == 'Str':
+            return True
+        if tname == 'Constant' and isinstance(getattr(val, 'value', None), str):
+            return True
+        if tname == 'Ellipsis' or (tname == 'Constant' and getattr(val, 'value', None) is Ellipsis):
+            return True
+        return False
+
+    def _body_has_exec(stmts):
+        for i, node in enumerate(stmts):
+            if i == 0 and _is_str_expr(node):
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)):
+                continue
+            if _is_str_expr(node):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if _body_has_exec(node.body):
+                    return True
+                continue
+            return True
+        return False
+
+    return _body_has_exec(tree.body)
+
+
 def _job_elapsed_and_progress(job, states_by_id, root, now_ts):
     rid = str(job.get('run_id') or job.get('job_id') or job.get('name') or '')
     started_ep = _to_float(job.get('started_epoch'))
@@ -2179,7 +2309,7 @@ def _job_elapsed_and_progress(job, states_by_id, root, now_ts):
     return info, unstarted
 
 
-def audit_workspace_execution(root, logged_keys, now_ts=None):
+def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=None):
     """Detect bundled jobs, unharvested dev JSONs, idle candidate code, unstarted queue items, and live ETAs."""
     root = Path(root)
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_ts is None else float(now_ts)
@@ -2275,9 +2405,58 @@ def audit_workspace_execution(root, logged_keys, now_ts=None):
                         _add_unstarted(qj.get('id') or qj.get('job_id'), qcand.name)
 
     norm_logged = {_norm_key(k) for k in (logged_keys or ()) if k}
-    logged_stripped = set(norm_logged)
+    logged_version_stripped = set(norm_logged)
+    logged_rel_paths = set()
+    for lk in (logged_keys or ()):
+        if isinstance(lk, str) and ('/' in lk or '\\' in lk or lk.strip().lower().endswith('.json')):
+            logged_rel_paths.add(_norm_rel_ref(lk))
     for lk in list(norm_logged):
-        logged_stripped.add(re.sub(r'(?:_dev|_test|_v\d+)$', '', lk))
+        logged_version_stripped.add(re.sub(r'_v\d+$', '', lk))
+
+    entry_specs = []
+    if logged_entries:
+        for rec in logged_entries:
+            if not isinstance(rec, dict):
+                continue
+            ekeys = set()
+            epaths = set()
+            for kfield in ('exp_id', 'id', 'run_id', 'name'):
+                kv = rec.get(kfield)
+                if kv and str(kv).strip() and str(kv).strip().lower() != 'unnamed':
+                    nk = _norm_key(kv)
+                    ekeys.add(nk)
+                    ekeys.add(re.sub(r'_v\d+$', '', nk))
+            first_ref_name = ''
+            for pk in ('result_path', 'result_file', 'done_file'):
+                pv = rec.get(pk)
+                if isinstance(pv, str) and pv.strip():
+                    rel_ref = _norm_rel_ref(pv)
+                    epaths.add(rel_ref)
+                    logged_rel_paths.add(rel_ref)
+                    pp = Path(pv.strip())
+                    if not first_ref_name:
+                        first_ref_name = pp.name
+                    nk = _norm_key(pp.stem)
+                    ekeys.add(nk)
+                    ekeys.add(re.sub(r'_v\d+$', '', nk))
+                    if pp.name.lower() == 'summary.json' and pp.parent.name:
+                        ekeys.add(_norm_key(pp.parent.name))
+            art_refs = rec.get('artifact_refs')
+            if isinstance(art_refs, list):
+                for ap in art_refs:
+                    if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
+                        rel_ref = _norm_rel_ref(ap)
+                        epaths.add(rel_ref)
+                        logged_rel_paths.add(rel_ref)
+                        app = Path(ap.strip())
+                        nk = _norm_key(app.stem)
+                        ekeys.add(nk)
+                        ekeys.add(re.sub(r'_v\d+$', '', nk))
+                        if app.name.lower() == 'summary.json' and app.parent.name:
+                            ekeys.add(_norm_key(app.parent.name))
+            esplit = _infer_split_hint(rec, fn_low=first_ref_name, exp_hint=_exp_identifier(rec))
+            if ekeys or epaths:
+                entry_specs.append((ekeys, esplit, epaths))
 
     scanned = 0
     for base_dir in ('experiments', 'results', 'runs'):
@@ -2303,7 +2482,7 @@ def audit_workspace_execution(root, logged_keys, now_ts=None):
                 fp = Path(dirpath) / fn
                 try:
                     st = fp.stat()
-                    if st.st_size < 100 or st.st_size > 262144:
+                    if st.st_size < 2 or st.st_size > 16777216:
                         continue
                     scanned += 1
                     obj = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
@@ -2311,7 +2490,14 @@ def audit_workspace_execution(root, logged_keys, now_ts=None):
                     continue
                 if not isinstance(obj, dict):
                     continue
-                if obj.get('evaluation_pending') or str(obj.get('status') or '').lower() in ('failed', 'running', 'queued'):
+                f_status = str(obj.get('status') or '').strip().lower()
+                if (
+                    _is_truthy_flag(obj.get('evaluation_pending'))
+                    or _is_truthy_flag(obj.get('retracted'))
+                    or _is_truthy_flag(obj.get('invalidated'))
+                    or _is_truthy_flag(obj.get('implementation_invalid'))
+                    or f_status in ('failed', 'running', 'queued', 'retracted', 'invalidated', 'implementation_invalid', 'cancelled')
+                ):
                     continue
                 if 'steps' in obj and 'metrics' not in obj and 'accuracy' not in obj and 'results' not in obj:
                     continue
@@ -2324,15 +2510,31 @@ def audit_workspace_execution(root, logged_keys, now_ts=None):
                         cand_ids.append(str(obj.get(k)))
                 stem = fp.stem if low_fn != 'summary.json' else fp.parent.name
                 cand_ids.append(stem)
-                matched = False
-                for cid in cand_ids:
-                    nc = _norm_key(cid)
-                    nc_s = re.sub(r'(?:_dev|_test|_v\d+)$', '', nc)
-                    if nc in norm_logged or nc in logged_stripped or nc_s in logged_stripped:
-                        matched = True
-                        break
+                rel_fp = fp.relative_to(root).as_posix()
+                rel_fp_norm = _norm_rel_ref(rel_fp)
+                file_split = _infer_split_hint(obj, fn_low=low_fn, exp_hint=str(obj.get('exp_id') or obj.get('run_id') or ''))
+                matched = rel_fp_norm in logged_rel_paths
                 if not matched:
-                    unharvested.append(fp.relative_to(root).as_posix())
+                    cand_norm = []
+                    for cid in cand_ids:
+                        nc = _norm_key(cid)
+                        if nc:
+                            cand_norm.append(nc)
+                            nc_v = re.sub(r'_v\d+$', '', nc)
+                            if nc_v and nc_v not in cand_norm:
+                                cand_norm.append(nc_v)
+                    if entry_specs:
+                        for ekeys, esplit, _ in entry_specs:
+                            if file_split and esplit and file_split != esplit:
+                                continue
+                            if any(cn in ekeys for cn in cand_norm):
+                                matched = True
+                                break
+                    else:
+                        if any(cn in norm_logged or cn in logged_version_stripped for cn in cand_norm):
+                            matched = True
+                if not matched:
+                    unharvested.append(rel_fp)
 
     active_blob_low = ' '.join(active_job_blob_parts).lower()
     if has_long_active_job:
@@ -2354,6 +2556,8 @@ def audit_workspace_execution(root, logged_keys, now_ts=None):
                 if any(stem_base and (stem_base in lk or lk in stem_base) for lk in norm_logged if len(lk) >= 6):
                     continue
                 if p.name.lower() in active_blob_low or p.stem.lower() in active_blob_low:
+                    continue
+                if not _script_is_runnable_candidate(p):
                     continue
                 unvalidated_scripts.append(p.relative_to(root).as_posix())
 
@@ -2420,7 +2624,11 @@ def _is_diagnostic_record(record, fam=None, fid_cls=None, tier=None):
 
 
 def _is_retracted(record):
-    if record.get('retracted') is True or record.get('invalidated') is True or record.get('implementation_invalid') is True:
+    if (
+        _is_truthy_flag(record.get('retracted'))
+        or _is_truthy_flag(record.get('invalidated'))
+        or _is_truthy_flag(record.get('implementation_invalid'))
+    ):
         return True
     st = str(record.get('status') or '').strip().lower()
     if st in ('retracted', 'invalidated', 'implementation_invalid'):
@@ -2790,7 +2998,7 @@ def is_breakthrough(record, best_so_far, noise_band, direction='maximize',
             return False
 
     sig = record.get('significant')
-    if sig is False:
+    if _is_explicit_false_flag(sig):
         return False
 
     if charter_cost['charter_pass'] and (delta is None or delta > 0.0):
@@ -2974,7 +3182,7 @@ def analyze(root=Path('.')):
             pg['efficiency_gains'].append('%s:%s' % (exp_name, charter_info['efficiency_desc']))
         fid_c, _ = classify_fidelity(rec_obj)
         ci_inf = _extract_ci_info(rec_obj)
-        if ci_inf is not None and not _has_null_verdict(rec_obj) and not diag_flag and fid_c == 'real_or_standard':
+        if ci_inf is not None and not _has_null_verdict(rec_obj) and not _is_explicit_false_flag(rec_obj.get('significant')) and not diag_flag and fid_c == 'real_or_standard':
             r_dir = _normalize_direction(rec_obj.get('direction')) or direction
             fav = (ci_inf[1] < 0.0) if r_dir == 'minimize' else (ci_inf[0] > 0.0)
             if fav:
@@ -2999,7 +3207,7 @@ def analyze(root=Path('.')):
             if isinstance(pv, str) and pv.strip():
                 pp = Path(pv.strip())
                 logged_result_stems.add(pp.stem.lower())
-                if pp.parent.name:
+                if pp.name.lower() == 'summary.json' and pp.parent.name:
                     logged_result_stems.add(pp.parent.name.lower())
         art_refs = rec.get('artifact_refs')
         if isinstance(art_refs, list):
@@ -3007,7 +3215,7 @@ def analyze(root=Path('.')):
                 if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
                     app = Path(ap.strip())
                     logged_result_stems.add(app.stem.lower())
-                    if app.parent.name:
+                    if app.name.lower() == 'summary.json' and app.parent.name:
                         logged_result_stems.add(app.parent.name.lower())
         tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
@@ -3084,6 +3292,7 @@ def analyze(root=Path('.')):
             'smoke_runs': 0,
             'pending_eval_runs': 0,
             'real_scale_runs': 0,
+            'has_observed_positive_delta': False,
             'has_verified_improvement': False,
             'real_run_seeds': [],
             'tiers': [],
@@ -3287,14 +3496,18 @@ def analyze(root=Path('.')):
                         metric < base_val - 1e-12 if rec_dir == 'minimize' else metric > base_val + 1e-12
                     )
                 )
+                if strictly_better and not _has_null_verdict(rec) and not _is_rejected_or_invalid_baseline(rec):
+                    finfo['has_observed_positive_delta'] = True
+                sig_false = _is_explicit_false_flag(rec.get('significant'))
                 ci_inf_fam = _extract_ci_info(rec)
                 ci_pos_fam = bool(
-                    ci_inf_fam is not None and not _has_null_verdict(rec) and (
+                    ci_inf_fam is not None and not _has_null_verdict(rec) and not sig_false and (
                         ci_inf_fam[1] < 0.0 if rec_dir == 'minimize' else ci_inf_fam[0] > 0.0
                     )
                 )
-                if bt or charter_cost['charter_pass'] or charter_cost['efficiency_desc'] or ci_pos_fam or (strictly_better and not _has_null_verdict(rec) and not _is_rejected_or_invalid_baseline(rec)):
+                if bt or charter_cost['charter_pass'] or charter_cost['efficiency_desc'] or ci_pos_fam:
                     finfo['has_verified_improvement'] = True
+                    finfo['has_observed_positive_delta'] = True
             is_dup_rec = any(d['exp_id'] == exp_id for d in duplicate_warnings)
             _register_prediction_attempt(
                 rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost, is_dup=is_dup_rec
@@ -3380,6 +3593,7 @@ def analyze(root=Path('.')):
             'smoke_runs': 0,
             'pending_eval_runs': 0,
             'real_scale_runs': 0,
+            'has_observed_positive_delta': False,
             'has_verified_improvement': False,
             'real_run_seeds': [],
             'tiers': [slot.get('tier')] if slot.get('tier') in VALID_TIERS else [],
@@ -3666,9 +3880,11 @@ def analyze(root=Path('.')):
             pg['status'] = 'ACTIVE'
         fam_objs = [families.get(f) for f in pg.get('families') or () if f in families]
         pg_fam_win = any(bool(fo.get('has_verified_improvement')) for fo in fam_objs if fo)
+        pg_fam_obs = any(bool(fo.get('has_observed_positive_delta')) for fo in fam_objs if fo)
         pg['has_verified_improvement'] = bool(has_positive or pg_fam_win)
+        pg['has_observed_positive_delta'] = bool(pg['has_verified_improvement'] or pg_fam_obs)
 
-    exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems)
+    exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems, logged_entries=records)
 
     return {
         'schema': 'lemvo-strategy-snapshot',

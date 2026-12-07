@@ -1096,5 +1096,98 @@ class WorkUnits(unittest.TestCase):
         self.assertIn('PARALLEL DAG HANDOFF RULE', prompt_txt)
 
 
+    def test_v3010_pi_cache_full_objective_and_reconciled_terminal_invalidation(self):
+        Path('logs').mkdir(parents=True, exist_ok=True)
+        Path('.lemvo-strategy-policy.json').write_text(json.dumps({'pi_arbiter_mode': 'always'}), encoding='utf-8')
+        Path('logs/experiments.jsonl').write_text('\n'.join([
+            json.dumps({'exp_id': 'c1', 'family_id': 'cand-a', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'acc', 'metric': 0.70, 'outcome': 'NULL'}),
+            json.dumps({'exp_id': 'c2', 'family_id': 'cand-a', 'intervention_tier': 'T2', 'split': 'dev', 'metric_name': 'acc', 'metric': 0.70, 'outcome': 'NULL'}),
+        ]) + '\n', encoding='utf-8')
+        prefix = 'Evaluate grounded control under fixed protocol on dev benchmark; ' * 8  # > 480 chars
+        self.assertGreater(len(prefix), 480)
+        obj1 = prefix + 'Action tail: wait for Job A before starting new work.'
+        obj2 = prefix + 'Action tail: start independent CPU harvest immediately.'
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Improve grounded control\n'
+            'research_plan:\n  stage: experiment\n  method_branch: cand-a\n'
+            'prep:\n  next_min_probe: "' + obj1 + '"\n',
+            encoding='utf-8',
+        )
+        Path('.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'job_A', 'name': 'job_A', 'status': 'running', 'pid': os.getpid()},
+        ]), encoding='utf-8')
+        old_mock = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
+        try:
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'WAIT_INFLIGHT',
+                'target_prediction_id': 'cand_a_hypothesis',
+                'dormant_prediction_ids': [],
+                'preserve_prediction_ids': [],
+                'approved_next_action': 'Wait for Job A.',
+                'rationale': 'Initial wait verdict.',
+            })
+            td1 = Path('turns/t_v3010_1')
+            p1 = work.prepare(td1, self.input, td1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(p1['pi_arbiter_reused_cached'])
+            dig1 = work.load(td1 / 'pi-verdict.json')['proposal_digest']
+
+            # Same >480-char prefix, different actionable tail -> cache miss & new decision
+            Path('research-state.yaml').write_text(
+                'project:\n  objective: Improve grounded control\n'
+                'research_plan:\n  stage: experiment\n  method_branch: cand-a\n'
+                'prep:\n  next_min_probe: "' + obj2 + '"\n',
+                encoding='utf-8',
+            )
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'ALLOW_BOUNDED_PROBE',
+                'target_prediction_id': 'cand_a_hypothesis',
+                'dormant_prediction_ids': [],
+                'preserve_prediction_ids': [],
+                'approved_next_action': 'Start CPU harvest now.',
+                'rationale': 'Tail objective changed.',
+            })
+            td2 = Path('turns/t_v3010_2')
+            p2 = work.prepare(td2, self.input, td2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(p2['pi_arbiter_reused_cached'])
+            dig2 = work.load(td2 / 'pi-verdict.json')['proposal_digest']
+            self.assertNotEqual(dig1, dig2)
+            self.assertEqual(p2['pi_arbiter_decision'], 'ALLOW_BOUNDED_PROBE')
+
+            # Original obj1 + reconciled terminal .lemvo-jobstates.json (with raw running .lemvo-jobs.json retained) clears active_jobs & invalidates WAIT_INFLIGHT
+            Path('research-state.yaml').write_text(
+                'project:\n  objective: Improve grounded control\n'
+                'research_plan:\n  stage: experiment\n  method_branch: cand-a\n'
+                'prep:\n  next_min_probe: "' + obj1 + '"\n',
+                encoding='utf-8',
+            )
+            Path('.lemvo-jobs.json').write_text(json.dumps([
+                {'run_id': 'job_A', 'name': 'job_A', 'status': 'running', 'pid': 999999},
+            ]), encoding='utf-8')
+            time.sleep(.02)
+            Path('.lemvo-jobstates.json').write_text(json.dumps([
+                {'run_id': 'job_A', 'name': 'job_A', 'status': 'completed', 'producer_alive': False},
+            ]), encoding='utf-8')
+            sig = work._active_jobs_signature([{'run_id': 'job_A', 'name': 'job_A', 'status': 'running', 'pid': 999999}])
+            self.assertEqual(sig, [])
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'DORMANT_AND_PIVOT',
+                'target_prediction_id': 'cand_a_hypothesis',
+                'dormant_prediction_ids': ['cand_a_hypothesis'],
+                'preserve_prediction_ids': [],
+                'approved_next_action': 'Job A finished; pivot cleanly.',
+                'rationale': 'Reconciled terminal .lemvo-jobstates.json cleared active job.',
+            })
+            td3 = Path('turns/t_v3010_3')
+            p3 = work.prepare(td3, self.input, td3 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(p3['pi_arbiter_reused_cached'])
+            self.assertEqual(p3['pi_arbiter_decision'], 'DORMANT_AND_PIVOT')
+            self.assertNotEqual(dig1, work.load(td3 / 'pi-verdict.json')['proposal_digest'])
+        finally:
+            if old_mock is None:
+                os.environ.pop('LEMVO_PI_MOCK_VERDICT_JSON', None)
+            else:
+                os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = old_mock
+
+
 if __name__ == '__main__':
     unittest.main()

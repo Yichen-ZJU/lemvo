@@ -751,5 +751,132 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(jobs.read_bytes(), before)
         self.assertIsNone(worker.poll())
 
+    def test_v3010_milestone_size_state_dict_metrics_and_retraction_reinstatement_cycle(self):
+        worker, live = self.worker('wrapper', 'wrapper')
+        ms_file = self.p / 'wrapper-progress.json'
+        live['progress_file'] = str(ms_file)
+        large_res = self.p / 'large_result.json'
+        events.atomic(large_res, {
+            'accuracy': 0.91,
+            'per_item_predictions': ['x' * 1024 for _ in range(260)],
+        })
+        empty_res = self.p / 'empty_result.json'
+        events.atomic(empty_res, {})
+        running_res = self.p / 'running_result.json'
+        events.atomic(running_res, {'state': 'running'})
+        stub_res = self.p / 'dict_metric_target.json'
+        events.atomic(stub_res, {'acc': 0.5, 'note': 'rev1'})
+        events.atomic(ms_file, {
+            'run_id': 'wrapper',
+            'completed_results': {
+                'arm_large': str(large_res),
+                'arm_empty': str(empty_res),
+                'arm_running': str(running_res),
+                'arm_dict': {'result_path': str(stub_res), 'acc': 0.1, 'status': 'completed'},
+            },
+        })
+        attempt = events.active_attempt(live)
+        items, _, _ = events.extract_milestones(live, attempt, self.p)
+        by_id = {it['milestone_id']: it for it in items}
+        self.assertEqual(set(by_id.keys()), {'arm_large', 'arm_dict'})
+        self.assertEqual(by_id['arm_dict']['metrics'].get('acc'), 0.5)
+        fp_rev1 = by_id['arm_dict']['fingerprint']
+
+        events.atomic(stub_res, {'acc': 0.3, 'note': 'rev2'})
+        items_rev2, _, _ = events.extract_milestones(live, attempt, self.p)
+        by_id2 = {it['milestone_id']: it for it in items_rev2}
+        self.assertEqual(by_id2['arm_dict']['metrics'].get('acc'), 0.3)
+        self.assertNotEqual(fp_rev1, by_id2['arm_dict']['fingerprint'])
+
+        cyc_file = self.p / 'wrapper-cycle-progress.json'
+        live['progress_file'] = str(cyc_file)
+        self.journal([live])
+        expected = [
+            ('completed', 'EVENTS', 1),
+            ('completed', 'PENDING wrapper', 1),
+            ('retracted', 'EVENTS', 2),
+            ('completed', 'EVENTS', 3),
+            ('retracted', 'EVENTS', 4),
+        ]
+        for st, exp_rec, exp_cnt in expected:
+            events.emit_milestone(
+                cyc_file, 'arm', status=st, attempt='1',
+                metrics_json='{"score": 2}', run_id='wrapper',
+            )
+            self.assertEqual(self.reconcile(), exp_rec)
+            self.assertEqual(len(self.receipts()), exp_cnt)
+            self.consume()
+        self.assertIsNone(worker.poll())
+
+    def test_v3010_jsonl_isolation_autodiscovery_and_content_dedup_advisory(self):
+        worker_a, job_a = self.worker('job-a', 'job-a')
+        worker_b, job_b = self.worker('job-b', 'job-b')
+        shared = self.p / 'shared-milestones.jsonl'
+        job_a['milestone_file'] = str(shared)
+        job_b['milestone_file'] = str(shared)
+        subprocess.run(
+            [sys.executable, str(base.TEMPLATES / 'job-events.py'),
+             'emit-milestone', '--file', str(shared), '--run-id', 'job-a',
+             '--milestone-id', 'arm_a1', '--attempt', '1',
+             '--metrics-json', '{"acc": 0.77}', '--unstarted-json', '["arm_a_next"]'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        rows = [json.loads(ln) for ln in shared.read_text(encoding='utf-8').splitlines() if ln.strip()]
+        self.assertEqual(rows[0].get('run_id'), 'job-a')
+        self.assertEqual(rows[0].get('unstarted_remaining'), ['arm_a_next'])
+        self.journal([job_a, job_b])
+        self.assertEqual(self.reconcile(), 'EVENTS')
+        recs = [r for _, r in self.receipts() if r.get('trigger') == 'job-milestone']
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]['run_id'], 'job-a')
+        self.consume()
+
+        # Attempt mismatch rejected
+        att_items, _, _ = events.extract_milestones(job_a, {'attempt_id': 2}, self.p)
+        self.assertEqual(att_items, [])
+
+        # Auto-discovery requires delimiter boundary (- or _), never matching truncated 8-char prefixes
+        w_cf, j_cf = self.worker('campaign-first', 'campaign-first')
+        j_cf.pop('progress_file', None)
+        events.atomic(self.p / 'campaign-first-progress.json', {'completed_results': {'ok': {'score': 1}}})
+        events.atomic(self.p / 'campaign-second-progress.json', {'completed_results': {'leak': {'score': 9}}})
+        events.atomic(self.p / 'campaign-firstalpha-progress.json', {'completed_results': {'leak2': {'score': 8}}})
+        progs, _ = events._resolve_milestone_sources(j_cf, self.p)
+        self.assertEqual([Path(p).name for p in progs], ['campaign-first-progress.json'])
+
+        # Comment-only script produces 0 advisories; runnable script produces exactly 1 across A -> A+B -> B
+        (self.p / 'scripts').mkdir(exist_ok=True)
+        cand = self.p / 'scripts' / 'candidate_eval.py'
+        cand.write_text('# comment-only placeholder\npass\n', encoding='utf-8')
+        old_ts = time.time() - 90 * 86400
+        os.utime(str(cand), (old_ts, old_ts))
+        w_l1, j_l1 = self.worker('long-a', 'long-a')
+        w_l2, j_l2 = self.worker('long-b', 'long-b')
+        j_l1['started_epoch'] = time.time() - 7200.0
+        j_l2['started_epoch'] = time.time() - 7200.0
+
+        self.journal([j_l1])
+        self.assertEqual(self.reconcile(), 'PENDING long-a')
+        advs = [r for _, r in self.receipts() if r.get('trigger') == 'runtime-advisory' and r.get('advisory_kind') == 'executable_alternative_available']
+        self.assertEqual(len(advs), 0)
+
+        cand.write_text('print("runnable candidate eval")\n', encoding='utf-8')
+        os.utime(str(cand), (old_ts, old_ts))
+        for live_set, pending_lbl in (([j_l1], None), ([j_l1, j_l2], 'PENDING long-a,long-b'), ([j_l2], 'PENDING long-b')):
+            self.journal(live_set)
+            res = self.reconcile()
+            if pending_lbl is None:
+                self.assertEqual(res, 'EVENTS')
+            else:
+                self.assertEqual(res, pending_lbl)
+            self.consume()
+        advs = [r for _, r in self.receipts() if r.get('trigger') == 'runtime-advisory' and r.get('advisory_kind') == 'executable_alternative_available']
+        self.assertEqual(len(advs), 1)
+        self.assertIsNone(w_cf.poll())
+        self.assertIsNone(w_l1.poll())
+        self.assertIsNone(w_l2.poll())
+        self.assertIsNone(worker_a.poll())
+        self.assertIsNone(worker_b.poll())
+
 if __name__=='__main__':
     unittest.main(verbosity=2)
