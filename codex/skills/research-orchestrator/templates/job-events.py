@@ -964,18 +964,121 @@ def _count_jsonl_lines_bounded(path, max_bytes=33554432):
         return None
 
 
-def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now):
+_COLD_START_STAGES = frozenset(('loading', 'compiling', 'warmup', 'init', 'starting'))
+
+
+def _infer_total_units_from_manifest(job, root):
+    """Best-effort inference of total_units ONLY from explicit manifest file on disk (never fabricated)."""
+    cand = None
+    for k in ('manifest_file', 'manifest', 'dataset_manifest'):
+        v = job.get(k)
+        if isinstance(v, str) and v.strip():
+            cand = v.strip()
+            break
+    if cand is None:
+        cmd = job.get('cmd') or job.get('command')
+        if isinstance(cmd, (list, tuple)):
+            toks = [str(x) for x in cmd]
+            for i, tok in enumerate(toks):
+                if tok == '--manifest' and i + 1 < len(toks):
+                    cand = toks[i + 1].strip()
+                    break
+                if tok.startswith('--manifest='):
+                    cand = tok.split('=', 1)[1].strip()
+                    break
+        elif isinstance(cmd, str) and cmd.strip():
+            mm = re.search(r'--manifest(?:=|\s+)([^\s"\']+)', cmd)
+            if mm:
+                cand = mm.group(1).strip()
+    if not cand:
+        return None
+    mp = _resolve_job_path(cand, root)
+    if not mp.is_file():
+        return None
+    suf = mp.suffix.lower()
+    if suf == '.jsonl':
+        cnt = _count_jsonl_lines_bounded(mp)
+        return float(cnt) if cnt is not None and cnt > 0 else None
+    if suf == '.json':
+        doc, _ = _load_bounded_json(mp)
+        if isinstance(doc, list):
+            return float(len(doc)) if doc else None
+        if isinstance(doc, dict):
+            for tk in ('total_units', 'total_items', 'num_items', 'count'):
+                fv = _to_float_opt(doc.get(tk))
+                if fv is not None and fv > 0:
+                    return fv
+            for lk in ('items', 'rows', 'samples', 'examples', 'data'):
+                lv = doc.get(lk)
+                if isinstance(lv, list) and lv:
+                    return float(len(lv))
+    return None
+
+
+def _update_progress_history_rate(progress_history, scope_id, now_ts, comp_u, stage):
+    """Track (ts, completed_units, stage) samples to compute steady-state recent_sec_per_unit."""
+    if not isinstance(progress_history, dict) or not scope_id or comp_u is None:
+        return None, False
+    st_low = str(stage or '').strip().lower()
+    entry = progress_history.get(scope_id)
+    if not isinstance(entry, dict):
+        entry = {'samples': []}
+        progress_history[scope_id] = entry
+    samples = entry.get('samples')
+    if not isinstance(samples, list):
+        samples = []
+        entry['samples'] = samples
+
+    changed = False
+    if comp_u is not None:
+        if not samples:
+            samples.append([float(now_ts), float(comp_u), st_low])
+            changed = True
+        else:
+            last_t, last_u, last_st = samples[-1][0], samples[-1][1], samples[-1][2]
+            if float(comp_u) > float(last_u) or (st_low != str(last_st) and float(comp_u) >= float(last_u)):
+                samples.append([float(now_ts), float(comp_u), st_low])
+                if len(samples) > 16:
+                    del samples[:-16]
+                changed = True
+
+    if st_low in _COLD_START_STAGES:
+        return None, changed
+
+    # Exclude cold-start samples (u == 0 or explicit loading/compiling stage) from rolling steady-state throughput
+    steady = [
+        s for s in samples
+        if len(s) >= 3 and float(s[1]) >= 1.0 and str(s[2] or '') not in _COLD_START_STAGES
+    ]
+    if len(steady) < 2:
+        return None, changed
+    window = steady[-6:]
+    du = float(window[-1][1]) - float(window[0][1])
+    dt = float(window[-1][0]) - float(window[0][0])
+    if du >= 1.0 and dt > 0.0:
+        return dt / du, changed
+    return None, changed
+
+
+def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_history=None):
     """Build CPU-only elapsed/throughput/ETA dict without generating LLM events."""
     started = attempt.get('started_epoch') if attempt.get('resumed') and attempt.get('started_epoch') else job.get('started_epoch')
     started_f = _to_float_opt(started)
     elapsed_sec = max(0.0, float(now) - started_f) if started_f is not None else None
+    stage = ms_meta.get('stage') if ms_meta.get('stage') is not None else job.get('stage')
     comp_u = _to_float_opt(ms_meta.get('completed_units') if ms_meta.get('completed_units') is not None else job.get('completed_units'))
     tot_u = _to_float_opt(ms_meta.get('total_units') if ms_meta.get('total_units') is not None else (
         job.get('total_units') or job.get('total_items') or job.get('target_items')
     ))
+    tot_inferred = False
     unit_name = ms_meta.get('unit_name') or job.get('unit_name')
-    if comp_u is None and tot_u is not None:
-        out_cand = job.get('output_file') or job.get('result_file') or job.get('result_path')
+    if comp_u is None:
+        out_cand = (
+            job.get('raw_result_file')
+            or job.get('output_file')
+            or job.get('result_file')
+            or job.get('result_path')
+        )
         if isinstance(out_cand, str) and out_cand.strip():
             op = _resolve_job_path(out_cand.strip(), root)
             if op.suffix.lower() != '.jsonl':
@@ -989,16 +1092,28 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now):
                 if lcnt is not None:
                     comp_u = float(lcnt)
                     unit_name = unit_name or 'items'
+    if tot_u is None:
+        inferred_tot = _infer_total_units_from_manifest(job, root)
+        if inferred_tot is not None:
+            tot_u = inferred_tot
+            tot_inferred = True
 
     exp_dur = _to_float_opt(ms_meta.get('expected_duration_sec') if ms_meta.get('expected_duration_sec') is not None else job.get('expected_duration_sec'))
     exp_spu = _to_float_opt(ms_meta.get('expected_sec_per_unit') if ms_meta.get('expected_sec_per_unit') is not None else job.get('expected_sec_per_unit'))
     spu = None
+    recent_spu = None
+    if progress_history is not None:
+        scope_id = _job_scope_id(job, job)
+        recent_spu, _ = _update_progress_history_rate(progress_history, scope_id, now, comp_u, stage)
     eta_rem = None
     if comp_u is not None and comp_u >= 1.0 and elapsed_sec is not None and elapsed_sec > 0.0:
         spu = elapsed_sec / comp_u
-        if tot_u is not None:
-            eta_rem = max(0.0, (tot_u - comp_u) * spu)
-    if elapsed_sec is None and comp_u is None and tot_u is None and not unstarted:
+    rate_for_eta = recent_spu if recent_spu is not None else (
+        None if str(stage or '').strip().lower() in _COLD_START_STAGES else spu
+    )
+    if comp_u is not None and tot_u is not None and rate_for_eta is not None and rate_for_eta > 0.0:
+        eta_rem = max(0.0, (tot_u - comp_u) * rate_for_eta)
+    if elapsed_sec is None and comp_u is None and tot_u is None and not unstarted and not stage:
         return None
     out = {}
     if elapsed_sec is not None:
@@ -1007,10 +1122,16 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now):
         out['completed_units'] = int(comp_u) if comp_u.is_integer() else round(comp_u, 2)
     if tot_u is not None:
         out['total_units'] = int(tot_u) if tot_u.is_integer() else round(tot_u, 2)
+        if tot_inferred:
+            out['total_units_inferred'] = True
     if unit_name:
         out['unit_name'] = str(unit_name)
+    if stage:
+        out['stage'] = str(stage)
     if spu is not None:
         out['sec_per_unit'] = round(spu, 3)
+    if recent_spu is not None:
+        out['recent_sec_per_unit'] = round(recent_spu, 3)
     if eta_rem is not None:
         out['eta_remaining_sec'] = round(eta_rem, 1)
     if exp_dur is not None:
@@ -1218,9 +1339,12 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
         prog = row.get('progress')
         if not isinstance(prog, dict):
             continue
+        stage_low = str(prog.get('stage') or '').strip().lower()
+        if stage_low in _COLD_START_STAGES:
+            continue
         done_u = prog.get('completed_units')
         eta_rem = prog.get('eta_remaining_sec')
-        spu = prog.get('sec_per_unit')
+        spu = prog.get('recent_sec_per_unit') if prog.get('recent_sec_per_unit') is not None else prog.get('sec_per_unit')
         exp_dur = prog.get('expected_duration_sec')
         exp_spu = prog.get('expected_sec_per_unit')
         severe_eta = False
@@ -1857,14 +1981,22 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     rows = [classify(j) for j in jobs]
     root = p.resolve().parent
     now_ts = time.time()
+    hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
+    raw_hist = load(hist_path, {})
+    prog_hist = dict(raw_hist) if isinstance(raw_hist, dict) else {}
+    hist_before = json.dumps(prog_hist, sort_keys=True)
     for job, row in zip(jobs, rows):
         attempt = active_attempt(job)
         ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root, all_jobs=jobs)
         if ms_items:
             row['_extracted_milestones'] = ms_items
-        prog = _extract_job_progress(job, attempt, root, ms_meta, unstarted, now_ts)
+        prog = _extract_job_progress(job, attempt, root, ms_meta, unstarted, now_ts, progress_history=prog_hist)
         if prog is not None:
             row['progress'] = prog
+    if prog_hist and json.dumps(prog_hist, sort_keys=True) != hist_before:
+        Path(receipts).mkdir(parents=True, exist_ok=True)
+        with locked(Path(receipts) / '.events.lock'):
+            atomic(hist_path, prog_hist)
     public_rows = [{k: v for k, v in r.items() if k != '_extracted_milestones'} for r in rows]
     atomic(states_file, public_rows)
     publish(public_rows, receipts)
@@ -1893,14 +2025,22 @@ def reconcile_non_terminal_job_list(jobs, states_file, receipts, root=None, writ
     rows = [classify(j) for j in jobs]
     root_p = Path(root).resolve() if root is not None else Path(states_file).resolve().parent
     now_ts = time.time()
+    hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
+    raw_hist = load(hist_path, {})
+    prog_hist = dict(raw_hist) if isinstance(raw_hist, dict) else {}
+    hist_before = json.dumps(prog_hist, sort_keys=True)
     for job, row in zip(jobs, rows):
         attempt = active_attempt(job)
         ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root_p, all_jobs=jobs)
         if ms_items:
             row['_extracted_milestones'] = ms_items
-        prog = _extract_job_progress(job, attempt, root_p, ms_meta, unstarted, now_ts)
+        prog = _extract_job_progress(job, attempt, root_p, ms_meta, unstarted, now_ts, progress_history=prog_hist)
         if prog is not None:
             row['progress'] = prog
+    if prog_hist and json.dumps(prog_hist, sort_keys=True) != hist_before:
+        Path(receipts).mkdir(parents=True, exist_ok=True)
+        with locked(Path(receipts) / '.events.lock'):
+            atomic(hist_path, prog_hist)
     public_rows = [{k: v for k, v in r.items() if k != '_extracted_milestones'} for r in rows]
     if write_states and states_file is not None:
         atomic(states_file, public_rows)

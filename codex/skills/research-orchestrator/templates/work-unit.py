@@ -59,12 +59,17 @@ PI_VERDICTS = Path('.lemvo-pi-verdicts.jsonl')
 HYPOTHESIS_LEDGER = Path('.lemvo-hypothesis-ledger.json')
 EMPIRICAL_CARDS = Path('.lemvo-cards.jsonl')
 ACTIVE_BLUEPRINT = Path('.lemvo-active-blueprint.json')
+COMMITMENT_STATE = Path('.lemvo-commitment-state.json')
+SUPERVISOR_STATE = Path('.lemvo-supervisor-state.json')
+SUPERVISOR_LOG = Path('.lemvo-supervisor-decisions.jsonl')
 IDEATION_TOURNAMENTS = Path('.lemvo-ideation-tournaments.jsonl')
 DEFAULT_POLICY = {'mode': 'auto', 'max_session_turns': 12,
                   'max_context_tokens': 120000, 'file_excerpt_chars': 5000,
                   'cache_ttl_sec': 1500}
 VALID_STATUS = ('completed', 'partial', 'waiting', 'failed', 'unknown')
 VALID_PI_DECISIONS = ('ALLOW_BOUNDED_PROBE', 'DORMANT_AND_PIVOT', 'WAIT_INFLIGHT', 'REQUEST_USER_DECISION')
+VALID_SUPERVISOR_ACTIONS = ('CONTINUE_WAIT', 'REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT', 'REQUEST_AUTHORIZATION')
+ACTIVE_BLUEPRINT_OPEN_STATUSES = ('pending_execution', 'implementing', 'running_job', 'blocked_waiting')
 MISSING = object()
 
 
@@ -1187,11 +1192,17 @@ def _derive_blueprint_task(decision, norm):
     return '', 'experiment'
 
 
-def _blueprint_payload(td_name, decision, norm):
+def _blueprint_payload(td_name, decision, norm, smod=None, state_version=1):
     task_txt, derived_kind = _derive_blueprint_task(decision, norm)
     if not task_txt:
         return None
     sel = norm.get('selected_candidate') if isinstance(norm.get('selected_candidate'), dict) else {}
+    exp_cnt = 0
+    if smod is not None and hasattr(smod, 'load_experiments'):
+        try:
+            exp_cnt = len(smod.load_experiments(Path('.')))
+        except Exception:
+            exp_cnt = 0
     return {
         'schema': 'lemvo-active-blueprint',
         'schema_version': VERSION,
@@ -1207,18 +1218,102 @@ def _blueprint_payload(td_name, decision, norm):
         'discriminating_prediction': norm.get('discriminating_prediction') or norm.get('falsifiable_prediction'),
         'paper_matrix': norm.get('paper_matrix'),
         'evidence_refs': norm.get('evidence_refs'),
+        'bound_run_ids': [],
+        'bound_artifacts': [],
+        'implementation_turns': [],
+        'dispatch_attempts': 0,
+        'deliverable_verified': False,
+        'completion_basis': '',
+        'last_turn_status': '',
+        'exp_count_at_creation': exp_cnt,
+        'state_version': int(state_version or 1),
         'updated_utc': now(),
     }
 
 
-def _active_blueprint_for_dispatch(last, origin, objective):
-    """Return pending blueprint when no explicit post-blueprint override or matching handoff already covers it."""
+def _collect_job_run_states(raw_jobs):
+    """Return (active_ids, succeeded_ids, failed_ids, status_by_run) from live & historical registries."""
+    active_ids = set()
+    succeeded_ids = set()
+    failed_ids = set()
+    status_by_run = {}
+    reconciled = _load_fresh_jobstates(raw_jobs)
+    rows = reconciled if reconciled is not None else raw_jobs
+    jmod = _load_job_events_module() if (reconciled is None and raw_jobs) else None
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get('run_id') or row.get('job_id') or row.get('name') or '').strip()
+        if not rid:
+            continue
+        st = str(row.get('status') or '').strip().lower()
+        alive_flag = bool(row.get('producer_alive'))
+        if not st and jmod is not None:
+            try:
+                crow = jmod.classify(row)
+                st = str(crow.get('status') or '').strip().lower()
+                alive_flag = bool(crow.get('producer_alive'))
+            except Exception:
+                pass
+        status_by_run[rid] = st or ('running' if alive_flag else 'unknown')
+        if st in ('running', 'pending', 'queued', 'active') or alive_flag:
+            active_ids.add(rid)
+        elif st in ('succeeded', 'success', 'ok', 'complete', 'completed'):
+            succeeded_ids.add(rid)
+        elif st in ('failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled'):
+            failed_ids.add(rid)
+    hist_path = Path('.lemvo-jobs-history.jsonl')
+    if hist_path.is_file():
+        try:
+            for line in hist_path.read_text(encoding='utf-8', errors='replace').splitlines()[-80:]:
+                s = line.strip()
+                if not s or not s.startswith('{'):
+                    continue
+                item = json.loads(s)
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get('run_id') or item.get('job_id') or item.get('name') or '').strip()
+                st = str(item.get('status') or '').strip().lower()
+                if rid and rid not in status_by_run:
+                    status_by_run[rid] = st
+                if rid and st in ('succeeded', 'success', 'ok', 'complete', 'completed') and rid not in active_ids:
+                    succeeded_ids.add(rid)
+                elif rid and st in ('failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled') and rid not in active_ids:
+                    failed_ids.add(rid)
+        except (OSError, ValueError):
+            pass
+    return active_ids, succeeded_ids, failed_ids, status_by_run
+
+
+def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_pending_receipts=False):
+    """Return open blueprint and whether it overrides fallback/stale next_task (v3.2 lifecycle-aware)."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None, False
     bp = load(ACTIVE_BLUEPRINT, None)
-    if not isinstance(bp, dict) or bp.get('status') != 'pending_execution' or not bp.get('derived_next_task'):
+    if not isinstance(bp, dict) or not bp.get('derived_next_task'):
         return None, False
+    bp_status = str(bp.get('status') or '')
+    if bp_status not in ACTIVE_BLUEPRINT_OPEN_STATUSES:
+        return None, False
+
+    if bp_status == 'running_job':
+        active_ids, succeeded_ids, failed_ids, _ = _collect_job_run_states(raw_jobs if raw_jobs is not None else _raw_jobs_list())
+        bound_ids = set(str(x) for x in (bp.get('bound_run_ids') or []) if x)
+        still_running = bool(bound_ids & active_ids) if bound_ids else bool(active_ids)
+        if still_running:
+            return bp, False
+        if has_pending_receipts:
+            return bp, False
+        if bound_ids and (bound_ids & succeeded_ids) and not (bound_ids & failed_ids):
+            return None, False
+        last_tid = str(last.get('turn_id') or '') if isinstance(last, dict) else ''
+        bp_tid = str(bp.get('turn_id') or '')
+        if origin == 'previous-work-result.next_task' and last.get('status') == 'completed' and last_tid != bp_tid:
+            return bp, False
+        return bp, True
+
     last_tid = str(last.get('turn_id') or '') if isinstance(last, dict) else ''
+    last_st = str(last.get('status') or '') if isinstance(last, dict) else ''
     bp_tid = str(bp.get('turn_id') or '')
     worker_explicit = bool(
         origin and (
@@ -1235,7 +1330,10 @@ def _active_blueprint_for_dispatch(last, origin, objective):
             or (dec == 'ENTER_PAPER_MATRIX' and ('matrix' in obj_low or 'evidence_matrix' in obj_low or 'parent' in obj_low))
             or (dec == 'CAUSAL_DIAGNOSE' and ('diagnos' in obj_low or 'causal' in obj_low or 'discriminat' in obj_low))
         )
-        if matches_bp or (last_tid and bp_tid and last_tid != bp_tid):
+        # While still implementing/blocked without verified deliverable, only cede to explicit handoff targeting same commitment
+        if matches_bp:
+            return bp, False
+        if bp_status == 'pending_execution' and last_tid and bp_tid and last_tid != bp_tid and last_st == 'completed':
             return bp, False
     return bp, True
 
@@ -1699,6 +1797,376 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
     return verdict
 
 
+def _blocker_fp_text(smod, txt):
+    if smod is not None and hasattr(smod, 'normalize_blocker_fingerprint'):
+        return smod.normalize_blocker_fingerprint(txt)
+    s = ' '.join(str(txt or '').lower().split())
+    return hashlib.sha256(s.encode('utf-8')).hexdigest()[:16] if s else ''
+
+
+def _read_project_goal(fields):
+    goal = first(fields, ['research_plan.goal_ref', 'project.objective', 'project.question', 'objective', 'question'], '')
+    if goal and str(goal).strip():
+        return str(goal).strip()[:220]
+    for name in ('CHARTER.md', 'TASK.md'):
+        raw = text(name, '').strip()
+        if raw:
+            for ln in raw.splitlines():
+                cl = ln.strip().lstrip('#').strip()
+                if cl and len(cl) >= 6:
+                    return cl[:220]
+    return ''
+
+
+def _is_runtime_internal_artifact(path_str):
+    p = str(path_str or '').strip().replace('\\', '/')
+    if not p:
+        return True
+    base = p.rsplit('/', 1)[-1]
+    if base.startswith('.lemvo-') or base.startswith('.autoloop-'):
+        return True
+    if p.startswith('turns/') or '/turns/' in p:
+        if base in ('result.json', 'progress.json', 'work-result.json', 'context-plan.json', 'work-unit.json', 'manifest.json', 'receipt.json'):
+            return True
+    return False
+
+
+def _non_runtime_artifacts(result, progress):
+    out = []
+    seen = set()
+    for src in (result.get('artifact_refs') or (), [c.get('path') for c in (progress.get('changes') or ()) if isinstance(c, dict)]):
+        for item in src:
+            s = str(item or '').strip()
+            if not s or _is_runtime_internal_artifact(s) or s in seen:
+                continue
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+_UNRESOLVED_BLOCKER_RE = re.compile(
+    r'(?:blocked|waiting_user|not yet (?:run|executed|launch)|did not (?:run|execute|launch)|'
+    r'still (?:pending|blocked|unresolved)|unresolved|awaiting (?:human|user|review|verification)|'
+    r'pending (?:human|user|independent) review|answer[-_ ]blind)',
+    re.I,
+)
+
+
+def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
+    cur = load(COMMITMENT_STATE, None)
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    rc = (strategy or {}).get('research_constraints') if isinstance(strategy, dict) else None
+    if rc is None and smod is not None and hasattr(smod, 'parse_research_constraints'):
+        try:
+            rc = smod.parse_research_constraints(Path('.'))
+        except Exception:
+            rc = {}
+    rc = rc or {}
+    active_blk = (strategy or {}).get('active_blocking_constraint') if isinstance(strategy, dict) else None
+    if not active_blk and cur.get('blocking_constraint'):
+        active_blk = cur.get('blocking_constraint')
+    if not active_blk and rc.get('active_blockers'):
+        active_blk = rc['active_blockers'][0]
+    active_ids, _, _, _ = _collect_job_run_states(raw_jobs)
+    bound_runs = list(cur.get('bound_run_ids') or [])
+    for rid in sorted(active_ids):
+        if rid not in bound_runs:
+            bound_runs.append(rid)
+    if not cur:
+        return {
+            'schema': 'lemvo-commitment-state',
+            'schema_version': VERSION,
+            'state_version': 0,
+            'goal': _read_project_goal(fields),
+            'active_question': str(first(fields, ['prep.next_min_probe', 'next_action', 'research_plan.next_constructive_experiment'], '') or '')[:240],
+            'last_evidence_change': '',
+            'last_evidence_digest': '',
+            'missing_answer': str((active_blk or {}).get('statement') or '')[:240],
+            'blocking_constraint': active_blk,
+            'next_action': str((last or {}).get('next_task', {}).get('objective') if isinstance((last or {}).get('next_task'), dict) else '')[:300],
+            'action_fingerprint': '',
+            'turns_without_decision_change': 0,
+            'repeated_action_streak': 0,
+            'work_turns_total': 0,
+            'bound_run_ids': bound_runs,
+            'active_directive': None,
+            'persisted': False,
+        }
+    cur = dict(cur)
+    if active_blk:
+        cur['blocking_constraint'] = active_blk
+    if bound_runs:
+        cur['bound_run_ids'] = bound_runs
+    cur['persisted'] = True
+    return cur
+
+
+def _apply_supervisor_revision_to_constraints(target_blk):
+    """Annotate revised agent-proposed constraint in .lemvo-commitment-state without clobbering user YAML."""
+    if not isinstance(target_blk, dict):
+        return None
+    revised = dict(target_blk)
+    revised['status'] = 'revised_exploratory'
+    revised['revisable_in_exploration'] = True
+    return revised
+
+
+def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False):
+    """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
+    if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
+        return None
+    kind_low = str(branch_kind or '').lower()
+    if phase.lower() == 'confirmation' or kind_low in ('confirmation', 'replication', 'reproduction'):
+        return None
+    if isinstance(strategy, dict) and str(strategy.get('supervisor_mode') or 'event_driven').lower() == 'off':
+        return None
+
+    sv_state = load(SUPERVISOR_STATE, {})
+    sv_state = dict(sv_state) if isinstance(sv_state, dict) else {}
+    seen_events = sv_state.setdefault('seen_events', {})
+    seen_blockers = sv_state.setdefault('seen_blocker_states', {})
+    revised_fps = set(sv_state.get('revised_blocker_fps') or [])
+
+    active_dir = commitment.get('active_directive') if isinstance(commitment, dict) else None
+    non_compliant = bool(isinstance(active_dir, dict) and active_dir.get('compliance_status') == 'non_compliant_same_blocker')
+    rep_armed = bool(isinstance(strategy, dict) and strategy.get('repeated_blocker_armed'))
+    eta_receipts = [
+        r for r in (pending_receipts or ())
+        if isinstance(r, dict)
+        and str(r.get('trigger') or '').lower() == 'runtime-advisory'
+        and str(r.get('advisory_kind') or '').lower() == 'severe_eta_deviation'
+    ]
+    period_n = int((strategy or {}).get('supervisor_periodic_work_turns') or 0) if isinstance(strategy, dict) else 0
+    work_total = int((commitment or {}).get('work_turns_total') or 0)
+    last_sv_wt = int(sv_state.get('last_work_turns_total') or 0)
+    periodic_due = bool(period_n > 0 and work_total > 0 and (work_total - last_sv_wt) >= period_n)
+
+    triggers = []
+    if non_compliant:
+        triggers.append('directive_non_compliance_escalation')
+    if rep_armed:
+        triggers.append('repeated_unresolved_blocker')
+    if eta_receipts:
+        triggers.append('severe_eta_deviation')
+    if periodic_due and not triggers:
+        triggers.append('periodic_safety_check')
+    if not triggers:
+        if isinstance(active_dir, dict) and active_dir.get('compliance_status') == 'pending':
+            last_dec = sv_state.get('last_decision')
+            if isinstance(last_dec, dict) and last_dec.get('decision_id') == active_dir.get('decision_id'):
+                cached = dict(last_dec)
+                cached['reused_cached'] = True
+                atomic(td / 'supervisor-verdict.json', cached)
+                return cached
+        return None
+
+    blk = (commitment or {}).get('blocking_constraint') or (strategy or {}).get('active_blocking_constraint') or {}
+    blk_fp = str((blk or {}).get('fingerprint') or (strategy or {}).get('repeated_blocker_fingerprint') or '')
+    eta_keys = sorted(str(r.get('event_key') or r.get('run_id') or '') for r in eta_receipts)
+    ev_dig = str((commitment or {}).get('last_evidence_digest') or '')
+    base_sv = int((commitment or {}).get('state_version') or 0)
+
+    ev_src = {
+        'triggers': triggers,
+        'blocker_fp': blk_fp,
+        'eta_keys': eta_keys,
+        'evidence_digest': ev_dig,
+        'non_compliant_dir_id': active_dir.get('decision_id') if non_compliant else '',
+        'periodic_bucket': (work_total // period_n) if (periodic_due and triggers == ['periodic_safety_check']) else 0,
+    }
+    ev_fp = hashlib.sha256(json.dumps(ev_src, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:16]
+
+    cached_entry = seen_events.get(ev_fp)
+    if isinstance(cached_entry, dict) and cached_entry.get('action') in VALID_SUPERVISOR_ACTIONS:
+        cached = dict(cached_entry)
+        cached['reused_cached'] = True
+        atomic(td / 'supervisor-verdict.json', cached)
+        return cached
+
+    mock_spec = os.environ.get('LEMVO_SUPERVISOR_MOCK_JSON')
+    t0 = time.time()
+    verdict = None
+    usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0}
+
+    if non_compliant:
+        is_protected = bool(blk.get('protected')) or (str(blk.get('authority') or '') in ('user_explicit', 'safety_inherent', 'approved_envelope'))
+        can_revise = (not is_protected) and (blk_fp not in revised_fps) and bool(blk.get('revisable_in_exploration') or blk.get('needs_source_review'))
+        if can_revise:
+            verdict = {
+                'action': 'REVISE_AGENT_CONSTRAINT',
+                'target_constraint_id': str(blk.get('id') or 'blocker'),
+                'next_action': 'Record caveat for non-user constraint [%s] in research-state.yaml/findings and immediately execute the next unblocked experiment or computation without requesting manual review.' % str(blk.get('statement') or '')[:140],
+                'expected_deliverable': 'Executable run or verified computation on active goal with caveat noted',
+                'wake_on': '',
+                'authorization_gap': '',
+                'rationale': 'Prior supervisor reassignment repeated the identical unresolved agent-proposed blocker; escalate by revising the self-imposed constraint rather than opening another review loop.',
+            }
+        else:
+            verdict = {
+                'action': 'REQUEST_AUTHORIZATION',
+                'target_constraint_id': str(blk.get('id') or 'blocker'),
+                'next_action': 'Enter WAITING_USER once and ask the user explicitly to resolve constraint [%s] before resuming.' % str(blk.get('statement') or (commitment or {}).get('missing_answer') or '')[:180],
+                'expected_deliverable': 'Explicit user WAITING_USER request on blocking dependency',
+                'wake_on': 'user_authorization',
+                'authorization_gap': str(blk.get('statement') or (commitment or {}).get('missing_answer') or 'Blocking constraint could not be bypassed safely.')[:240],
+                'rationale': 'Protected or previously revised constraint still blocked after reassignment; escalate underlying dependency directly to user instead of looping.',
+            }
+        verdict['escalated_without_re_review'] = True
+    else:
+        if not run_supervisor and not mock_spec:
+            return None
+        charter_raw = text('CHARTER.md', '')
+        charter_excerpt, _ = excerpt(charter_raw, 2500) if charter_raw else ('(no CHARTER.md)', False)
+        packet = {
+            'turn_id': td.name,
+            'event_fingerprint': ev_fp,
+            'triggers': triggers,
+            'state_version': base_sv,
+            'goal': (commitment or {}).get('goal') or _read_project_goal(fields),
+            'open_commitment': commitment,
+            'active_blueprint': load(ACTIVE_BLUEPRINT, None),
+            'research_constraints': (strategy or {}).get('research_constraints') if isinstance(strategy, dict) else {},
+            'active_blocking_constraint': blk or None,
+            'active_jobs': jobs,
+            'active_job_telemetry': (strategy or {}).get('active_job_telemetry') or [],
+            'pending_receipts': pending_receipts,
+            'charter_excerpt': charter_excerpt,
+        }
+        atomic(td / 'supervisor-packet.json', packet)
+        prompt_txt = (
+            'You are the Event-Driven Research Supervisor. You have clean context (no conversational drift).\n'
+            'Inspect ONLY the compact commitment state, blocking constraint authority/kind, active telemetry, and trigger below.\n\n'
+            'Rules:\n'
+            '1. Never kill or disrupt a healthy running GPU/training job without severe ETA deviation or broken contract evidence; if only periodic check with healthy progress, pick CONTINUE_WAIT.\n'
+            '2. Never weaken or override constraints with authority in (user_explicit, safety_inherent, approved_envelope) or kind in (safety_boundary, approved_resource_cap). If such a constraint genuinely blocks progress, choose REQUEST_AUTHORIZATION.\n'
+            '3. If the blocker is agent_proposed/inferred (e.g., self-imposed human review or infinite metadata re-audit) during exploration, choose REVISE_AGENT_CONSTRAINT or REASSIGN_ACTION with an immediately executable next step.\n'
+            '4. Reply STRICT JSON ONLY:\n'
+            '{"action":"CONTINUE_WAIT|REASSIGN_ACTION|REVISE_AGENT_CONSTRAINT|REQUEST_AUTHORIZATION",'
+            '"target_constraint_id":"...","next_action":"<single concrete executable step>","expected_deliverable":"...",'
+            '"wake_on":"...","authorization_gap":"...","rationale":"..."}\n\n'
+            'SUPERVISOR_PACKET_JSON:\n' + json.dumps(packet, ensure_ascii=False, indent=2)
+        )
+        atomic(td / 'supervisor-prompt.md', prompt_txt)
+        if mock_spec:
+            verdict = _load_mock_json(mock_spec)
+        else:
+            timeout_sec = max(15, int(os.environ.get('LEMVO_SUPERVISOR_TIMEOUT_SEC') or 120))
+            verdict, usage = _invoke_readonly_cli(engine, prompt_txt, timeout_sec, td / 'supervisor-error.log')
+
+    if not isinstance(verdict, dict) or verdict.get('action') not in VALID_SUPERVISOR_ACTIONS:
+        return None
+    verdict = dict(verdict)
+    if verdict.get('action') == 'REVISE_AGENT_CONSTRAINT':
+        target_id = str(verdict.get('target_constraint_id') or '').strip()
+        all_cs = ((strategy or {}).get('research_constraints') or {}).get('constraints') or []
+        matched_c = None
+        for c in all_cs:
+            if target_id and str(c.get('id') or '') == target_id:
+                matched_c = c
+                break
+        if matched_c is None and isinstance(blk, dict) and blk:
+            matched_c = blk
+        if isinstance(matched_c, dict) and (
+            matched_c.get('protected')
+            or str(matched_c.get('authority') or '') in ('user_explicit', 'safety_inherent', 'approved_envelope')
+            or str(matched_c.get('kind') or '') in ('safety_boundary', 'approved_resource_cap')
+        ):
+            verdict['action'] = 'REQUEST_AUTHORIZATION'
+            verdict['guardrail_downgraded_protected_constraint'] = True
+            verdict['authorization_gap'] = str(matched_c.get('statement') or verdict.get('authorization_gap') or 'Protected constraint blocks progress')[:240]
+            if not verdict.get('next_action'):
+                verdict['next_action'] = 'Enter WAITING_USER with explicit authorization request for [%s].' % verdict['authorization_gap']
+
+    new_sv = base_sv + 1
+    dec_id = 'sup_' + ev_fp + '_v' + str(new_sv)
+    verdict['schema'] = 'lemvo-supervisor-decision'
+    verdict['decision_id'] = dec_id
+    verdict['event_fingerprint'] = ev_fp
+    verdict['triggers'] = triggers
+    verdict['target_blocker_fp'] = blk_fp
+    verdict['applied_state_version'] = new_sv
+    verdict['recorded_utc'] = now()
+    verdict['elapsed_sec'] = round(time.time() - t0, 2)
+    verdict['reused_cached'] = False
+    usage['elapsed_sec'] = verdict['elapsed_sec']
+    usage['engine'] = engine
+    usage['called_model'] = (not bool(mock_spec)) and (not bool(verdict.get('escalated_without_re_review')))
+    atomic(td / 'supervisor-usage.json', usage)
+
+    seen_events[ev_fp] = dict(verdict)
+    if blk_fp:
+        seen_blockers[blk_fp] = new_sv
+    elif (commitment or {}).get('action_fingerprint'):
+        seen_blockers['act:' + str(commitment['action_fingerprint'])] = new_sv
+    if verdict.get('action') == 'REVISE_AGENT_CONSTRAINT' and blk_fp:
+        revised_fps.add(blk_fp)
+    sv_state['schema'] = 'lemvo-supervisor-state'
+    sv_state['revised_blocker_fps'] = sorted(revised_fps)
+    sv_state['last_decision'] = dict(verdict)
+    sv_state['last_work_turns_total'] = work_total
+    sv_state['updated_utc'] = now()
+    atomic(SUPERVISOR_STATE, sv_state)
+    if smod is not None and hasattr(smod, 'locked_append_jsonl'):
+        smod.locked_append_jsonl(SUPERVISOR_LOG, verdict)
+    else:
+        with SUPERVISOR_LOG.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(verdict, ensure_ascii=False) + '\n')
+
+    cur_disk = load(COMMITMENT_STATE, None)
+    cur_disk = dict(cur_disk) if isinstance(cur_disk, dict) else dict(commitment or {})
+    if int(cur_disk.get('state_version') or 0) == base_sv:
+        cur_disk['schema'] = 'lemvo-commitment-state'
+        cur_disk['schema_version'] = VERSION
+        cur_disk['state_version'] = new_sv
+        if verdict.get('next_action'):
+            cur_disk['next_action'] = str(verdict['next_action'])[:360]
+            cur_disk['action_fingerprint'] = _blocker_fp_text(smod, cur_disk['next_action'])
+        if verdict.get('action') == 'REVISE_AGENT_CONSTRAINT' and isinstance(blk, dict):
+            cur_disk['blocking_constraint'] = _apply_supervisor_revision_to_constraints(blk)
+        cur_disk['active_directive'] = {
+            'decision_id': dec_id,
+            'action': verdict['action'],
+            'state_version': new_sv,
+            'assigned_turn_id': td.name,
+            'expected_next_action': str(verdict.get('next_action') or '')[:360],
+            'expected_deliverable': str(verdict.get('expected_deliverable') or '')[:240],
+            'target_blocker_fp': blk_fp,
+            'compliance_status': 'pending',
+            'recorded_utc': now(),
+        }
+        cur_disk['updated_utc'] = now()
+        cur_disk.pop('persisted', None)
+        atomic(COMMITMENT_STATE, cur_disk)
+
+    if verdict['action'] in ('REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT') and verdict.get('next_action'):
+        sup_bp = {
+            'schema': 'lemvo-active-blueprint',
+            'schema_version': VERSION,
+            'status': 'pending_execution',
+            'turn_id': td.name,
+            'decision': 'SUPERVISOR_' + verdict['action'],
+            'family_id': str((load(ACTIVE_BLUEPRINT, {}) or {}).get('family_id') or ''),
+            'derived_kind': 'experiment' if branch_kind in ('experiment', 'research', 'develop') else str(branch_kind or 'experiment'),
+            'derived_next_task': str(verdict['next_action'])[:700],
+            'summary': str(verdict.get('rationale') or '')[:360],
+            'bound_run_ids': list(cur_disk.get('bound_run_ids') or []),
+            'bound_artifacts': [],
+            'implementation_turns': [],
+            'dispatch_attempts': 0,
+            'deliverable_verified': False,
+            'completion_basis': '',
+            'last_turn_status': '',
+            'exp_count_at_creation': len(smod.load_experiments(Path('.'))) if (smod is not None and hasattr(smod, 'load_experiments')) else 0,
+            'state_version': new_sv,
+            'supervisor_decision_id': dec_id,
+            'updated_utc': now(),
+        }
+        atomic(ACTIVE_BLUEPRINT, sup_bp)
+        verdict['applied_blueprint_turn_id'] = td.name
+    atomic(td / 'supervisor-verdict.json', verdict)
+    return verdict
+
+
 def prepare(td, source, target, engine='codex', session_file='.autoloop-session-id', run_pi_arbiter=False):
     td = Path(td)
     td.mkdir(parents=True, exist_ok=True)
@@ -1744,12 +2212,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     branch_blocked_by_job = _active_job_blocks_ideation(raw_jobs, objective, branch, last)
     dag_handoff_override = bool(active_job_running and _dag_handoff_override(last, raw_jobs, pending_receipts))
 
+    commitment = _load_or_init_commitment(fields, strategy, last, raw_jobs, smod)
+
     active_bp = None
     bp_override = False
     if os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
-        active_bp, bp_override = _active_blueprint_for_dispatch(last, origin, objective)
+        active_bp, bp_override = _active_blueprint_for_dispatch(
+            last, origin, objective, raw_jobs=raw_jobs, has_pending_receipts=has_pending_receipts,
+        )
         if active_bp is not None and bp_override and not fixed_protocol_task:
             objective = active_bp['derived_next_task']
+            if active_bp.get('status') == 'implementing' and active_bp.get('bound_artifacts'):
+                objective = '%s [Resuming implementing blueprint; artifacts=%s]' % (
+                    objective[:560], ','.join(str(x) for x in active_bp['bound_artifacts'][:4]),
+                )
             origin = 'active-blueprint:' + str(active_bp.get('turn_id') or '')
             kind = active_bp.get('derived_kind') or 'experiment'
 
@@ -1764,6 +2240,25 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 strategy = smod.analyze(Path('.'))
             except Exception:
                 pass
+
+    supervisor_verdict = _run_supervisor_if_needed(
+        td, engine, objective, branch, kind, phase, fields, strategy, jobs,
+        pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter,
+    )
+    if supervisor_verdict is not None:
+        commitment = _load_or_init_commitment(fields, strategy, last, raw_jobs, smod)
+        if not fixed_protocol_task and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
+            if supervisor_verdict.get('action') in ('REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT') and supervisor_verdict.get('next_action'):
+                objective = 'SUPERVISOR_DIRECTIVE (%s): %s' % (
+                    supervisor_verdict['action'], str(supervisor_verdict['next_action'])[:600],
+                )
+                origin = 'runtime-supervisor:' + supervisor_verdict['action']
+                active_bp = load(ACTIVE_BLUEPRINT, active_bp)
+            elif supervisor_verdict.get('action') == 'REQUEST_AUTHORIZATION':
+                objective = 'SUPERVISOR_AUTHORIZATION_REQUIRED: %s' % (
+                    str(supervisor_verdict.get('authorization_gap') or supervisor_verdict.get('next_action') or 'Resolve blocking constraint with user')[:600],
+                )
+                origin = 'runtime-supervisor:REQUEST_AUTHORIZATION'
     strategy_mode = str((strategy or {}).get('macro_review_mode') or 'advisory').lower()
     plateau_ready = bool(
         strategy
@@ -2010,6 +2505,31 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'result_path': str(td / 'work-result.json')}
     if pending_receipts:
         task['delivered_receipts'] = pending_receipts
+    if isinstance(commitment, dict) and (
+        commitment.get('persisted')
+        or commitment.get('blocking_constraint')
+        or commitment.get('missing_answer')
+        or commitment.get('bound_run_ids')
+    ):
+        task['open_commitment'] = {
+            'state_version': int(commitment.get('state_version') or 0),
+            'goal': commitment.get('goal') or '',
+            'active_question': commitment.get('active_question') or '',
+            'last_evidence_change': commitment.get('last_evidence_change') or '',
+            'missing_answer': commitment.get('missing_answer') or '',
+            'blocking_constraint': commitment.get('blocking_constraint'),
+            'next_action': commitment.get('next_action') or '',
+            'turns_without_decision_change': int(commitment.get('turns_without_decision_change') or 0),
+            'bound_run_ids': commitment.get('bound_run_ids') or [],
+        }
+    if isinstance(supervisor_verdict, dict):
+        task['supervisor_verdict'] = {
+            'decision_id': supervisor_verdict.get('decision_id'),
+            'action': supervisor_verdict.get('action'),
+            'state_version': supervisor_verdict.get('applied_state_version'),
+            'next_action': supervisor_verdict.get('next_action'),
+            'reused_cached': bool(supervisor_verdict.get('reused_cached')),
+        }
     mv_work = None
     if isinstance(strategy, dict) and smod is not None and hasattr(smod, 'assess_proposal_marginal_value'):
         try:
@@ -2101,6 +2621,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'prefetched_literature_count': len((prefetched_lit or {}).get('paper_cards') or []) + len((prefetched_lit or {}).get('entries') or []),
             'blueprint_in_context': Path(ACTIVE_BLUEPRINT).is_file(),
             'blueprint_dispatched_turn_id': (active_bp.get('turn_id') if (isinstance(active_bp, dict) and not ideation_checkpoint_triggered) else None),
+            'supervisor_invoked': bool(isinstance(supervisor_verdict, dict)),
+            'supervisor_reused_cached': bool(isinstance(supervisor_verdict, dict) and supervisor_verdict.get('reused_cached')),
+            'supervisor_action': supervisor_verdict.get('action') if isinstance(supervisor_verdict, dict) else None,
+            'supervisor_event_fingerprint': supervisor_verdict.get('event_fingerprint') if isinstance(supervisor_verdict, dict) else None,
+            'supervisor_state_version': int(commitment.get('state_version') or 0) if isinstance(commitment, dict) else 0,
+            'supervisor_blueprint_turn_id': (supervisor_verdict.get('applied_blueprint_turn_id') if isinstance(supervisor_verdict, dict) else (active_bp.get('turn_id') if (isinstance(active_bp, dict) and active_bp.get('supervisor_decision_id')) else None)),
             'idea_decision_path': str(td / 'idea-decision.json'),
             'sandbox_graduation_triggered': sandbox_graduation_triggered,
             'sandbox_gate_toy_count': max(
@@ -2160,17 +2686,77 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     ]
     if isinstance(active_bp, dict) and not ideation_checkpoint_triggered and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
         parts.append(
-            'ACTIVE VERIFIED BLUEPRINT HANDOFF (from accepted ideation turn %s; execute instead of reverting to stale sweeps unless new user guidance/receipts supersede it):\n%s' % (
+            'ACTIVE VERIFIED BLUEPRINT HANDOFF (from accepted ideation turn %s; status=%s; execute instead of reverting to stale sweeps unless new user guidance/receipts supersede it):\n%s' % (
                 active_bp.get('turn_id', '?'),
+                active_bp.get('status', '?'),
                 json.dumps({
+                    'status': active_bp.get('status'),
                     'decision': active_bp.get('decision'),
                     'family_id': active_bp.get('family_id'),
                     'derived_next_task': active_bp.get('derived_next_task'),
+                    'bound_run_ids': active_bp.get('bound_run_ids') or [],
+                    'bound_artifacts': active_bp.get('bound_artifacts') or [],
                     'selected_candidate': active_bp.get('selected_candidate'),
                     'paper_matrix': active_bp.get('paper_matrix'),
                 }, ensure_ascii=False, indent=2)[:2400],
             )
         )
+    if isinstance(commitment, dict) and (
+        commitment.get('persisted')
+        or commitment.get('blocking_constraint')
+        or commitment.get('missing_answer')
+    ):
+        blk_c = commitment.get('blocking_constraint') if isinstance(commitment.get('blocking_constraint'), dict) else {}
+        c_summary = {
+            'state_version': int(commitment.get('state_version') or 0),
+            'goal': commitment.get('goal') or '',
+            'active_question': commitment.get('active_question') or '',
+            'last_evidence_change': commitment.get('last_evidence_change') or '(none yet)',
+            'missing_answer': commitment.get('missing_answer') or '(none)',
+            'blocking_constraint': {
+                'id': blk_c.get('id'),
+                'kind': blk_c.get('kind'),
+                'authority': blk_c.get('authority'),
+                'statement': blk_c.get('statement'),
+                'revisable_in_exploration': bool(blk_c.get('revisable_in_exploration')),
+            } if blk_c else None,
+            'next_action': commitment.get('next_action') or '',
+            'turns_without_decision_change': int(commitment.get('turns_without_decision_change') or 0),
+            'bound_run_ids': commitment.get('bound_run_ids') or [],
+        }
+        c_lines = ['OPEN RESEARCH COMMITMENT & CONSTRAINT CONTEXT:\n' + json.dumps(c_summary, ensure_ascii=False, indent=2)]
+        if blk_c and blk_c.get('revisable_in_exploration'):
+            c_lines.append(
+                '- CONSTRAINT GOVERNANCE NOTE: The active blocker has authority=%s (NOT user_explicit/safety_boundary). '
+                'Per constraint-governance.md, record any scope caveat in provenance and proceed with authorized execution instead of blocking on unrequested manual review.' % (
+                    blk_c.get('authority'),
+                )
+            )
+        elif blk_c and blk_c.get('protected'):
+            c_lines.append(
+                '- PROTECTED CONSTRAINT ACTIVE (kind=%s, authority=%s): strictly honor this boundary; do not bypass it without explicit user authorization.' % (
+                    blk_c.get('kind'), blk_c.get('authority'),
+                )
+            )
+        parts.append('\n'.join(c_lines))
+    if isinstance(supervisor_verdict, dict):
+        sv_lines = [
+            'EVENT-DRIVEN SUPERVISOR DIRECTIVE (version=%s, cached=%s, triggers=%s): action=%s' % (
+                supervisor_verdict.get('applied_state_version', '?'),
+                bool(supervisor_verdict.get('reused_cached')),
+                ','.join(supervisor_verdict.get('triggers') or []),
+                supervisor_verdict.get('action', '?'),
+            ),
+        ]
+        if supervisor_verdict.get('next_action'):
+            sv_lines.append('- ASSIGNED NEXT ACTION: ' + str(supervisor_verdict['next_action']))
+        if supervisor_verdict.get('expected_deliverable'):
+            sv_lines.append('- EXPECTED DELIVERABLE: ' + str(supervisor_verdict['expected_deliverable']))
+        if supervisor_verdict.get('authorization_gap'):
+            sv_lines.append('- AUTHORIZATION GAP: ' + str(supervisor_verdict['authorization_gap']))
+        if supervisor_verdict.get('rationale'):
+            sv_lines.append('- RATIONALE: ' + str(supervisor_verdict['rationale']))
+        parts.append('\n'.join(sv_lines))
     if has_pending_receipts:
         parts.append('DELIVERED JOB RECEIPTS: First harvest the measured outcomes with their conditions. '
                      'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
@@ -2603,6 +3189,359 @@ def existing_order(record, context=False):
     return {'started_epoch': stamp, 'basis': 'legacy-result.recorded_utc', 'turn_id': tid or ''} if stamp else None
 
 
+def _has_matching_new_experiment(bp_cur, bound_run_ids, smod):
+    if smod is None or not hasattr(smod, 'load_experiments'):
+        return False
+    try:
+        exps = smod.load_experiments(Path('.'))
+    except Exception:
+        return False
+    base_cnt = int(bp_cur.get('exp_count_at_creation') or 0)
+    fam_low = str(bp_cur.get('family_id') or '').strip().lower()
+    bound_set = set(str(x) for x in (bound_run_ids or ()) if x)
+    non_done_states = ('crash', 'timeout', 'failed', 'error', 'pending', 'running', 'queued', 'dispatched', 'no-op', 'blocked')
+    for idx, rec in enumerate(exps):
+        if not isinstance(rec, dict):
+            continue
+        eid = str(rec.get('exp_id') or rec.get('run_id') or '').strip()
+        rfam = str(rec.get('family_id') or '').strip().lower()
+        st_s = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'status', 'verdict')).lower()
+        if any(ns in st_s for ns in non_done_states):
+            continue
+        if eid and eid in bound_set:
+            return True
+        if idx >= base_cnt and (not fam_low or not rfam or rfam == fam_low):
+            return True
+    return False
+
+
+def _settle_active_blueprint(td, plan, result, smod):
+    bp_cur = load(ACTIVE_BLUEPRINT, None)
+    if not isinstance(bp_cur, dict):
+        return
+    if bp_cur.get('status') not in ACTIVE_BLUEPRINT_OPEN_STATUSES:
+        return
+    bp_tid = plan.get('blueprint_dispatched_turn_id')
+    sup_bp_tid = plan.get('supervisor_blueprint_turn_id')
+    if bp_cur.get('turn_id') not in (bp_tid, sup_bp_tid) and bp_cur.get('status') != 'running_job':
+        return
+
+    bp_new = dict(bp_cur)
+    progress = load(td / 'progress.json', {}) or {}
+    has_progress_file = (td / 'progress.json').is_file()
+    non_rt_artifacts = _non_runtime_artifacts(result, progress)
+    merged_artifacts = list(bp_new.get('bound_artifacts') or [])
+    for a in non_rt_artifacts:
+        if a not in merged_artifacts:
+            merged_artifacts.append(a)
+    bp_new['bound_artifacts'] = merged_artifacts[:24]
+
+    raw_jobs = _raw_jobs_list()
+    active_ids, succeeded_ids, failed_ids, _ = _collect_job_run_states(raw_jobs)
+    bound_ids = [str(x) for x in (bp_new.get('bound_run_ids') or []) if x]
+    fam_low = str(bp_new.get('family_id') or '').strip().lower()
+    for j in raw_jobs:
+        jid = str(j.get('run_id') or j.get('job_id') or j.get('name') or '').strip()
+        if not jid or jid in bound_ids:
+            continue
+        jb = str(j.get('family_id') or j.get('branch') or j.get('method_branch') or '').strip().lower()
+        if jid in active_ids or (fam_low and jb == fam_low):
+            bound_ids.append(jid)
+    bp_new['bound_run_ids'] = bound_ids
+
+    res_status = str(result.get('status') or 'unknown')
+    is_fallback = (result.get('source') == 'runtime-compatible-fallback')
+    metrics = result.get('metrics')
+    has_metrics = bool(metrics)
+    lim_txt = ' '.join(str(x) for x in (result.get('limitations') or ()))
+    blob_txt = str(result.get('summary') or '') + ' ' + lim_txt
+    blocked_wording = bool(_UNRESOLVED_BLOCKER_RE.search(blob_txt))
+    derived_kind = str(bp_new.get('derived_kind') or 'experiment')
+    exp_logged = _has_matching_new_experiment(bp_new, bound_ids, smod)
+    active_bound = [rid for rid in bound_ids if rid in active_ids]
+    succeeded_bound = [rid for rid in bound_ids if rid in succeeded_ids]
+    failed_bound = [rid for rid in bound_ids if rid in failed_ids]
+
+    bp_new['last_turn_status'] = res_status
+    bp_new['updated_utc'] = now()
+
+    if exp_logged or (succeeded_bound and not active_bound and not failed_bound):
+        bp_new['status'] = 'executed'
+        bp_new['deliverable_verified'] = True
+        bp_new['completion_basis'] = 'experiment_logged' if exp_logged else 'bound_job_succeeded'
+        bp_new['executed_by_turn'] = td.name
+        bp_new['executed_utc'] = now()
+    elif active_bound or (active_ids and bp_new.get('status') != 'pending_execution' and res_status == 'waiting'):
+        if not active_bound and active_ids:
+            for rid in sorted(active_ids):
+                if rid not in bound_ids:
+                    bound_ids.append(rid)
+            bp_new['bound_run_ids'] = bound_ids
+        bp_new['status'] = 'running_job'
+        bp_new['deliverable_verified'] = False
+        bp_new['completion_basis'] = 'active_job_in_flight'
+    elif bp_cur.get('status') == 'running_job' and failed_bound and not active_bound:
+        bp_new['status'] = 'implementing'
+        bp_new['last_job_outcome'] = 'failed'
+        bp_new['deliverable_verified'] = False
+        bp_new['completion_basis'] = 'bound_job_failed_needs_retry'
+    elif is_fallback or res_status != 'completed':
+        bp_new['dispatch_attempts'] = int(bp_new.get('dispatch_attempts') or 0) + 1
+        if non_rt_artifacts:
+            bp_new['status'] = 'implementing'
+            iturns = list(bp_new.get('implementation_turns') or [])
+            if td.name not in iturns:
+                iturns.append(td.name)
+            bp_new['implementation_turns'] = iturns
+            bp_new['completion_basis'] = 'partial_implementation_artifacts'
+        elif res_status == 'waiting' and bp_new.get('status') != 'implementing':
+            bp_new['status'] = 'blocked_waiting'
+            bp_new['completion_basis'] = 'waiting_without_deliverable'
+    else:
+        if derived_kind in ('analysis', 'paper_matrix'):
+            if blocked_wording and not non_rt_artifacts and not has_metrics:
+                bp_new['status'] = 'blocked_waiting'
+                bp_new['completion_basis'] = 'analysis_blocked_without_deliverable'
+            else:
+                bp_new['status'] = 'executed'
+                bp_new['deliverable_verified'] = bool(non_rt_artifacts or has_metrics)
+                bp_new['completion_basis'] = 'analysis_or_cpu_deliverable'
+                bp_new['executed_by_turn'] = td.name
+                bp_new['executed_utc'] = now()
+        else:
+            if blocked_wording and not has_metrics:
+                bp_new['status'] = 'implementing' if non_rt_artifacts else 'pending_execution'
+                bp_new['completion_basis'] = 'reported_blocked_unexecuted'
+            elif has_metrics:
+                bp_new['status'] = 'executed'
+                bp_new['deliverable_verified'] = True
+                bp_new['completion_basis'] = 'metrics_observed'
+                bp_new['executed_by_turn'] = td.name
+                bp_new['executed_utc'] = now()
+            elif has_progress_file and non_rt_artifacts:
+                bp_new['status'] = 'implementing'
+                bp_new['deliverable_verified'] = False
+                iturns = list(bp_new.get('implementation_turns') or [])
+                if td.name not in iturns:
+                    iturns.append(td.name)
+                bp_new['implementation_turns'] = iturns
+                bp_new['completion_basis'] = 'code_only_awaiting_run'
+            else:
+                bp_new['status'] = 'executed'
+                bp_new['deliverable_verified'] = False
+                bp_new['completion_basis'] = 'explicit_completed_report'
+                bp_new['executed_by_turn'] = td.name
+                bp_new['executed_utc'] = now()
+
+    atomic(ACTIVE_BLUEPRINT, bp_new)
+
+
+def _update_commitment_state(td, plan, result, runtime, smod):
+    """Persist structured cross-turn open commitment, blocker stagnation, and supervisor compliance."""
+    fields = state_fields()
+    prev = load(COMMITMENT_STATE, {})
+    prev = dict(prev) if isinstance(prev, dict) else {}
+    progress = load(td / 'progress.json', {}) or {}
+    non_rt_artifacts = _non_runtime_artifacts(result, progress)
+    res_status = str(result.get('status') or 'unknown')
+    metrics = result.get('metrics')
+    has_metrics = bool(metrics)
+    raw_jobs = _raw_jobs_list()
+    active_ids, succeeded_ids, _, _ = _collect_job_run_states(raw_jobs)
+
+    is_work_turn = not (
+        res_status == 'waiting'
+        and not non_rt_artifacts
+        and not has_metrics
+        and (runtime.get('next_action') == 'waiting_jobs' or bool(active_ids))
+    )
+
+    rc_data = {}
+    if smod is not None and hasattr(smod, 'parse_research_constraints'):
+        try:
+            rc_data = smod.parse_research_constraints(Path('.'))
+        except Exception:
+            rc_data = {}
+    active_blockers = rc_data.get('active_blockers') or []
+
+    lim_list = result.get('limitations') if isinstance(result.get('limitations'), list) else [result.get('limitations')]
+    lim_txt = '; '.join(str(x) for x in lim_list if x)
+    if lim_txt.strip() == 'No explicit structured research result; metrics remain unknown.':
+        lim_txt = ''
+    sum_txt = str(result.get('summary') or '')
+    blocker_stmt = ''
+    matched_blk = None
+    if active_blockers:
+        matched_blk = dict(active_blockers[0])
+        blocker_stmt = str(matched_blk.get('statement') or '')
+    elif lim_txt and _UNRESOLVED_BLOCKER_RE.search(lim_txt):
+        blocker_stmt = lim_txt
+    elif _UNRESOLVED_BLOCKER_RE.search(sum_txt):
+        blocker_stmt = sum_txt[:260]
+    elif first(fields, ['prep.ready_blocker', 'runtime_wait.reason', 'waiting_reason']):
+        blocker_stmt = str(first(fields, ['prep.ready_blocker', 'runtime_wait.reason', 'waiting_reason']) or '')
+
+    if blocker_stmt and matched_blk is None and smod is not None and hasattr(smod, '_normalize_constraint_record'):
+        matched_blk = smod._normalize_constraint_record(
+            {'id': 'turn_blocker', 'statement': blocker_stmt},
+            stage=str(rc_data.get('stage') or 'exploration'),
+        )
+    blocker_fp = str((matched_blk or {}).get('fingerprint') or _blocker_fp_text(smod, blocker_stmt))
+
+    nxt_d = result.get('next_task') if isinstance(result.get('next_task'), dict) else {}
+    proposed_next = str(nxt_d.get('objective') or first(fields, ['prep.next_min_probe', 'next_action']) or '').strip()
+    active_bp = load(ACTIVE_BLUEPRINT, None)
+    if isinstance(active_bp, dict) and active_bp.get('status') in ACTIVE_BLUEPRINT_OPEN_STATUSES:
+        active_question = str(active_bp.get('derived_next_task') or '')[:240]
+        if not proposed_next:
+            proposed_next = str(active_bp.get('derived_next_task') or '')
+    else:
+        active_question = str(proposed_next or sum_txt)[:240]
+
+    exp_cnt = 0
+    last_exp_sig = ''
+    if smod is not None and hasattr(smod, 'load_experiments'):
+        try:
+            exps = smod.load_experiments(Path('.'))
+            exp_cnt = len(exps)
+            if exps:
+                le = exps[-1]
+                last_exp_sig = '%s:%s:%s' % (le.get('exp_id', ''), le.get('outcome', ''), le.get('metric', le.get('metrics', '')))
+        except Exception:
+            pass
+    job_hist_lines = 0
+    jh = Path('.lemvo-jobs-history.jsonl')
+    if jh.is_file():
+        try:
+            job_hist_lines = sum(1 for ln in jh.read_text(encoding='utf-8', errors='replace').splitlines() if ln.strip())
+        except OSError:
+            pass
+
+    prev_exp_cnt = int(prev.get('last_exp_count') or 0)
+    prev_job_hist = int(prev.get('last_job_hist_count') or 0)
+    prev_bound = set(str(x) for x in (prev.get('bound_run_ids') or []) if x)
+    cur_bound = sorted(prev_bound | set(str(x) for x in active_ids) | set(str(x) for x in succeeded_ids))
+    new_job_launched = bool(set(cur_bound) - prev_bound) and is_work_turn and (not blocker_fp)
+    new_outcome_evidence = (job_hist_lines > prev_job_hist) or (exp_cnt > prev_exp_cnt)
+
+    action_fp = _blocker_fp_text(smod, proposed_next)
+    question_fp = _blocker_fp_text(smod, active_question)
+    prev_blocker_fp = str(prev.get('last_blocker_fp') or '')
+    prev_action_fp = str(prev.get('action_fingerprint') or '')
+    prev_question_fp = str(prev.get('question_fingerprint') or '')
+
+    unblocked_substantive_progress = bool(
+        res_status == 'completed'
+        and not blocker_fp
+        and (
+            has_metrics
+            or new_job_launched
+            or new_outcome_evidence
+            or (non_rt_artifacts and (action_fp != prev_action_fp or question_fp != prev_question_fp or bool(prev_blocker_fp)))
+        )
+    )
+    blocker_cleared = bool(prev_blocker_fp and not blocker_fp and res_status == 'completed')
+    decision_or_evidence_changed = bool(new_job_launched or new_outcome_evidence or has_metrics or blocker_cleared or unblocked_substantive_progress)
+
+    prev_no_dec = int(prev.get('turns_without_decision_change') or 0)
+    prev_act_streak = int(prev.get('repeated_action_streak') or 0)
+    if decision_or_evidence_changed:
+        turns_no_dec = 0
+        act_streak = 0
+        last_ev_change = '%s: %s' % (td.name, (sum_txt or proposed_next or 'evidence updated')[:180])
+        ev_digest = hashlib.sha256(
+            ('%s|%d|%d|%s|%s|%s' % (td.name, exp_cnt, job_hist_lines, last_exp_sig, json.dumps(metrics, sort_keys=True, ensure_ascii=False), question_fp)).encode('utf-8')
+        ).hexdigest()[:16]
+    else:
+        last_ev_change = str(prev.get('last_evidence_change') or '')
+        ev_digest = str(prev.get('last_evidence_digest') or hashlib.sha256(b'init').hexdigest()[:16])
+        if is_work_turn and (
+            (blocker_fp and (blocker_fp == prev_blocker_fp or not prev_blocker_fp))
+            or (action_fp and action_fp == prev_action_fp)
+        ):
+            turns_no_dec = prev_no_dec + 1
+        elif is_work_turn and blocker_fp:
+            turns_no_dec = 1
+        else:
+            turns_no_dec = prev_no_dec
+        if is_work_turn and action_fp and action_fp == prev_action_fp:
+            act_streak = prev_act_streak + 1
+        elif is_work_turn and action_fp:
+            act_streak = 1
+        else:
+            act_streak = prev_act_streak
+
+    prev_ver = int(prev.get('state_version') or 0)
+    new_ver = prev_ver + 1
+    active_dir = prev.get('active_directive') if isinstance(prev.get('active_directive'), dict) else None
+    next_active_dir = None
+    effective_next_action = proposed_next
+    if active_dir is not None and active_dir.get('compliance_status') == 'pending':
+        target_bfp = str(active_dir.get('target_blocker_fp') or '')
+        complied = bool(
+            decision_or_evidence_changed
+            or (target_bfp and blocker_fp != target_bfp and res_status == 'completed')
+            or (active_dir.get('action') == 'REQUEST_AUTHORIZATION' and res_status == 'waiting')
+        )
+        if complied:
+            next_active_dir = None
+        elif blocker_fp and target_bfp and blocker_fp == target_bfp and is_work_turn:
+            d_copy = dict(active_dir)
+            d_copy['compliance_status'] = 'non_compliant_same_blocker'
+            d_copy['non_compliant_turn_id'] = td.name
+            next_active_dir = d_copy
+            if active_dir.get('expected_next_action'):
+                effective_next_action = str(active_dir['expected_next_action'])
+                action_fp = _blocker_fp_text(smod, effective_next_action)
+        else:
+            next_active_dir = dict(active_dir)
+            if active_dir.get('expected_next_action') and not proposed_next:
+                effective_next_action = str(active_dir['expected_next_action'])
+                action_fp = _blocker_fp_text(smod, effective_next_action)
+
+    if isinstance(prev.get('blocking_constraint'), dict) and prev['blocking_constraint'].get('status') == 'revised_exploratory':
+        if matched_blk and matched_blk.get('fingerprint') == prev['blocking_constraint'].get('fingerprint'):
+            matched_blk = dict(matched_blk)
+            matched_blk['status'] = 'revised_exploratory'
+
+    hist_tail = list(prev.get('history_tail') or [])
+    hist_tail.append({
+        'turn_id': td.name,
+        'status': res_status,
+        'blocker_fp': blocker_fp,
+        'action_fp': action_fp,
+        'evidence_changed': decision_or_evidence_changed,
+        'is_work_turn': is_work_turn,
+    })
+
+    doc = {
+        'schema': 'lemvo-commitment-state',
+        'schema_version': VERSION,
+        'state_version': new_ver,
+        'goal': _read_project_goal(fields),
+        'active_question': active_question,
+        'last_evidence_change': last_ev_change,
+        'last_evidence_digest': ev_digest,
+        'missing_answer': blocker_stmt[:260],
+        'blocking_constraint': matched_blk,
+        'last_blocker_fp': blocker_fp,
+        'next_action': effective_next_action[:360],
+        'action_fingerprint': action_fp,
+        'question_fingerprint': question_fp,
+        'turns_without_decision_change': turns_no_dec,
+        'repeated_action_streak': act_streak,
+        'work_turns_total': int(prev.get('work_turns_total') or 0) + (1 if is_work_turn else 0),
+        'last_exp_count': exp_cnt,
+        'last_job_hist_count': job_hist_lines,
+        'bound_run_ids': cur_bound[:24],
+        'active_directive': next_active_dir,
+        'history_tail': hist_tail[-6:],
+        'updated_utc': now(),
+    }
+    atomic(COMMITMENT_STATE, doc)
+    return doc
+
+
 def settle(td, rc=0, session_file='.autoloop-session-id'):
     td = Path(td)
     runtime = load(td/'result.json', {}) or {}
@@ -2718,7 +3657,9 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                             paper_matrix_digest=(plan.get('paper_matrix_pass_digest') if plan.get('paper_matrix_triggered') else None),
                         )
                         norm = gate_res.get('normalized')
-                        bp_doc = _blueprint_payload(td.name, gate_res.get('decision'), norm)
+                        cur_com = load(COMMITMENT_STATE, {}) or {}
+                        cur_sv = int(cur_com.get('state_version') or 1) if isinstance(cur_com, dict) else 1
+                        bp_doc = _blueprint_payload(td.name, gate_res.get('decision'), norm, smod=smod, state_version=cur_sv)
                         if bp_doc is not None:
                             atomic(ACTIVE_BLUEPRINT, bp_doc)
                     else:
@@ -2733,15 +3674,7 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                 except Exception:
                     pass
         else:
-            bp_tid = plan.get('blueprint_dispatched_turn_id')
-            if bp_tid:
-                bp_cur = load(ACTIVE_BLUEPRINT, None)
-                if isinstance(bp_cur, dict) and bp_cur.get('turn_id') == bp_tid and bp_cur.get('status') == 'pending_execution':
-                    bp_cur = dict(bp_cur)
-                    bp_cur['status'] = 'executed'
-                    bp_cur['executed_by_turn'] = td.name
-                    bp_cur['executed_utc'] = now()
-                    atomic(ACTIVE_BLUEPRINT, bp_cur)
+            _settle_active_blueprint(td, plan, result, smod)
             if plan.get('macro_review_triggered') or plan.get('macro_review_advisory'):
                 if smod is not None:
                     try:
@@ -2759,6 +3692,10 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                         )
                     except Exception:
                         pass
+        try:
+            _update_commitment_state(td, plan, result, runtime, smod)
+        except Exception:
+            pass
     return result
 
 

@@ -12,8 +12,10 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -27,6 +29,81 @@ TICKS_PER_SECOND = os.sysconf('SC_CLK_TCK')
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as _lc
+_SUPPORT_MOD_CACHE = {}
+
+
+def _load_runtime_support():
+    try:
+        return _lc.load_sibling(__file__, 'runtime-support.py', _SUPPORT_MOD_CACHE)
+    except OSError:
+        return None
+
+
+def _watchdog_cfg():
+    sup = _load_runtime_support()
+    if sup is not None and hasattr(sup, 'watchdog_config'):
+        try:
+            return sup.watchdog_config()
+        except Exception:
+            pass
+    defaults = {'SOFT_IDLE_SEC': 1800.0, 'HARD_IDLE_SEC': 3600.0,
+                'MAX_SEC': 0.0, 'POLL_SEC': 5.0, 'TERM_GRACE_SEC': 15.0}
+    values = {}
+    for k, d in defaults.items():
+        try:
+            v = float(os.environ.get('LEMVO_TURN_' + k, d))
+            values[k] = v if (math.isfinite(v) and v >= 0 and not (k == 'POLL_SEC' and v == 0)) else d
+        except (ValueError, TypeError):
+            values[k] = d
+    return values
+
+
+def _attached_jobs_for_cli(root, engine_pid):
+    """Align with runtime-support.attached_jobs: protect registered live jobs descended from engine_pid."""
+    if not engine_pid:
+        return []
+    engine_pid = int(engine_pid)
+    protected = []
+    seen_ids = set()
+    for rel in ('.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
+        p = root / rel
+        if not p.is_file():
+            continue
+        jobs = read(p, None)
+        if not isinstance(jobs, list):
+            protected.append('unreadable-job-registry')
+            continue
+        for job in jobs:
+            if not isinstance(job, dict):
+                protected.append('invalid-job-registry')
+                continue
+            try:
+                pid = int(job.get('pid') or 0)
+            except (ValueError, TypeError):
+                continue
+            if pid <= 0:
+                continue
+            ident = identity(pid)
+            if not ident or ident['uid'] != os.getuid():
+                continue
+            exp_start = job.get('pid_start') if job.get('pid_start') is not None else job.get('start')
+            if exp_start and str(exp_start) != str(ident['start']):
+                continue
+            seen = set()
+            cur = pid
+            while cur > 1 and cur not in seen:
+                if cur == engine_pid:
+                    label = str(job.get('run_id') or job.get('job_id') or job.get('name') or pid)
+                    if label not in seen_ids:
+                        seen_ids.add(label)
+                        protected.append(label)
+                    break
+                seen.add(cur)
+                try:
+                    cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    break
+    return protected
 
 def read(path, default=None):
     res = _lc.load_json(path, None)
@@ -203,6 +280,89 @@ class Owner:
         self.useful = False
         self.last_result = {}
         self.fingerprint_before = self.science_fingerprint()
+        self._reset_cli_watchdog()
+
+    def _reset_cli_watchdog(self):
+        now_m = time.monotonic()
+        self.cli_started_mono = now_m
+        self.cli_last_output_mono = now_m
+        self.cli_stdout_size = 0
+        self.cli_stderr_size = 0
+        self.cli_idle_warned = False
+        self.cli_protected_logged = False
+        self.cli_term_sent_mono = None
+        self.cli_timeout_reason = None
+
+    def _check_cli_watchdog(self):
+        cfg = _watchdog_cfg()
+        now_m = time.monotonic()
+        if isinstance(self.cli, dict):
+            stdout_p = Path(self.cli.get('stdout') or (self.root / 'native-stdout.jsonl'))
+        else:
+            stdout_p = self.root / 'native-stdout.jsonl'
+        stderr_p = self.root / 'execution-stderr.log'
+        for attr, p in (('cli_stdout_size', stdout_p), ('cli_stderr_size', stderr_p)):
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                sz = 0
+            if sz > getattr(self, attr, 0):
+                self.cli_last_output_mono = now_m
+            setattr(self, attr, sz)
+
+        idle = now_m - self.cli_last_output_mono
+        elapsed = now_m - self.cli_started_mono
+        pid = int(self.cli.get('pid') or 0) if isinstance(self.cli, dict) else 0
+        start_s = str(self.cli.get('start') or '') if isinstance(self.cli, dict) else ''
+
+        lease = read(self.root / '.lemvo-turn-lease.json', {})
+        try:
+            leased = bool(
+                isinstance(lease, dict)
+                and int(lease.get('engine_pid') or 0) == pid
+                and str(lease.get('engine_start') or '') == start_s
+                and float(lease.get('until_epoch') or 0) > time.time()
+            )
+        except (ValueError, TypeError):
+            leased = False
+
+        hard = bool(
+            (cfg['HARD_IDLE_SEC'] and idle >= cfg['HARD_IDLE_SEC'])
+            or (cfg['MAX_SEC'] and elapsed >= cfg['MAX_SEC'])
+        )
+        if self.cli_term_sent_mono is not None:
+            if (now_m - self.cli_term_sent_mono) >= cfg['TERM_GRACE_SEC'] and pid > 0 and alive(self.cli):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            return 'terminating', round(idle, 3), round(elapsed, 3), cfg
+        if hard and not leased and pid > 0:
+            protected = _attached_jobs_for_cli(self.root, pid)
+            if protected:
+                if not self.cli_protected_logged:
+                    self.cli_protected_logged = True
+                    self.event('cli_timeout_protected_job', cli=self.cli, protected_jobs=protected,
+                               idle_sec=round(idle, 3), elapsed_sec=round(elapsed, 3))
+                return 'timeout-protected-job', round(idle, 3), round(elapsed, 3), cfg
+            reason = 'wall-timeout' if (cfg['MAX_SEC'] and elapsed >= cfg['MAX_SEC']) else 'idle-timeout'
+            self.cli_timeout_reason = reason
+            self.cli_term_sent_mono = now_m
+            if alive(self.cli):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            self.event('cli_watchdog_terminate', reason=reason, cli=self.cli,
+                       idle_sec=round(idle, 3), elapsed_sec=round(elapsed, 3))
+            return 'terminating', round(idle, 3), round(elapsed, 3), cfg
+        if cfg['SOFT_IDLE_SEC'] and idle >= cfg['SOFT_IDLE_SEC']:
+            if not self.cli_idle_warned:
+                self.cli_idle_warned = True
+                self.event('cli_idle_warning', cli=self.cli,
+                           idle_sec=round(idle, 3), elapsed_sec=round(elapsed, 3))
+            return 'idle-warning', round(idle, 3), round(elapsed, 3), cfg
+        return 'active', round(idle, 3), round(elapsed, 3), cfg
 
     def event(self, kind, **extra):
         append(self.runtime / 'owner_events.jsonl',
@@ -771,6 +931,8 @@ class Owner:
             self.useful = False
             self.event('cli_adopted', cli=self.cli, session_id=self.state.get('session_id'),
                        offset=self.state['offset'])
+            self._reset_cli_watchdog()
+            self.cli_stdout_size = int(self.state.get('offset') or 0)
             self.status('adopted_cli_running', cli=self.cli)
             return True
         self.state['session_id'] = (valid_session_id(self.state.get('session_id')) or
@@ -972,6 +1134,8 @@ class Owner:
         self.event('cli_spawned', reason=reason, cli=self.cli, session_id=sid,
                    terminal_signatures=[e['signature'] for e in events or []],
                    continuation_id=entry['continuation_id'], wake=wake)
+        self._reset_cli_watchdog()
+        self.cli_stdout_size = int(self.state.get('offset') or 0)
         self.status('cli_running', cli=self.cli)
 
     def quota(self, text):
@@ -1030,8 +1194,12 @@ class Owner:
                 if self.cli:
                     self.consume_stream()
                     if alive(self.cli) or (self.child is not None and self.child.poll() is None):
-                        self.status('cli_running', cli=self.cli)
-                        time.sleep(self.poll)
+                        wd_state, wd_idle, wd_elapsed, wd_cfg = self._check_cli_watchdog()
+                        steer_dir = self.root / '.lemvo-steer-queue'
+                        pend_steer = sum(1 for _ in steer_dir.glob('q-*.md')) if steer_dir.is_dir() else 0
+                        self.status('cli_running', cli=self.cli, watchdog_state=wd_state,
+                                    idle_sec=wd_idle, elapsed_sec=wd_elapsed, pending_steer=pend_steer)
+                        time.sleep(min(self.poll, wd_cfg['POLL_SEC']) if wd_cfg.get('POLL_SEC') else self.poll)
                         continue
                     self.consume_stream()
                     rc = self.child.poll() if self.child else None
@@ -1039,8 +1207,10 @@ class Owner:
                     self.event('cli_os_exit', cli=self.cli, returncode=rc,
                                result_subtype=result.get('subtype'),
                                result_error=result.get('is_error'),
+                               watchdog_timeout_reason=self.cli_timeout_reason,
                                result_usage_snapshot=result.get('usage'),
                                cumulative_model_usage_do_not_sum=result.get('modelUsage'))
+                    self._reset_cli_watchdog()
                     last = str(result.get('result', ''))
                     reset = self.quota(last)
                     changed = self.science_fingerprint() != self.fingerprint_before

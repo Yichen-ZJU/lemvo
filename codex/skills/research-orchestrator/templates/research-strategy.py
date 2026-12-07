@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-VERSION = '3.1.0'
+VERSION = '3.2.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -35,6 +35,8 @@ HYPOTHESIS_LEDGER_FILE = '.lemvo-hypothesis-ledger.json'
 PI_VERDICTS_FILE = '.lemvo-pi-verdicts.jsonl'
 EMPIRICAL_CARDS_FILE = '.lemvo-cards.jsonl'
 ACTIVE_BLUEPRINT_FILE = '.lemvo-active-blueprint.json'
+COMMITMENT_STATE_FILE = '.lemvo-commitment-state.json'
+SUPERVISOR_STATE_FILE = '.lemvo-supervisor-state.json'
 EXPERIMENTS_LOG = 'logs/experiments.jsonl'
 RESULTS_TSV = 'results.tsv'
 TAXONOMY_LOG = 'logs/failure-taxonomy.jsonl'
@@ -42,6 +44,17 @@ VALID_TIERS = ('T0', 'T1', 'T2', 'T3')
 VALID_REVIEW_MODES = ('advisory', 'gate')
 VALID_IC_MODES = ('auto', 'gate', 'advisory', 'off')
 VALID_PI_MODES = ('on_demand', 'off', 'always')
+VALID_SUPERVISOR_MODES = ('event_driven', 'off')
+VALID_CONSTRAINT_KINDS = (
+    'safety_boundary', 'approved_resource_cap', 'availability_snapshot',
+    'design_default', 'scientific_assumption', 'confirmation_lock',
+)
+VALID_CONSTRAINT_AUTHORITIES = (
+    'user_explicit', 'safety_inherent', 'approved_envelope',
+    'agent_proposed', 'inferred', 'needs_source',
+)
+PROTECTED_AUTHORITIES = frozenset(('user_explicit', 'safety_inherent', 'approved_envelope'))
+REVISABLE_AUTHORITIES = frozenset(('agent_proposed', 'inferred', 'needs_source'))
 DEFAULT_POLICY = {
     'enabled': True,
     'macro_review_threshold': 5,
@@ -66,6 +79,9 @@ DEFAULT_POLICY = {
     'tension_anomaly_enabled': True,
     'paper_matrix_enabled': True,
     'min_nontrivial_train_examples': 250,
+    'max_turns_without_decision_change': 3,
+    'supervisor_mode': 'event_driven',
+    'supervisor_periodic_work_turns': 0,
 }
 
 _NON_COMPLETED_STATES = (
@@ -341,6 +357,13 @@ def _normalize_pi_mode(val):
     return None
 
 
+def _normalize_supervisor_mode(val):
+    s = str(val or '').strip().lower()
+    if s in VALID_SUPERVISOR_MODES:
+        return s
+    return None
+
+
 def _task_md_hints(root):
     hints = {}
     for rel in ('TASK.md', 'task/TASK.md'):
@@ -488,6 +511,20 @@ def _state_strategy_hints(root):
                     hints[k] = _parse_bool(v)
                 except ValueError:
                     pass
+            elif k == 'max_turns_without_decision_change' and in_strategy:
+                try:
+                    hints[k] = max(1, int(v))
+                except ValueError:
+                    pass
+            elif k == 'supervisor_periodic_work_turns' and in_strategy:
+                try:
+                    hints[k] = max(0, int(v))
+                except ValueError:
+                    pass
+            elif k == 'supervisor_mode' and in_strategy:
+                sm = _normalize_supervisor_mode(v)
+                if sm:
+                    hints['supervisor_mode'] = sm
         if declared:
             hints['declared_metrics'] = declared
             hints.setdefault('primary_metric', declared[0])
@@ -516,6 +553,8 @@ def load_policy(root=Path('.')):
             ('max_consecutive_diagnostic_runs', 1), ('max_small_model_runs', 1),
             ('idea_cadence_logical_runs', 0), ('t1_window_size', 2), ('t1_lock_min_count', 2),
             ('min_nontrivial_train_examples', 50),
+            ('max_turns_without_decision_change', 1),
+            ('supervisor_periodic_work_turns', 0),
         ):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
@@ -523,6 +562,9 @@ def load_policy(root=Path('.')):
         pm_mode = _normalize_pi_mode(file_pol.get('pi_arbiter_mode'))
         if pm_mode:
             pol['pi_arbiter_mode'] = pm_mode
+        sv_mode = _normalize_supervisor_mode(file_pol.get('supervisor_mode'))
+        if sv_mode:
+            pol['supervisor_mode'] = sv_mode
         for bool_k in ('allow_synthetic_campaign', 'allow_small_model_campaign', 'tension_anomaly_enabled', 'paper_matrix_enabled'):
             if isinstance(file_pol.get(bool_k), bool):
                 pol[bool_k] = file_pol[bool_k]
@@ -623,6 +665,25 @@ def load_policy(root=Path('.')):
         tmb = _to_float(env_min_b)
         if tmb is not None and tmb > 0:
             pol['target_min_model_b'] = tmb
+    env_wt = os.environ.get('LEMVO_MAX_TURNS_WITHOUT_DECISION_CHANGE')
+    if env_wt is not None and env_wt.strip() != '':
+        try:
+            nwt = int(env_wt.strip())
+            if nwt >= 1:
+                pol['max_turns_without_decision_change'] = nwt
+        except ValueError:
+            pass
+    env_svm = _normalize_supervisor_mode(os.environ.get('LEMVO_SUPERVISOR_MODE'))
+    if env_svm:
+        pol['supervisor_mode'] = env_svm
+    env_svp = os.environ.get('LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS')
+    if env_svp is not None and env_svp.strip() != '':
+        try:
+            nsp = int(env_svp.strip())
+            if nsp >= 0:
+                pol['supervisor_periodic_work_turns'] = nsp
+        except ValueError:
+            pass
     pol['_explicit_direction'] = explicit_direction
     pol['_explicit_macro_review_mode'] = explicit_mr_mode
     pol['_explicit_idea_checkpoint_mode'] = explicit_ic_mode
@@ -3396,6 +3457,286 @@ def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val
     }
 
 
+_CONSTRAINT_SAFETY_RE = re.compile(
+    r'\b(?:secret|credential|api[-_ ]?key|token|password|private[-_ ]?data|data[-_ ]?leak|'
+    r'other[-_ ]?user|unauthorized[-_ ]?gpu|owned[-_ ]?by|safety[-_ ]?boundary)\b',
+    re.I,
+)
+_CONSTRAINT_AGENT_LOCK_RE = re.compile(
+    r'(?:answer[-_ ]?blind|human[-_ ]?review(?:er)?|independent[-_ ]?review(?:er)?|'
+    r'manual[-_ ]?(?:annotation|review|relabel|check)|self[-_ ]?imposed|'
+    r'metadata[-_ ]?audit|correspondence[-_ ]?(?:audit|check|verif)|'
+    r'until[-_ ]?metadata|re[-_ ]?audit|unresolved[-_ ]?human|pending[-_ ]?review)',
+    re.I,
+)
+_YAML_PLACEHOLDER_LOWERS = frozenset((
+    '', 'none', 'null', 'nil', 'n/a', 'na', 'unknown', 'unspecified', '-', '(none)', '[]', '{}',
+))
+
+
+def normalize_blocker_fingerprint(text):
+    """Hash canonical semantic core of a blocker/action, ignoring renamed files or family versions."""
+    s = str(text or '').strip().lower()
+    if not s or s in _YAML_PLACEHOLDER_LOWERS:
+        return ''
+    s = re.sub(r'[a-z0-9_./\\-]+\.(?:py|json|jsonl|md|csv|tsv|yaml|yml|log|sh|txt)\b', '<file>', s)
+    s = re.sub(r'\b(?:turns[/\\])?t\d{8}t\d{6}z[-a-z0-9_]*\b', '<turn>', s)
+    s = re.sub(r'\bturn[_-]?\d+\b', '<turn>', s)
+    s = re.sub(r'\b(?:family|fam|branch|script|audit|pass|round|v)[_-]?[0-9a-z]*\d+[0-9a-z_-]*\b', '<tag>', s)
+    s = re.sub(r'\b[0-9a-f]{7,}\b', '<hex>', s)
+    s = re.sub(r'\b\d+(?:\.\d+)?\b', '<num>', s)
+    s = re.sub(r'[^a-z0-9<>\u4e00-\u9fff]+', ' ', s)
+    core = ' '.join(s.split())
+    if not core:
+        return ''
+    return hashlib.sha256(core.encode('utf-8')).hexdigest()[:16]
+
+
+def _clean_yaml_scalar(val):
+    if val is None:
+        return ''
+    s = str(val).strip()
+    if not s:
+        return ''
+    if not (s.startswith('"') or s.startswith("'")):
+        # Strip inline comment when not quoted
+        if ' #' in s:
+            s = s.split(' #', 1)[0].strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    return s
+
+
+def _infer_constraint_kind_authority(statement, explicit_kind='', explicit_auth='', source_ref=''):
+    st = str(statement or '').strip()
+    k = str(explicit_kind or '').strip().lower()
+    a = str(explicit_auth or '').strip().lower()
+    sr = str(source_ref or '').strip().lower()
+    if k not in VALID_CONSTRAINT_KINDS:
+        if _CONSTRAINT_SAFETY_RE.search(st):
+            k = 'safety_boundary'
+        elif _CONSTRAINT_AGENT_LOCK_RE.search(st):
+            k = 'confirmation_lock'
+        else:
+            k = 'design_default'
+    if a not in VALID_CONSTRAINT_AUTHORITIES:
+        if k == 'safety_boundary' or _CONSTRAINT_SAFETY_RE.search(st):
+            a = 'safety_inherent'
+        elif any(tok in sr for tok in ('user', 'steer', 'charter', 'operator', 'task.md')):
+            a = 'user_explicit'
+        elif _CONSTRAINT_AGENT_LOCK_RE.search(st) and not sr:
+            a = 'agent_proposed'
+        else:
+            a = 'needs_source'
+    return k, a
+
+
+def _normalize_constraint_record(raw, stage='exploration', idx=0):
+    if isinstance(raw, str):
+        stmt = _clean_yaml_scalar(raw)
+        if not stmt or stmt.lower() in _YAML_PLACEHOLDER_LOWERS:
+            return None
+        d = {'statement': stmt}
+    elif isinstance(raw, dict):
+        d = dict(raw)
+        stmt = str(d.get('statement') or d.get('summary') or d.get('reason') or d.get('id') or '').strip()
+        if not stmt or stmt.lower() in _YAML_PLACEHOLDER_LOWERS:
+            return None
+    else:
+        return None
+    status = str(d.get('status') or 'active').strip().lower()
+    src_ref = str(d.get('source_ref') or '').strip()
+    kind, auth = _infer_constraint_kind_authority(
+        stmt, explicit_kind=d.get('kind', ''), explicit_auth=d.get('authority', ''), source_ref=src_ref,
+    )
+    cid = str(d.get('id') or ('c_%d' % idx)).strip()
+    scope = str(d.get('scope') or stage or 'exploration').strip()
+    protected = (auth in PROTECTED_AUTHORITIES) or (kind in ('safety_boundary', 'approved_resource_cap'))
+    revisable = (not protected) and (status not in ('resolved', 'retired', 'closed')) and (auth in ('agent_proposed', 'inferred'))
+    # Note: needs_source non-safety confirmation locks are not user-verified; mark needs_source_review=True
+    needs_source_review = (not protected) and (status not in ('resolved', 'retired', 'closed')) and (auth == 'needs_source')
+    return {
+        'id': cid,
+        'kind': kind,
+        'statement': stmt[:360],
+        'authority': auth,
+        'source_ref': src_ref[:160],
+        'scope': scope[:80],
+        'status': status,
+        'reconsider_when': str(d.get('reconsider_when') or '')[:200],
+        'fingerprint': normalize_blocker_fingerprint(stmt),
+        'protected': protected,
+        'revisable_in_exploration': bool(revisable),
+        'needs_source_review': bool(needs_source_review),
+    }
+
+
+def parse_research_constraints(root=Path('.')):
+    """Parse research_plan.constraints and runtime blockers from research-state.yaml (stdlib YAML subset)."""
+    root = Path(root)
+    p = root / 'research-state.yaml'
+    out = {
+        'stage': 'exploration',
+        'constraints': [],
+        'active_blockers': [],
+        'revisable_blockers': [],
+        'protected_blockers': [],
+    }
+    if not p.is_file():
+        return out
+    try:
+        lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return out
+
+    stage = 'exploration'
+    raw_items = []
+    implicit_blockers = []
+    in_plan = False
+    plan_indent = -1
+    in_constraints = False
+    con_indent = -1
+    cur_item = None
+    item_indent = -1
+    section_stack = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+
+        # Track section keys by indent for implicit blocker keys (prep.ready_blocker, waiting_reason, etc.)
+        if not stripped.startswith('-'):
+            while section_stack and section_stack[-1][0] >= indent:
+                section_stack.pop()
+
+        if in_constraints and indent <= con_indent and not stripped.startswith('-'):
+            if cur_item is not None:
+                raw_items.append(cur_item)
+                cur_item = None
+            in_constraints = False
+        if in_plan and indent <= plan_indent and not stripped.startswith('-'):
+            if cur_item is not None:
+                raw_items.append(cur_item)
+                cur_item = None
+            in_constraints = False
+            in_plan = False
+
+        if in_constraints:
+            if stripped.startswith('-'):
+                if cur_item is not None:
+                    raw_items.append(cur_item)
+                    cur_item = None
+                rest = stripped[1:].strip()
+                item_indent = indent
+                if not rest:
+                    cur_item = {}
+                elif rest.startswith('{') and rest.endswith('}'):
+                    try:
+                        parsed = json.loads(rest)
+                        if isinstance(parsed, dict):
+                            raw_items.append(parsed)
+                            continue
+                    except ValueError:
+                        pass
+                    raw_items.append(rest)
+                else:
+                    kv = re.match(r'^([A-Za-z_][\w-]*)\s*:\s*(.*)$', rest)
+                    if kv:
+                        cur_item = {kv.group(1): _clean_yaml_scalar(kv.group(2))}
+                    else:
+                        raw_items.append(_clean_yaml_scalar(rest))
+                continue
+            elif cur_item is not None and indent > item_indent:
+                kv = re.match(r'^([A-Za-z_][\w-]*)\s*:\s*(.*)$', stripped)
+                if kv:
+                    cur_item[kv.group(1)] = _clean_yaml_scalar(kv.group(2))
+                continue
+
+        m = re.match(r'^([A-Za-z_][\w-]*)\s*:\s*(.*)$', stripped)
+        if not m:
+            continue
+        key, rest = m.group(1), m.group(2).strip()
+        val = _clean_yaml_scalar(rest)
+        if indent == 0 and key == 'research_plan' and not val:
+            in_plan = True
+            plan_indent = indent
+            section_stack.append((indent, key))
+            continue
+        if in_plan and key == 'stage' and val:
+            stage = val.lower()
+            continue
+        if (in_plan or indent == 0) and key == 'constraints':
+            in_constraints = True
+            con_indent = indent
+            if rest.startswith('[') and rest.endswith(']'):
+                try:
+                    arr = json.loads(rest)
+                    if isinstance(arr, list):
+                        raw_items.extend(arr)
+                except ValueError:
+                    pass
+                in_constraints = False
+            continue
+
+        section_prefix = '.'.join(s[1] for s in section_stack)
+        full_key = (section_prefix + '.' + key) if section_prefix else key
+        if not val:
+            section_stack.append((indent, key))
+        elif full_key in ('prep.ready_blocker', 'runtime_wait.reason', 'waiting_reason', 'ready_blocker', 'blocking_constraint'):
+            if val.lower() not in _YAML_PLACEHOLDER_LOWERS:
+                implicit_blockers.append((full_key, val))
+
+    if cur_item is not None:
+        raw_items.append(cur_item)
+
+    out['stage'] = stage
+    seen_fps = set()
+    normalized = []
+    for idx, item in enumerate(raw_items):
+        rec = _normalize_constraint_record(item, stage=stage, idx=idx)
+        if rec is None:
+            continue
+        normalized.append(rec)
+        if rec['fingerprint']:
+            seen_fps.add(rec['fingerprint'])
+    for fk, bval in implicit_blockers:
+        bfp = normalize_blocker_fingerprint(bval)
+        if bfp and bfp in seen_fps:
+            continue
+        rec = _normalize_constraint_record(
+            {'id': 'state_' + fk.replace('.', '_'), 'statement': bval, 'source_ref': ''},
+            stage=stage, idx=len(normalized),
+        )
+        if rec is not None:
+            rec['derived_from'] = fk
+            normalized.append(rec)
+            if rec['fingerprint']:
+                seen_fps.add(rec['fingerprint'])
+
+    out['constraints'] = normalized
+    for rec in normalized:
+        if rec.get('status') in ('resolved', 'retired', 'closed', 'inactive'):
+            continue
+        out['active_blockers'].append(rec)
+        if rec.get('protected'):
+            out['protected_blockers'].append(rec)
+        elif rec.get('revisable_in_exploration') or rec.get('needs_source_review'):
+            out['revisable_blockers'].append(rec)
+    return out
+
+
+def load_commitment_state(root=Path('.')):
+    doc = load_json(Path(root) / COMMITMENT_STATE_FILE, None)
+    return doc if isinstance(doc, dict) else None
+
+
+def load_supervisor_state(root=Path('.')):
+    doc = load_json(Path(root) / SUPERVISOR_STATE_FILE, None)
+    return doc if isinstance(doc, dict) else None
+
+
 def analyze(root=Path('.')):
     root = Path(root)
     pol = load_policy(root)
@@ -4399,6 +4740,42 @@ def analyze(root=Path('.')):
         and int(pending_rej.get('retry_count') or 0) <= 2
     )
 
+    research_constraints = parse_research_constraints(root)
+    open_commitment = load_commitment_state(root)
+    supervisor_state = load_supervisor_state(root) or {}
+    turns_no_dec = int((open_commitment or {}).get('turns_without_decision_change') or 0)
+    max_no_dec = max(1, int(pol.get('max_turns_without_decision_change') or 3))
+    commit_blocker = (open_commitment or {}).get('blocking_constraint')
+    if isinstance(commit_blocker, dict) and commit_blocker.get('statement'):
+        active_blk = dict(commit_blocker)
+        # Reconcile authority against current research-state.yaml constraints so user edits take precedence
+        for c_item in research_constraints.get('constraints') or ():
+            if (c_item.get('fingerprint') and c_item['fingerprint'] == active_blk.get('fingerprint')) or (
+                c_item.get('id') and c_item['id'] == active_blk.get('id')
+            ):
+                active_blk = dict(c_item)
+                break
+    elif research_constraints.get('active_blockers'):
+        active_blk = dict(research_constraints['active_blockers'][0])
+    else:
+        active_blk = None
+    blocker_fp = str((active_blk or {}).get('fingerprint') or '')
+    if not blocker_fp and (open_commitment or {}).get('missing_answer'):
+        blocker_fp = normalize_blocker_fingerprint(open_commitment.get('missing_answer'))
+    action_streak = int((open_commitment or {}).get('repeated_action_streak') or 0)
+    repeated_blocker_detected = bool(
+        pol['enabled']
+        and turns_no_dec >= max_no_dec
+        and (bool(blocker_fp) or action_streak >= max_no_dec)
+    )
+    sv_seen = supervisor_state.get('seen_blocker_states') if isinstance(supervisor_state.get('seen_blocker_states'), dict) else {}
+    cur_sv = int((open_commitment or {}).get('state_version') or 0)
+    sv_handled_ver = sv_seen.get(blocker_fp) if blocker_fp else None
+    repeated_blocker_armed = bool(
+        repeated_blocker_detected
+        and (sv_handled_ver is None or int(sv_handled_ver) < cur_sv)
+    )
+
     return {
         'schema': 'lemvo-strategy-snapshot',
         'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
@@ -4504,6 +4881,16 @@ def analyze(root=Path('.')):
         'paper_matrix_armed': paper_matrix_armed,
         'pending_idea_gate_rejection': pending_rej if idea_gate_rejection_armed else None,
         'idea_gate_rejection_armed': idea_gate_rejection_armed,
+        'max_turns_without_decision_change': max_no_dec,
+        'supervisor_mode': pol.get('supervisor_mode', 'event_driven'),
+        'supervisor_periodic_work_turns': int(pol.get('supervisor_periodic_work_turns') or 0),
+        'research_constraints': research_constraints,
+        'active_blocking_constraint': active_blk,
+        'open_commitment': open_commitment,
+        'turns_without_decision_change': turns_no_dec,
+        'repeated_blocker_fingerprint': blocker_fp,
+        'repeated_blocker_detected': repeated_blocker_detected,
+        'repeated_blocker_armed': repeated_blocker_armed,
     }
 
 
@@ -4692,6 +5079,16 @@ def render_ledger_text(snapshot, max_lines=32):
             len(snapshot.get('consecutive_smoke_fail_families') or []),
             'YES' if snapshot.get('smoke_churn_armed') else 'no',
             ', '.join((snapshot.get('smoke_fail_reasons_recent') or [])[-4:]),
+        ))
+    if snapshot.get('repeated_blocker_detected') or int(snapshot.get('turns_without_decision_change') or 0) >= 2:
+        blk = snapshot.get('active_blocking_constraint') or {}
+        lines.append('- Commitment & constraint stall audit: turns_without_decision_change=%d/%d | armed=%s | blocker=[%s/%s] %s' % (
+            int(snapshot.get('turns_without_decision_change') or 0),
+            int(snapshot.get('max_turns_without_decision_change') or 3),
+            'YES' if snapshot.get('repeated_blocker_armed') else 'no',
+            blk.get('kind', '?'),
+            blk.get('authority', '?'),
+            str(blk.get('statement') or (snapshot.get('open_commitment') or {}).get('missing_answer') or '')[:140],
         ))
     if len(lines) > max_lines:
         lines = lines[:max_lines - 1] + ['  ... (full strategy snapshot in turn strategy-snapshot.json)']
