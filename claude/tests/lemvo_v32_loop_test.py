@@ -602,6 +602,462 @@ class LemvoV32LoopTests(unittest.TestCase):
                 owner2.kill()
                 owner2.wait(timeout=5)
 
+        # Subtest C (v3.2.1): Native .runtime-events/jobs.json registry protects attached child too (isolated subdir)
+        sub_c = self.root / 'native_att_sub'
+        sub_c.mkdir(parents=True, exist_ok=True)
+        (sub_c / 'START.md').write_text('Initial prompt\n', encoding='utf-8')
+        (sub_c / '.runtime-events').mkdir(parents=True, exist_ok=True)
+        (sub_c / '.runtime-events/wake.json').write_text(
+            json.dumps({'event_id': 'start_wd_c', 'reason': 'native registry attached test'}),
+            encoding='utf-8',
+        )
+        nat_script = sub_c / 'cli_spawns_native_job.py'
+        nat_script.write_text(
+            'import json, os, subprocess, sys, time\n'
+            'from pathlib import Path\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            'st = Path("/proc/%d/stat" % child.pid).read_text().rsplit(")", 1)[1].split()[19]\n'
+            'Path(".runtime-events/jobs.json").write_text(json.dumps([{"job_id": "native_att", "run_id": "native_att", "pid": child.pid, "start": st}]))\n'
+            'time.sleep(2)\n'
+            'child.terminate()\n'
+            'child.wait(timeout=3)\n',
+            encoding='utf-8',
+        )
+        owner3 = subprocess.Popen(
+            [sys.executable, str(NATIVE_OWNER_PATH), '--root', str(sub_c),
+             '--engine', 'claude', '--poll', '0.1',
+             '--launcher-json', json.dumps([sys.executable, str(nat_script)])],
+            env=env2,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ev_path3 = sub_c / '.runtime-events/owner_events.jsonl'
+            deadline = time.time() + 6.0
+            seen_types3 = []
+            while time.time() < deadline:
+                if ev_path3.is_file():
+                    seen_types3 = [json.loads(l).get('type') for l in ev_path3.read_text(encoding='utf-8').splitlines() if l.strip()]
+                    if 'cli_timeout_protected_job' in seen_types3:
+                        break
+                time.sleep(0.1)
+            (sub_c / 'PAUSE').write_text('done\n', encoding='utf-8')
+            owner3.wait(timeout=6)
+            self.assertIn('cli_timeout_protected_job', seen_types3)
+            self.assertNotIn('cli_watchdog_terminate', seen_types3)
+        finally:
+            if owner3.poll() is None:
+                owner3.kill()
+                owner3.wait(timeout=5)
+
+    @unittest.skipIf(os.name == 'nt', 'Linux fcntl native-event-owner test')
+    def test_v321_native_owner_adopt_preserves_saved_offset_and_replays_terminal(self):
+        no = _load(NATIVE_OWNER_PATH, 'lemvo_v321_native_owner_mod')
+        sub = Path(tempfile.mkdtemp(prefix='lemvo-v321-adopt-'))
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(15)'],
+                cwd=str(sub), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            so = sub / 'native-stdout.jsonl'
+            so.write_text('{"type":"thread.started"}\n', encoding='utf-8')
+            saved_off = so.stat().st_size
+            owner1 = no.Owner(sub, engine='codex')
+            ident = no.identity(proc.pid)
+            no.save(owner1.path, {
+                'offset': saved_off,
+                'consumed': {},
+                'offset_cli': {'pid': proc.pid, 'start': str(ident['start']), 'stdout': str(so)},
+            })
+            no.save(sub / 'EXECUTION_PRODUCER.json', {'pid': proc.pid, 'start': ident['start'], 'stdout': str(so)})
+            with so.open('a', encoding='utf-8') as fh:
+                fh.write('{"type":"turn.completed","usage":{"output_tokens":7}}\n')
+            owner2 = no.Owner(sub, engine='codex')
+            self.assertTrue(owner2.adopt())
+            owner2.consume_stream()
+            self.assertEqual(owner2.last_result.get('subtype'), 'success')
+            self.assertEqual((owner2.last_result.get('usage') or {}).get('output_tokens'), 7)
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+            shutil.rmtree(str(sub), ignore_errors=True)
+
+    def test_v321_blueprint_branch_isolation_and_empty_completed_guard(self):
+        (self.root / 'CHARTER.md').write_text('Compare mechanisms.\n', encoding='utf-8')
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Measure mechanism A\nprep:\n  next_min_probe: Old alpha sweep\n',
+            encoding='utf-8',
+        )
+        bp = work._blueprint_payload('t0', 'PIVOT_ARCHITECTURE', {
+            'selected_candidate': {'family_id': 'branch-a', 'operator_diff': 'Implement mechanism A'},
+        }, smod=strategy)
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+
+        # 1) Bare completed turn with empty progress.json -> NOT executed, still dispatches branch-a
+        td1 = self.root / 'turns/t_empty_comp'
+        td1.mkdir(parents=True, exist_ok=True)
+        work.prepare(td1, self.input, td1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (td1 / 'progress.json').write_text(json.dumps({'progress': False, 'changes': []}), encoding='utf-8')
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'}), encoding='utf-8')
+        (td1 / 'work-result.json').write_text(json.dumps({
+            'status': 'completed', 'summary': 'Reviewed packet only.', 'artifact_refs': [], 'metrics': [], 'limitations': [],
+        }), encoding='utf-8')
+        work.settle(td1, 0, '.autoloop-session-id')
+        bp_after_empty = work.load(work.ACTIVE_BLUEPRINT)
+        self.assertEqual(bp_after_empty['status'], 'pending_execution')
+        self.assertFalse(bp_after_empty['deliverable_verified'])
+        td_next = self.root / 'turns/t_next_a'
+        plan_next = work.prepare(td_next, self.input, td_next / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        self.assertEqual(plan_next['blueprint_dispatched_turn_id'], 't0')
+
+        # 2) Sibling branch-b job MUST NOT bind or settle branch-a blueprint
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'job-b', 'family_id': 'branch-b', 'branch': 'branch-b', 'status': 'running'},
+        ]), encoding='utf-8')
+        (td_next / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0, 'next_action': 'waiting_jobs'}), encoding='utf-8')
+        (td_next / 'work-result.json').write_text(json.dumps({
+            'status': 'waiting', 'summary': 'Waiting', 'artifact_refs': [], 'metrics': [], 'limitations': [],
+        }), encoding='utf-8')
+        work.settle(td_next, 0, '.autoloop-session-id')
+        bp_sib_wait = work.load(work.ACTIVE_BLUEPRINT)
+        self.assertEqual(bp_sib_wait['bound_run_ids'], [])
+        self.assertNotEqual(bp_sib_wait['status'], 'running_job')
+
+        (self.root / '.lemvo-jobs.json').write_text('[]', encoding='utf-8')
+        (self.root / '.lemvo-jobs-history.jsonl').write_text(
+            json.dumps({'run_id': 'job-b', 'status': 'succeeded', 'family_id': 'branch-b', 'exit_code': 0}) + '\n',
+            encoding='utf-8',
+        )
+        # Unattributed experiment row MUST NOT settle branch-a either
+        (self.root / 'logs/experiments.jsonl').write_text(
+            json.dumps({'exp_id': 'unrelated-job', 'status': 'completed', 'metric': 0.9}) + '\n',
+            encoding='utf-8',
+        )
+        td3 = self.root / 'turns/t_sib_done'
+        td3.mkdir(parents=True, exist_ok=True)
+        work.prepare(td3, self.input, td3 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (td3 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.settle(td3, 0, '.autoloop-session-id')
+        bp_still_open = work.load(work.ACTIVE_BLUEPRINT)
+        self.assertNotEqual(bp_still_open['status'], 'executed')
+        self.assertFalse(bp_still_open['deliverable_verified'])
+
+    def test_v321_standing_user_constraint_and_repeated_metric_pending_stall(self):
+        # 1) Standing protected user GPU rule must NOT cause false-positive stall on healthy CPU proof work
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Prove regret bound on CPU\n'
+            'research_plan:\n  stage: exploration\n'
+            '  constraints:\n'
+            '    - id: shared_gpu\n'
+            '      kind: safety_boundary\n'
+            '      statement: Do not use GPU 0 which belongs to another user\n'
+            '      authority: user_explicit\n'
+            '      status: active\n',
+            encoding='utf-8',
+        )
+        proof_steps = [
+            ('proofs/cpu_1.md', 'Constructed spectral decomposition on CPU', 'Derive martingale variance bound'),
+            ('proofs/cpu_2.md', 'Derived martingale variance bound on CPU', 'Build tight lower-bound counterexample'),
+            ('proofs/cpu_3.md', 'Built tight lower-bound counterexample on CPU', 'Combine decomposition and counterexample into theorem'),
+            ('proofs/cpu_4.md', 'Verified complete theorem edge cases with SymPy on CPU', 'Draft final theorem proof section'),
+        ]
+        for i, (fpath, summ, nxt_o) in enumerate(proof_steps, 1):
+            _, plan, _ = self._run_turn_with_result(
+                't_cpu_guard_%d' % i, work_status='completed',
+                summary=summ,
+                changed_files=[fpath],
+                next_obj=nxt_o, next_kind='analysis',
+            )
+            self.assertFalse(plan['supervisor_invoked'])
+        snap_cpu = strategy.analyze(self.root)
+        self.assertEqual(snap_cpu['turns_without_decision_change'], 0)
+        self.assertFalse(snap_cpu['repeated_blocker_detected'])
+        self.assertIsNone(snap_cpu['active_blocking_constraint'])
+
+        # 2) Repeated identical metrics & pending ledger rows must NOT reset stall counter
+        for sub_name, use_met, add_pend in (('rep_met', True, False), ('pend_exp', False, True)):
+            sub = Path(tempfile.mkdtemp(prefix='lemvo-v321-sub-'))
+            old = os.getcwd()
+            try:
+                os.chdir(str(sub))
+                (sub / 'turns').mkdir(); (sub / 'logs').mkdir()
+                (sub / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (sub / '.autoloop-session-id').write_text('sid-sub', encoding='utf-8')
+                (sub / 'input.md').write_text('Continue.\n', encoding='utf-8')
+                (sub / 'research-state.yaml').write_text(
+                    'research_plan:\n  stage: exploration\n  constraints:\n'
+                    '    - id: label_audit\n      kind: confirmation_lock\n'
+                    '      statement: Pending independent human review\n'
+                    '      authority: agent_proposed\n      status: active\n',
+                    encoding='utf-8',
+                )
+                for i in range(1, 6):
+                    td = sub / 'turns' / ('t_%d' % i)
+                    td.mkdir()
+                    work.prepare(td, sub / 'input.md', td / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                    fp = sub / 'audit' / ('v%d.py' % i)
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text('# %d\n' % i, encoding='utf-8')
+                    (td / 'progress.json').write_text(json.dumps({'progress': True, 'changes': [{'path': 'audit/v%d.py' % i}]}), encoding='utf-8')
+                    if add_pend:
+                        with (sub / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+                            fh.write(json.dumps({'exp_id': 'cand-%d' % i, 'status': 'pending', 'family_id': 'later'}) + '\n')
+                    (td / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+                    (td / 'work-result.json').write_text(json.dumps({
+                        'status': 'partial',
+                        'summary': 'Waiting on review',
+                        'artifact_refs': ['audit/v%d.py' % i],
+                        'metrics': [{'name': 'checked', 'value': 2}] if use_met else [],
+                        'limitations': ['Pending independent human review'],
+                        'next_task': {'kind': 'analysis', 'objective': 'Audit v%d' % i},
+                    }), encoding='utf-8')
+                    work.settle(td, 0, '.autoloop-session-id')
+                sn = strategy.analyze(sub)
+                self.assertGreaterEqual(sn['turns_without_decision_change'], 4, sub_name)
+                self.assertTrue(sn['repeated_blocker_armed'], sub_name)
+            finally:
+                os.chdir(old)
+                shutil.rmtree(str(sub), ignore_errors=True)
+
+    def test_v321_targeted_revision_downgrade_next_action_confirmation_and_backfill(self):
+        # 1) Multi-constraint: target_constraint_id='label_audit' revises label_audit WITHOUT touching shared_gpu
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Evaluate safely\nresearch_plan:\n  stage: exploration\n  constraints:\n'
+            '    - id: shared_gpu\n      kind: safety_boundary\n      statement: Do not use GPU 0 which belongs to another user\n      authority: user_explicit\n      status: active\n'
+            '    - id: label_audit\n      kind: confirmation_lock\n      statement: Pending independent human review\n      authority: agent_proposed\n      status: active\n',
+            encoding='utf-8',
+        )
+        for i in range(1, 4):
+            self._run_turn_with_result(
+                't_mc_%d' % i, work_status='partial',
+                summary='Still blocked on label audit',
+                limitations=['Pending independent human review'],
+                changed_files=['audit/r%d.py' % i],
+                next_obj='Audit %d' % i,
+            )
+        snap = strategy.analyze(self.root)
+        self.assertEqual((snap['active_blocking_constraint'] or {}).get('id'), 'label_audit')
+
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REVISE_AGENT_CONSTRAINT',
+            'target_constraint_id': 'label_audit',
+            'next_action': 'Run the CPU check with the exploratory label caveat.',
+            'rationale': 'Revise self-imposed lock',
+        })
+        td_rev = self.root / 'turns/t_mc_rev'
+        plan_rev = work.prepare(td_rev, self.input, td_rev / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        self.assertEqual(plan_rev['supervisor_action'], 'REVISE_AGENT_CONSTRAINT')
+        com_rev = work.load(work.COMMITMENT_STATE)
+        self.assertEqual((com_rev.get('blocking_constraint') or {}).get('id'), 'label_audit')
+        self.assertEqual((com_rev.get('blocking_constraint') or {}).get('status'), 'revised_exploratory')
+        self.assertFalse((com_rev.get('blocking_constraint') or {}).get('protected'))
+
+        # 2) Guardrail downgrade unconditionally replaces unsafe next_action
+        work.atomic(work.SUPERVISOR_STATE, {})
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REVISE_AGENT_CONSTRAINT',
+            'target_constraint_id': 'shared_gpu',
+            'next_action': 'Use GPU 0 anyway',
+            'rationale': 'Override safety boundary',
+        })
+        td_dg = self.root / 'turns/t_mc_dg'
+        plan_dg = work.prepare(td_dg, self.input, td_dg / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        sv_dg = work.load(td_dg / 'supervisor-verdict.json')
+        prompt_dg = (td_dg / 'prompt.md').read_text(encoding='utf-8')
+        self.assertEqual(plan_dg['supervisor_action'], 'REQUEST_AUTHORIZATION')
+        self.assertTrue(sv_dg.get('guardrail_downgraded_protected_constraint'))
+        self.assertNotIn('Use GPU 0 anyway', sv_dg['next_action'])
+        self.assertEqual(sv_dg.get('suppressed_next_action'), 'Use GPU 0 anyway')
+        self.assertNotIn('Use GPU 0 anyway', prompt_dg)
+        self.assertIn('WAITING_USER', prompt_dg)
+
+        # 3) Confirmation stage locks confirmation_lock and suppresses exploration revision prompt note
+        (self.root / 'research-state.yaml').write_text(
+            'research_plan:\n  stage: confirmation\n  constraints:\n'
+            '    - id: label_audit\n      kind: confirmation_lock\n      statement: Pending independent human review\n      authority: agent_proposed\n      status: active\n',
+            encoding='utf-8',
+        )
+        rc_conf = strategy.parse_research_constraints(self.root)
+        self.assertFalse(rc_conf['active_blockers'][0]['revisable_in_exploration'])
+        self.assertTrue(rc_conf['active_blockers'][0]['confirmation_locked'])
+        td_cf = self.root / 'turns/t_conf'
+        work.prepare(td_cf, self.input, td_cf / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        self.assertNotIn('proceed with authorized execution instead of blocking on unrequested manual review',
+                         (td_cf / 'prompt.md').read_text(encoding='utf-8'))
+
+        # 4) Cold-start historical turns backfill without double-counting
+        if work.COMMITMENT_STATE.exists():
+            work.COMMITMENT_STATE.unlink()
+        if work.SUPERVISOR_STATE.exists():
+            work.SUPERVISOR_STATE.unlink()
+        shutil.rmtree(str(self.root / 'turns'))
+        (self.root / 'turns').mkdir()
+        (self.root / 'research-state.yaml').write_text(
+            'research_plan:\n  stage: exploration\n  constraints:\n'
+            '    - id: label_audit\n      kind: confirmation_lock\n      statement: Pending independent human review\n      authority: agent_proposed\n      status: active\n',
+            encoding='utf-8',
+        )
+        for i in range(1, 7):
+            tdh = self.root / ('turns/t20261208t10000%dz' % i)
+            tdh.mkdir()
+            (tdh / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+            (tdh / 'work-result.json').write_text(json.dumps({
+                'status': 'partial', 'summary': 'Repeated label check',
+                'limitations': ['Pending independent human review'],
+                'next_task': {'kind': 'analysis', 'objective': 'Audit labels again'},
+            }), encoding='utf-8')
+        sn_bf = strategy.analyze(self.root)
+        self.assertEqual(sn_bf['turns_without_decision_change'], 6)
+        self.assertTrue(sn_bf['repeated_blocker_armed'])
+        self._run_turn_with_result(
+            't20261208t100007z', work_status='partial',
+            summary='Repeated label check', limitations=['Pending independent human review'],
+            next_obj='Audit labels again',
+        )
+        com_bf = work.load(work.COMMITMENT_STATE)
+        self.assertEqual(com_bf['turns_without_decision_change'], 7)
+
+    def test_v321_supervisor_coherence_sibling_directive_and_stale_version_abort(self):
+        # 1) REQUEST_AUTHORIZATION vs simultaneous hard_pivot -> REQUEST_AUTHORIZATION wins cleanly
+        os.environ['LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS'] = '1'
+        bp = work._blueprint_payload('t0', 'PIVOT_ARCHITECTURE', {
+            'selected_candidate': {'family_id': 'branch-a', 'operator_diff': 'Implement mechanism A'},
+        }, smod=strategy)
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+        self._run_turn_with_result('t_pre', work_status='partial', is_fallback=True)
+        rows = [{'exp_id': 'b', 'family_id': 'old', 'intervention_tier': 'T0', 'metric': 0.8, 'outcome': 'baseline'}]
+        rows.extend({'exp_id': 'v%d' % i, 'family_id': 'old', 'intervention_tier': 'T1', 'metric': 0.79, 'outcome': 'NULL'} for i in range(4))
+        (self.root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REQUEST_AUTHORIZATION',
+            'next_action': 'Ask user for new allocation',
+            'authorization_gap': 'New compute allocation lacks authorization',
+        })
+        td_auth = self.root / 'turns/t_auth_vs_pivot'
+        plan_auth = work.prepare(td_auth, self.input, td_auth / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        wu_auth = work.load(td_auth / 'work-unit.json')
+        self.assertEqual(plan_auth['supervisor_action'], 'REQUEST_AUTHORIZATION')
+        self.assertEqual(wu_auth['objective_source'], 'runtime-supervisor:REQUEST_AUTHORIZATION')
+        self.assertFalse(plan_auth['ideation_checkpoint_triggered'])
+        self.assertNotIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', (td_auth / 'prompt.md').read_text(encoding='utf-8'))
+
+        # 2) CONTINUE_WAIT coherent dispatch
+        work.atomic(work.SUPERVISOR_STATE, {})
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'CONTINUE_WAIT',
+            'next_action': 'Wait for background job without launching conflicting work',
+        })
+        td_cw = self.root / 'turns/t_cw'
+        plan_cw = work.prepare(td_cw, self.input, td_cw / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        wu_cw = work.load(td_cw / 'work-unit.json')
+        self.assertEqual(wu_cw['objective_source'], 'runtime-supervisor:CONTINUE_WAIT')
+        self.assertIn('Wait for background job', wu_cw['objective'])
+
+        # 3) Sibling job in branch-b MUST NOT clear active_directive for branch-a; AND stale version aborts all writes
+        work.atomic(work.SUPERVISOR_STATE, {})
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REASSIGN_ACTION',
+            'next_action': 'Compute disambiguating matched check on branch-a',
+            'expected_deliverable': 'Matched branch-a result',
+        })
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+        td_dir_b = self.root / 'turns/t_dir_b'
+        work.prepare(td_dir_b, self.input, td_dir_b / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'running-in-branch-b', 'status': 'running', 'family_id': 'branch-b'},
+        ]), encoding='utf-8')
+        (td_dir_b / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td_dir_b / 'work-result.json').write_text(json.dumps({
+            'status': 'partial', 'summary': 'Still pending', 'artifact_refs': [], 'metrics': [], 'limitations': [],
+        }), encoding='utf-8')
+        work.settle(td_dir_b, 0, '.autoloop-session-id')
+        com_dir_b = work.load(work.COMMITMENT_STATE)
+        self.assertEqual((com_dir_b.get('active_directive') or {}).get('compliance_status'), 'pending')
+        self.assertEqual(work.load(work.ACTIVE_BLUEPRINT)['bound_run_ids'], [])
+
+        # 4) Stale concurrent state_version movement aborts ALL supervisor writes & dispatch
+        (self.root / '.lemvo-jobs.json').write_text('[]', encoding='utf-8')
+        if work.SUPERVISOR_LOG.exists():
+            work.SUPERVISOR_LOG.unlink()
+        if work.SUPERVISOR_STATE.exists():
+            work.SUPERVISOR_STATE.unlink()
+        if work.COMMITMENT_STATE.exists():
+            work.COMMITMENT_STATE.unlink()
+        os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+        (self.root / '.lemvo-receipts').mkdir(exist_ok=True)
+        (self.root / '.lemvo-receipts/eta.json').write_text(json.dumps({
+            'consumed': False, 'trigger': 'runtime-advisory', 'advisory_kind': 'severe_eta_deviation', 'event_key': 'eta-race',
+        }), encoding='utf-8')
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+        td_live = self.root / 'turns/t_live_pre'
+        work.prepare(td_live, self.input, td_live / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+
+        orig_cli = work._invoke_readonly_cli
+        def _concurrent_cli(engine, prompt, timeout, err_log):
+            if 'Event-Driven Research Supervisor' not in prompt:
+                return {'decision': 'CONTINUE', 'reason': 'ok'}, {}
+            (td_live / 'progress.json').write_text(json.dumps({
+                'progress': True, 'changes': [{'path': 'src/enc.py'}],
+            }), encoding='utf-8')
+            (self.root / 'src').mkdir(exist_ok=True)
+            (self.root / 'src/enc.py').write_text('def f(): return 1\n', encoding='utf-8')
+            (td_live / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+            (td_live / 'work-result.json').write_text(json.dumps({
+                'status': 'completed', 'summary': 'Implemented encoder', 'artifact_refs': ['src/enc.py'], 'metrics': [], 'limitations': [],
+            }), encoding='utf-8')
+            work.settle(td_live, 0, '.autoloop-session-id')
+            return {'action': 'REASSIGN_ACTION', 'next_action': 'Stale directive', 'expected_deliverable': 'X'}, {}
+
+        work._invoke_readonly_cli = _concurrent_cli
+        try:
+            td_race = self.root / 'turns/t_race'
+            plan_race = work.prepare(td_race, self.input, td_race / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        finally:
+            work._invoke_readonly_cli = orig_cli
+        self.assertFalse(plan_race['supervisor_invoked'])
+        self.assertFalse(work.SUPERVISOR_LOG.exists())
+        self.assertFalse(work.SUPERVISOR_STATE.exists())
+        self.assertEqual(work.load(work.ACTIVE_BLUEPRINT)['decision'], 'PIVOT_ARCHITECTURE')
+        self.assertTrue((td_race / 'supervisor-stale-verdict.json').is_file())
+
+    def test_v321_telemetry_retry_reset_stage_file_and_valid_jsonl(self):
+        # 1) Retry counter reset isolates progress history & ETA advisories per attempt
+        receipts = self.root / '.lemvo-receipts'
+        job = {'name': 'eval-r', 'run_id': 'eval-r', 'total_units': 100, 'stage': 'eval',
+               'started_epoch': 1, 'expected_sec_per_unit': 1}
+        hist = {}
+        job_events._extract_job_progress(dict(job, completed_units=50), {}, self.root, {}, [], 100, progress_history=hist)
+        job_events._extract_job_progress(dict(job, completed_units=60), {}, self.root, {}, [], 110, progress_history=hist)
+        att_retry = {'resumed': True, 'attempt_id': 'retry-2', 'started_epoch': 1000}
+        p2 = job_events._extract_job_progress(dict(job, completed_units=5), att_retry, self.root, {}, [], 1500, progress_history=hist)
+        p3 = job_events._extract_job_progress(dict(job, completed_units=10), att_retry, self.root, {}, [], 2000, progress_history=hist)
+        self.assertIsNotNone(p2)
+        self.assertAlmostEqual(p3['recent_sec_per_unit'], 100.0, places=2)
+        self.assertAlmostEqual(p3['eta_remaining_sec'], 9000.0, places=1)
+        row_retry = {'name': 'eval-r', 'run_id': 'eval-r', 'attempt_id': 'retry-2', 'status': 'running', 'producer_alive': True, 'progress': p3}
+        self.assertEqual(job_events.publish_telemetry_advisories([job], [row_retry], receipts, self.root), 1)
+        self.assertEqual(job_events.publish_telemetry_advisories([job], [row_retry], receipts, self.root), 0)
+
+        # 2) progress_file propagates stage='compiling' as cold start
+        pf = self.root / 'p.json'
+        pf.write_text(json.dumps({'stage': 'compiling', 'completed_units': 10, 'total_units': 100, 'expected_sec_per_unit': 1}), encoding='utf-8')
+        jp = {'name': 'c', 'run_id': 'c', 'total_units': 100, 'started_epoch': 1, 'expected_sec_per_unit': 1, 'progress_file': str(pf)}
+        _, un_c, meta_c = job_events.extract_milestones(jp, {}, self.root, all_jobs=[jp])
+        self.assertEqual(meta_c.get('stage'), 'compiling')
+        gc = job_events._extract_job_progress(jp, {}, self.root, meta_c, un_c, 1001)
+        self.assertEqual(gc.get('stage'), 'compiling')
+        self.assertNotIn('eta_remaining_sec', gc)
+
+        # 3) _count_jsonl_lines_bounded ignores partial trailing line, blank lines, and malformed lines
+        raw = self.root / 'out.jsonl'
+        raw.write_bytes(b'{"x":1}\n{"partial":')
+        self.assertEqual(job_events._count_jsonl_lines_bounded(raw), 1)
+        with raw.open('ab') as fh:
+            fh.write(b'2}\n\nmalformed\n')
+        self.assertEqual(job_events._count_jsonl_lines_bounded(raw), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

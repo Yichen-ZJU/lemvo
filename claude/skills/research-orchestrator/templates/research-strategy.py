@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-VERSION = '3.2.0'
+VERSION = '3.2.1'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -3550,11 +3550,24 @@ def _normalize_constraint_record(raw, stage='exploration', idx=0):
         stmt, explicit_kind=d.get('kind', ''), explicit_auth=d.get('authority', ''), source_ref=src_ref,
     )
     cid = str(d.get('id') or ('c_%d' % idx)).strip()
+    stage_low = str(stage or 'exploration').strip().lower()
     scope = str(d.get('scope') or stage or 'exploration').strip()
+    in_confirmation = (stage_low == 'confirmation')
+    confirmation_locked = bool(in_confirmation and kind == 'confirmation_lock')
     protected = (auth in PROTECTED_AUTHORITIES) or (kind in ('safety_boundary', 'approved_resource_cap'))
-    revisable = (not protected) and (status not in ('resolved', 'retired', 'closed')) and (auth in ('agent_proposed', 'inferred'))
-    # Note: needs_source non-safety confirmation locks are not user-verified; mark needs_source_review=True
-    needs_source_review = (not protected) and (status not in ('resolved', 'retired', 'closed')) and (auth == 'needs_source')
+    revisable = (
+        (not protected)
+        and (status not in ('resolved', 'retired', 'closed', 'inactive'))
+        and (auth in ('agent_proposed', 'inferred'))
+        and (not confirmation_locked)
+    )
+    # Note: needs_source non-safety confirmation locks are not user-verified; mark needs_source_review=True in exploration
+    needs_source_review = (
+        (not protected)
+        and (status not in ('resolved', 'retired', 'closed', 'inactive'))
+        and (auth == 'needs_source')
+        and (not confirmation_locked)
+    )
     return {
         'id': cid,
         'kind': kind,
@@ -3568,7 +3581,78 @@ def _normalize_constraint_record(raw, stage='exploration', idx=0):
         'protected': protected,
         'revisable_in_exploration': bool(revisable),
         'needs_source_review': bool(needs_source_review),
+        'confirmation_locked': confirmation_locked,
     }
+
+
+_CONSTRAINT_STOPWORDS = frozenset((
+    'the', 'and', 'for', 'with', 'not', 'use', 'are', 'that', 'this', 'from',
+    'into', 'still', 'until', 'before', 'after', 'which', 'only', 'need',
+    'needs', 'has', 'have', 'was', 'were', 'been', 'will', 'can', 'does',
+    'must', 'should', 'would', 'could', 'when', 'where', 'what', 'without',
+))
+
+_STRATEGY_BLOCKER_RE = re.compile(
+    r'(?:blocked|waiting_user|not yet (?:run|executed|launch)|did not (?:run|execute|launch)|'
+    r'still (?:pending|blocked|unresolved)|unresolved|awaiting (?:human|user|review|verification)|'
+    r'pending (?:human|user|independent) review|answer[-_ ]blind)',
+    re.I,
+)
+
+
+def _constraint_meaningful_tokens(txt):
+    s = str(txt or '').lower()
+    s = re.sub(r'[^a-z0-9\u4e00-\u9fff]+', ' ', s)
+    return set(w for w in s.split() if len(w) >= 3 and w not in _CONSTRAINT_STOPWORDS)
+
+
+def match_constraint_for_text(constraints, text, fp=''):
+    """Match an explicit blocker string/fingerprint to the best declared constraint, or None."""
+    c_list = [c for c in (constraints or ()) if isinstance(c, dict)]
+    if not c_list:
+        return None
+    fp_s = str(fp or '').strip()
+    if not fp_s and text:
+        fp_s = normalize_blocker_fingerprint(text)
+    txt_s = str(text or '').strip().lower()
+    ordered = sorted(
+        c_list,
+        key=lambda c: 1 if c.get('status') in ('resolved', 'retired', 'closed', 'inactive') else 0,
+    )
+    if fp_s:
+        for c in ordered:
+            if c.get('fingerprint') and str(c.get('fingerprint')) == fp_s:
+                return dict(c)
+    if not txt_s:
+        return None
+    for c in ordered:
+        cid = str(c.get('id') or '').strip().lower()
+        if not cid:
+            continue
+        if txt_s == cid or re.search(r'(?:^|[^a-z0-9_])' + re.escape(cid) + r'(?:$|[^a-z0-9_])', txt_s):
+            return dict(c)
+    t_toks = _constraint_meaningful_tokens(txt_s)
+    if not t_toks:
+        return None
+    best_score = None
+    best_c = None
+    for c in ordered:
+        if c.get('status') in ('resolved', 'retired', 'closed', 'inactive'):
+            continue
+        c_toks = _constraint_meaningful_tokens(c.get('statement') or '')
+        if not c_toks:
+            continue
+        ov = len(t_toks & c_toks)
+        if ov == 0:
+            continue
+        union_n = len(t_toks | c_toks)
+        jacc = float(ov) / float(union_n) if union_n else 0.0
+        if ov >= 2 or (ov == 1 and min(len(t_toks), len(c_toks)) <= 2 and jacc >= 0.33):
+            sc = (ov, jacc)
+            if best_score is None or sc > best_score:
+                best_score = sc
+                best_c = c
+    return dict(best_c) if best_c is not None else None
 
 
 def parse_research_constraints(root=Path('.')):
@@ -3692,7 +3776,7 @@ def parse_research_constraints(root=Path('.')):
         raw_items.append(cur_item)
 
     out['stage'] = stage
-    seen_fps = set()
+    seen_fps_map = {}
     normalized = []
     for idx, item in enumerate(raw_items):
         rec = _normalize_constraint_record(item, stage=stage, idx=idx)
@@ -3700,31 +3784,207 @@ def parse_research_constraints(root=Path('.')):
             continue
         normalized.append(rec)
         if rec['fingerprint']:
-            seen_fps.add(rec['fingerprint'])
+            seen_fps_map[rec['fingerprint']] = rec
     for fk, bval in implicit_blockers:
         bfp = normalize_blocker_fingerprint(bval)
-        if bfp and bfp in seen_fps:
+        if bfp and bfp in seen_fps_map:
+            existing_rec = seen_fps_map[bfp]
+            existing_rec['runtime_blocking'] = True
+            if not existing_rec.get('derived_from'):
+                existing_rec['derived_from'] = fk
             continue
         rec = _normalize_constraint_record(
             {'id': 'state_' + fk.replace('.', '_'), 'statement': bval, 'source_ref': ''},
             stage=stage, idx=len(normalized),
         )
         if rec is not None:
+            rec['runtime_blocking'] = True
             rec['derived_from'] = fk
             normalized.append(rec)
             if rec['fingerprint']:
-                seen_fps.add(rec['fingerprint'])
+                seen_fps_map[rec['fingerprint']] = rec
 
     out['constraints'] = normalized
+    out['runtime_blockers'] = []
     for rec in normalized:
         if rec.get('status') in ('resolved', 'retired', 'closed', 'inactive'):
             continue
         out['active_blockers'].append(rec)
+        if rec.get('runtime_blocking') or rec.get('derived_from'):
+            out['runtime_blockers'].append(rec)
         if rec.get('protected'):
             out['protected_blockers'].append(rec)
         elif rec.get('revisable_in_exploration') or rec.get('needs_source_review'):
             out['revisable_blockers'].append(rec)
     return out
+
+
+def backfill_commitment_from_turns(root=Path('.'), rc_data=None, max_turns=12, exclude_turn_id=None):
+    """Infer initial stall/commitment state from trailing settled turns when no commitment file exists yet."""
+    root = Path(root)
+    turns_dir = root / 'turns'
+    if not turns_dir.is_dir():
+        return None
+    cand = []
+    try:
+        entries = list(turns_dir.iterdir())
+    except OSError:
+        return None
+    for td in entries:
+        if not td.is_dir():
+            continue
+        if exclude_turn_id and td.name == str(exclude_turn_id):
+            continue
+        wr_path = td / 'work-result.json'
+        if not wr_path.is_file():
+            continue
+        plan_p = td / 'context-plan.json'
+        sort_t = None
+        if plan_p.is_file():
+            cp = load_json(plan_p, None)
+            if isinstance(cp, dict) and cp.get('created_epoch') is not None:
+                try:
+                    sort_t = float(cp.get('created_epoch'))
+                except (ValueError, TypeError):
+                    sort_t = None
+        if sort_t is None:
+            try:
+                sort_t = wr_path.stat().st_mtime
+            except OSError:
+                sort_t = 0.0
+        cand.append((sort_t, td.name, td, wr_path))
+    if not cand:
+        return None
+    cand.sort(key=lambda x: (x[0], x[1]))
+    cand = cand[-max_turns:]
+
+    if rc_data is None:
+        rc_data = parse_research_constraints(root)
+    stage = str((rc_data or {}).get('stage') or 'exploration')
+    all_cs = (rc_data or {}).get('constraints') or ()
+
+    turns_no_dec = 0
+    act_streak = 0
+    work_total = 0
+    prev_blocker_fp = ''
+    prev_action_fp = ''
+    prev_metrics_sig = ''
+    seen_metrics_sigs = []
+    last_blk = None
+    last_blk_stmt = ''
+    last_action = ''
+    last_sum = ''
+    last_ev_change = ''
+    hist_tail = []
+
+    for _, tname, td, wr_path in cand:
+        wr = load_json(wr_path, None)
+        if not isinstance(wr, dict):
+            continue
+        res_status = str(wr.get('status') or 'unknown')
+        lim_raw = wr.get('limitations')
+        lim_list = lim_raw if isinstance(lim_raw, list) else ([lim_raw] if lim_raw else [])
+        lim_clean = [
+            str(x).strip() for x in lim_list
+            if x and str(x).strip() and str(x).strip() != 'No explicit structured research result; metrics remain unknown.'
+        ]
+        lim_txt = '; '.join(lim_clean)
+        sum_txt = str(wr.get('summary') or '')
+        metrics = wr.get('metrics')
+        if metrics:
+            try:
+                metrics_sig = hashlib.sha256(json.dumps(metrics, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
+            except (TypeError, ValueError):
+                metrics_sig = hashlib.sha256(str(metrics).encode('utf-8')).hexdigest()[:16]
+        else:
+            metrics_sig = ''
+        new_metrics_evidence = bool(metrics_sig and metrics_sig != prev_metrics_sig and metrics_sig not in seen_metrics_sigs)
+
+        nxt_d = wr.get('next_task') if isinstance(wr.get('next_task'), dict) else {}
+        proposed_next = str(nxt_d.get('objective') or '').strip()
+        action_fp = normalize_blocker_fingerprint(proposed_next)
+        non_rt = [
+            str(x).strip() for x in (wr.get('artifact_refs') or ())
+            if x and not str(x).strip().startswith('.lemvo-') and not str(x).strip().startswith('.autoloop-')
+        ]
+        is_work = not (res_status == 'waiting' and not non_rt and not metrics)
+
+        explicit_blk = ''
+        if lim_txt and (_STRATEGY_BLOCKER_RE.search(lim_txt) or res_status in ('partial', 'waiting') or match_constraint_for_text(all_cs, lim_txt)):
+            explicit_blk = lim_txt
+        elif _STRATEGY_BLOCKER_RE.search(sum_txt):
+            explicit_blk = sum_txt[:260]
+        matched_blk = None
+        if explicit_blk:
+            matched_blk = match_constraint_for_text(all_cs, explicit_blk)
+            if matched_blk is None:
+                matched_blk = _normalize_constraint_record({'id': 'turn_blocker', 'statement': explicit_blk}, stage=stage)
+        blocker_fp = str((matched_blk or {}).get('fingerprint') or normalize_blocker_fingerprint(explicit_blk))
+
+        if is_work:
+            work_total += 1
+            unblocked_prog = bool(
+                res_status == 'completed'
+                and not blocker_fp
+                and (new_metrics_evidence or (non_rt and (action_fp != prev_action_fp or bool(prev_blocker_fp))))
+            )
+            blk_cleared = bool(prev_blocker_fp and not blocker_fp and res_status == 'completed')
+            ev_changed = bool(new_metrics_evidence or blk_cleared or unblocked_prog)
+            if ev_changed:
+                turns_no_dec = 0
+                act_streak = 0
+                last_ev_change = '%s: %s' % (tname, (sum_txt or proposed_next or 'evidence updated')[:180])
+            else:
+                if (blocker_fp and (blocker_fp == prev_blocker_fp or not prev_blocker_fp)) or (action_fp and action_fp == prev_action_fp):
+                    turns_no_dec += 1
+                elif blocker_fp:
+                    turns_no_dec = 1
+                if action_fp and action_fp == prev_action_fp:
+                    act_streak += 1
+                elif action_fp:
+                    act_streak = 1
+                else:
+                    act_streak = 0
+            prev_blocker_fp = blocker_fp
+            prev_action_fp = action_fp
+            if metrics_sig:
+                prev_metrics_sig = metrics_sig
+                if metrics_sig not in seen_metrics_sigs:
+                    seen_metrics_sigs = (seen_metrics_sigs + [metrics_sig])[-8:]
+            last_blk = matched_blk
+            last_blk_stmt = explicit_blk
+            last_action = proposed_next
+            last_sum = sum_txt
+            hist_tail.append({
+                'turn_id': tname,
+                'status': res_status,
+                'blocker_fp': blocker_fp,
+                'action_fp': action_fp,
+                'evidence_changed': ev_changed,
+                'is_work_turn': True,
+            })
+
+    if work_total == 0:
+        return None
+    return {
+        'schema': 'lemvo-commitment-state',
+        'schema_version': VERSION,
+        'state_version': 0,
+        'active_question': (last_action or last_sum)[:240],
+        'last_evidence_change': last_ev_change,
+        'missing_answer': last_blk_stmt[:260],
+        'blocking_constraint': last_blk,
+        'last_blocker_fp': prev_blocker_fp,
+        'next_action': last_action[:360],
+        'action_fingerprint': prev_action_fp,
+        'last_metrics_sig': prev_metrics_sig,
+        'seen_metrics_sigs': seen_metrics_sigs,
+        'turns_without_decision_change': turns_no_dec,
+        'repeated_action_streak': act_streak,
+        'work_turns_total': work_total,
+        'history_tail': hist_tail[-6:],
+        'backfilled_from_turns': True,
+    }
 
 
 def load_commitment_state(root=Path('.')):
@@ -4742,6 +5002,8 @@ def analyze(root=Path('.')):
 
     research_constraints = parse_research_constraints(root)
     open_commitment = load_commitment_state(root)
+    if open_commitment is None:
+        open_commitment = backfill_commitment_from_turns(root, rc_data=research_constraints)
     supervisor_state = load_supervisor_state(root) or {}
     turns_no_dec = int((open_commitment or {}).get('turns_without_decision_change') or 0)
     max_no_dec = max(1, int(pol.get('max_turns_without_decision_change') or 3))
@@ -4753,10 +5015,17 @@ def analyze(root=Path('.')):
             if (c_item.get('fingerprint') and c_item['fingerprint'] == active_blk.get('fingerprint')) or (
                 c_item.get('id') and c_item['id'] == active_blk.get('id')
             ):
-                active_blk = dict(c_item)
+                merged_c = dict(c_item)
+                if active_blk.get('status') == 'revised_exploratory' and not merged_c.get('protected'):
+                    merged_c['status'] = 'revised_exploratory'
+                active_blk = merged_c
                 break
-    elif research_constraints.get('active_blockers'):
-        active_blk = dict(research_constraints['active_blockers'][0])
+    elif (open_commitment or {}).get('missing_answer') or (open_commitment or {}).get('last_blocker_fp'):
+        miss_txt = str((open_commitment or {}).get('missing_answer') or '')
+        miss_fp = str((open_commitment or {}).get('last_blocker_fp') or '')
+        active_blk = match_constraint_for_text(research_constraints.get('constraints') or (), miss_txt, fp=miss_fp)
+    elif research_constraints.get('runtime_blockers'):
+        active_blk = dict(research_constraints['runtime_blockers'][0])
     else:
         active_blk = None
     blocker_fp = str((active_blk or {}).get('fingerprint') or '')

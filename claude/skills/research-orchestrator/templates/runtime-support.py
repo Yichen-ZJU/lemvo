@@ -784,26 +784,64 @@ def watchdog_config():
 
 def attached_jobs(engine_pid):
     """Do not let CLI signal handlers cascade into a registered live experiment."""
-    path = Path('.lemvo-jobs.json')
-    if not path.exists(): return []
-    jobs = load(path)
-    if not isinstance(jobs, list): return ['unreadable-job-registry']
     protected = []
-    for job in jobs:
-        if not isinstance(job, dict): return ['invalid-job-registry']
-        try: pid = int(job.get('pid', 0))
-        except (ValueError, TypeError): continue
-        if pid <= 0: continue
-        identity = process_identity(pid)
-        if not identity: continue
-        if job.get('pid_start') and str(job['pid_start']) != identity: continue
-        seen = set()
-        while pid > 1 and pid not in seen:
-            if pid == engine_pid:
-                protected.append(str(job.get('run_id', job.get('pid')))); break
-            seen.add(pid)
-            try: pid = int(Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[1])
-            except (OSError, ValueError, IndexError): break
+    seen_ids = set()
+    for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
+        path = Path(rel)
+        if not path.exists():
+            continue
+        raw = load(path)
+        jobs = raw.get('jobs') if (isinstance(raw, dict) and isinstance(raw.get('jobs'), list)) else raw
+        if not isinstance(jobs, list):
+            if rel == '.lemvo-jobs.json' and not protected:
+                return ['unreadable-job-registry']
+            protected.append('unreadable-job-registry')
+            continue
+        for job in jobs:
+            if not isinstance(job, dict):
+                if rel == '.lemvo-jobs.json' and not protected:
+                    return ['invalid-job-registry']
+                protected.append('invalid-job-registry')
+                continue
+            cand_specs = (
+                ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
+                ('driver_pid', job.get('driver_pid_start') if job.get('driver_pid_start') is not None else job.get('start')),
+                ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
+                ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
+                ('current_pid', job.get('current_pid_start')),
+            )
+            checked_pids = set()
+            matched = False
+            for pid_key, exp_start in cand_specs:
+                if matched:
+                    break
+                try:
+                    pid = int(job.get(pid_key) or 0)
+                except (ValueError, TypeError):
+                    continue
+                if pid <= 0 or pid in checked_pids:
+                    continue
+                checked_pids.add(pid)
+                identity = process_identity(pid)
+                if not identity:
+                    continue
+                if exp_start and str(exp_start) != identity:
+                    continue
+                seen = set()
+                cur = pid
+                while cur > 1 and cur not in seen:
+                    if cur == engine_pid:
+                        label = str(job.get('run_id') or job.get('job_id') or job.get('label') or job.get('name') or pid)
+                        if label not in seen_ids:
+                            seen_ids.add(label)
+                            protected.append(label)
+                        matched = True
+                        break
+                    seen.add(cur)
+                    try:
+                        cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
+                    except (OSError, ValueError, IndexError):
+                        break
     return protected
 
 

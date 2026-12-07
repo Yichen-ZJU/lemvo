@@ -65,11 +65,15 @@ def _attached_jobs_for_cli(root, engine_pid):
     engine_pid = int(engine_pid)
     protected = []
     seen_ids = set()
-    for rel in ('.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
+    for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
         p = root / rel
         if not p.is_file():
             continue
-        jobs = read(p, None)
+        raw = read(p, None)
+        if isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
+            jobs = raw.get('jobs')
+        else:
+            jobs = raw
         if not isinstance(jobs, list):
             protected.append('unreadable-job-registry')
             continue
@@ -77,32 +81,45 @@ def _attached_jobs_for_cli(root, engine_pid):
             if not isinstance(job, dict):
                 protected.append('invalid-job-registry')
                 continue
-            try:
-                pid = int(job.get('pid') or 0)
-            except (ValueError, TypeError):
-                continue
-            if pid <= 0:
-                continue
-            ident = identity(pid)
-            if not ident or ident['uid'] != os.getuid():
-                continue
-            exp_start = job.get('pid_start') if job.get('pid_start') is not None else job.get('start')
-            if exp_start and str(exp_start) != str(ident['start']):
-                continue
-            seen = set()
-            cur = pid
-            while cur > 1 and cur not in seen:
-                if cur == engine_pid:
-                    label = str(job.get('run_id') or job.get('job_id') or job.get('name') or pid)
-                    if label not in seen_ids:
-                        seen_ids.add(label)
-                        protected.append(label)
+            cand_specs = (
+                ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
+                ('driver_pid', job.get('driver_pid_start') if job.get('driver_pid_start') is not None else job.get('start')),
+                ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
+                ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
+                ('current_pid', job.get('current_pid_start')),
+            )
+            checked_pids = set()
+            matched_job = False
+            for pid_key, exp_start in cand_specs:
+                if matched_job:
                     break
-                seen.add(cur)
                 try:
-                    cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
-                except (OSError, ValueError, IndexError):
-                    break
+                    pid = int(job.get(pid_key) or 0)
+                except (ValueError, TypeError):
+                    continue
+                if pid <= 0 or pid in checked_pids:
+                    continue
+                checked_pids.add(pid)
+                ident = identity(pid)
+                if not ident or ident['uid'] != os.getuid():
+                    continue
+                if exp_start and str(exp_start) != str(ident['start']):
+                    continue
+                seen = set()
+                cur = pid
+                while cur > 1 and cur not in seen:
+                    if cur == engine_pid:
+                        label = str(job.get('run_id') or job.get('job_id') or job.get('label') or job.get('name') or pid)
+                        if label not in seen_ids:
+                            seen_ids.add(label)
+                            protected.append(label)
+                        matched_job = True
+                        break
+                    seen.add(cur)
+                    try:
+                        cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
+                    except (OSError, ValueError, IndexError):
+                        break
     return protected
 
 def read(path, default=None):
@@ -924,15 +941,35 @@ class Owner:
                                         valid_session_id(self.state.get('session_id')) or
                                         tail_session_id(self.cli['stdout']))
             try:
-                self.state['offset'] = Path(self.cli['stdout']).stat().st_size
+                cur_size = Path(self.cli['stdout']).stat().st_size
             except OSError:
-                self.state['offset'] = 0
-            self.last_result = {}
+                cur_size = 0
+            saved_off = self.state.get('offset')
+            saved_cli = self.state.get('offset_cli') or self.state.get('cli')
+            same_cli = (
+                saved_cli is None
+                or (
+                    isinstance(saved_cli, dict)
+                    and str(saved_cli.get('pid') or '') == str(self.cli['pid'])
+                    and str(saved_cli.get('start') or '') == str(self.cli['start'])
+                    and (not saved_cli.get('stdout') or str(saved_cli.get('stdout')) == str(self.cli['stdout']))
+                )
+            )
+            if same_cli and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
+                self.state['offset'] = saved_off
+                saved_lr = self.state.get('last_result')
+                self.last_result = dict(saved_lr) if isinstance(saved_lr, dict) else {}
+            else:
+                self.state['offset'] = cur_size
+                self.last_result = {}
+                self.state['last_result'] = {}
+            self.state['offset_cli'] = dict(self.cli)
+            self.partial = b''
             self.useful = False
             self.event('cli_adopted', cli=self.cli, session_id=self.state.get('session_id'),
-                       offset=self.state['offset'])
+                       offset=self.state['offset'], stdout_size=cur_size)
             self._reset_cli_watchdog()
-            self.cli_stdout_size = int(self.state.get('offset') or 0)
+            self.cli_stdout_size = cur_size
             self.status('adopted_cli_running', cli=self.cli)
             return True
         self.state['session_id'] = (valid_session_id(self.state.get('session_id')) or
@@ -942,15 +979,33 @@ class Owner:
 
     def consume_stream(self):
         path = Path(self.cli['stdout'])
+        start_off = int(self.state.get('offset') or 0)
         try:
+            st_size = path.stat().st_size
+            if start_off < 0 or start_off > st_size:
+                start_off = 0
+                self.partial = b''
             with path.open('rb') as stream:
-                stream.seek(self.state.get('offset', 0))
+                stream.seek(start_off)
                 raw = stream.read(8 * 1024 * 1024)
-                self.state['offset'] = stream.tell()
+                end_pos = stream.tell()
         except OSError:
             return
-        lines = (self.partial + raw).split(b'\n')
-        self.partial = lines.pop()
+        if not raw:
+            return
+        last_nl = raw.rfind(b'\n')
+        if last_nl >= 0:
+            buf = self.partial + raw[:last_nl + 1]
+            self.partial = b''
+            self.state['offset'] = start_off + last_nl + 1
+            lines = buf.split(b'\n')[:-1]
+        elif len(raw) >= 8 * 1024 * 1024:
+            self.partial = self.partial + raw
+            self.state['offset'] = end_pos
+            lines = []
+        else:
+            # Wait until trailing partial JSON line receives its newline before advancing offset
+            return
         for line in lines:
             try:
                 j = json.loads(line)
@@ -968,6 +1023,7 @@ class Owner:
                         subtype='success' if typ == 'turn.completed' else 'error',
                         is_error=typ == 'turn.failed', usage=j.get('usage'),
                         result=self.last_result.get('result', '') if typ == 'turn.completed' else str(j.get('error', '')))
+                    self.state['last_result'] = dict(self.last_result)
                     self.event('cli_result_observed_not_exit', subtype=typ, cli=self.cli)
                     if typ == 'turn.completed':
                         self.acknowledge_delivery()
@@ -975,10 +1031,12 @@ class Owner:
                 if typ == 'item.completed' and isinstance(item, dict):
                     if item.get('type') == 'agent_message':
                         self.last_result['result'] = str(item.get('text', ''))
+                        self.state['last_result'] = dict(self.last_result)
                     if item.get('type') in ('file_change', 'mcp_tool_call') and item.get('status') == 'completed':
                         self.useful = True
             if j.get('type') == 'result' and not j.get('parent_tool_use_id'):
                 self.last_result = j
+                self.state['last_result'] = dict(self.last_result)
                 self.event('cli_result_observed_not_exit',
                            subtype=j.get('subtype'), is_error=j.get('is_error'),
                            cli=self.cli)
@@ -1078,6 +1136,7 @@ class Owner:
         self.tools = {}
         self.useful = False
         self.last_result = {}
+        self.state['last_result'] = {}
         self.fingerprint_before = self.science_fingerprint()
         templates = Path(__file__).resolve().parent
         installer = templates / 'configure-event-runtime.py'
@@ -1123,6 +1182,7 @@ class Owner:
                 pass
         x = identity(self.child.pid)
         self.cli = dict(pid=self.child.pid, start=x['start'] if x else None, stdout=str(stdout))
+        self.state['offset_cli'] = dict(self.cli)
         entry = dict(self.cli, session_id=sid, engine=self.engine,
                      execution='direct native research',
                      lifecycle_owner_pid=os.getpid(), at=time.time())

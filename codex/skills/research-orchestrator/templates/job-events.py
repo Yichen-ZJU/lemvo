@@ -888,6 +888,8 @@ def extract_milestones(job, attempt, root, all_jobs=None):
                 ('total_items', 'total_units'),
                 ('target_items', 'total_units'),
                 ('unit_name', 'unit_name'),
+                ('stage', 'stage'),
+                ('phase', 'stage'),
                 ('expected_duration_sec', 'expected_duration_sec'),
                 ('expected_sec_per_unit', 'expected_sec_per_unit'),
             ):
@@ -947,21 +949,31 @@ def extract_milestones(job, attempt, root, all_jobs=None):
 
 
 def _count_jsonl_lines_bounded(path, max_bytes=33554432):
+    """Count complete, non-empty, valid JSONL records bounded by max_bytes."""
     p = Path(path)
     try:
         st = p.stat()
         if not p.is_file() or st.st_size > max_bytes:
             return None
-        cnt = 0
-        with p.open('rb') as stream:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    break
-                cnt += chunk.count(b'\n')
-        return cnt
+        raw = p.read_bytes()
     except OSError:
         return None
+    last_nl = raw.rfind(b'\n')
+    if last_nl < 0:
+        return 0
+    cnt = 0
+    for line in raw[:last_nl].splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not (s.startswith(b'{') or s.startswith(b'[')):
+            continue
+        try:
+            json.loads(s.decode('utf-8'))
+            cnt += 1
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return cnt
 
 
 _COLD_START_STAGES = frozenset(('loading', 'compiling', 'warmup', 'init', 'starting'))
@@ -1015,15 +1027,30 @@ def _infer_total_units_from_manifest(job, root):
     return None
 
 
-def _update_progress_history_rate(progress_history, scope_id, now_ts, comp_u, stage):
-    """Track (ts, completed_units, stage) samples to compute steady-state recent_sec_per_unit."""
+def _attempt_scope_key(job, attempt):
+    if isinstance(attempt, dict) and attempt:
+        for k in ('attempt_id', 'resumed_pid_start', 'resume_pid_start', 'pid_start', 'started_epoch'):
+            v = attempt.get(k)
+            if v is not None and str(v).strip():
+                return '%s:%s' % (k, str(v).strip())
+    if isinstance(job, dict):
+        for k in ('attempt_id', 'pid_start', 'started_epoch'):
+            v = job.get(k)
+            if v is not None and str(v).strip():
+                return '%s:%s' % (k, str(v).strip())
+    return ''
+
+
+def _update_progress_history_rate(progress_history, scope_id, now_ts, comp_u, stage, attempt_key=''):
+    """Track (ts, completed_units, stage) samples per attempt to compute steady-state recent_sec_per_unit."""
     if not isinstance(progress_history, dict) or not scope_id or comp_u is None:
         return None, False
     st_low = str(stage or '').strip().lower()
     entry = progress_history.get(scope_id)
     if not isinstance(entry, dict):
-        entry = {'samples': []}
+        entry = {'samples': [], 'attempt_key': attempt_key}
         progress_history[scope_id] = entry
+    prev_ak = entry.get('attempt_key')
     samples = entry.get('samples')
     if not isinstance(samples, list):
         samples = []
@@ -1031,10 +1058,23 @@ def _update_progress_history_rate(progress_history, scope_id, now_ts, comp_u, st
 
     changed = False
     if comp_u is not None:
-        if not samples:
+        reset_hist = False
+        if attempt_key and prev_ak not in (None, '', attempt_key):
+            reset_hist = True
+        elif samples and float(comp_u) < float(samples[-1][1]):
+            reset_hist = True
+        if reset_hist:
+            samples[:] = [[float(now_ts), float(comp_u), st_low]]
+            entry['attempt_key'] = attempt_key
+            changed = True
+        elif not samples:
             samples.append([float(now_ts), float(comp_u), st_low])
+            if attempt_key:
+                entry['attempt_key'] = attempt_key
             changed = True
         else:
+            if attempt_key and not prev_ak:
+                entry['attempt_key'] = attempt_key
             last_t, last_u, last_st = samples[-1][0], samples[-1][1], samples[-1][2]
             if float(comp_u) > float(last_u) or (st_low != str(last_st) and float(comp_u) >= float(last_u)):
                 samples.append([float(now_ts), float(comp_u), st_low])
@@ -1104,7 +1144,8 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_
     recent_spu = None
     if progress_history is not None:
         scope_id = _job_scope_id(job, job)
-        recent_spu, _ = _update_progress_history_rate(progress_history, scope_id, now, comp_u, stage)
+        ak = _attempt_scope_key(job, attempt)
+        recent_spu, _ = _update_progress_history_rate(progress_history, scope_id, now, comp_u, stage, attempt_key=ak)
     eta_rem = None
     if comp_u is not None and comp_u >= 1.0 and elapsed_sec is not None and elapsed_sec > 0.0:
         spu = elapsed_sec / comp_u
@@ -1355,7 +1396,9 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
                 severe_eta = True
         if severe_eta:
             scope_id = _job_scope_id(job, row)
-            sig = hashlib.sha256(('%s:severe_eta_deviation' % scope_id).encode('utf-8')).hexdigest()[:16]
+            ak = _attempt_scope_key(job, row)
+            sig_src = ('%s:%s:severe_eta_deviation' % (scope_id, ak)) if ak else ('%s:severe_eta_deviation' % scope_id)
+            sig = hashlib.sha256(sig_src.encode('utf-8')).hexdigest()[:16]
             candidates.append({
                 'scope_id': scope_id,
                 'advisory_kind': 'severe_eta_deviation',
