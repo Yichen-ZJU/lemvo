@@ -65,13 +65,23 @@ def _attached_jobs_for_cli(root, engine_pid):
     engine_pid = int(engine_pid)
     protected = []
     seen_ids = set()
+    terminal_statuses = (
+        'succeeded', 'success', 'ok', 'complete', 'completed',
+        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
+    )
     for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
         p = root / rel
         if not p.is_file():
             continue
         raw = read(p, None)
-        if isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
+        if raw == {}:
+            jobs = []
+        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
             jobs = raw.get('jobs')
+        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), dict):
+            jobs = list(raw.get('jobs').values())
+        elif isinstance(raw, dict) and all(isinstance(v, dict) for v in raw.values()):
+            jobs = list(raw.values())
         else:
             jobs = raw
         if not isinstance(jobs, list):
@@ -81,9 +91,12 @@ def _attached_jobs_for_cli(root, engine_pid):
             if not isinstance(job, dict):
                 protected.append('invalid-job-registry')
                 continue
+            st_low = str(job.get('status') or '').strip().lower()
+            if st_low in terminal_statuses or job.get('already_harvested') is True:
+                continue
             cand_specs = (
                 ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
-                ('driver_pid', job.get('driver_pid_start') if job.get('driver_pid_start') is not None else job.get('start')),
+                ('driver_pid', job.get('driver_pid_start')),
                 ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
                 ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
                 ('current_pid', job.get('current_pid_start')),
@@ -946,21 +959,55 @@ class Owner:
                 cur_size = 0
             saved_off = self.state.get('offset')
             saved_cli = self.state.get('offset_cli') or self.state.get('cli')
-            same_cli = (
-                saved_cli is None
-                or (
-                    isinstance(saved_cli, dict)
+            same_cli = False
+            restored_off = None
+            if isinstance(saved_cli, dict):
+                same_cli = (
+                    (not saved_cli.get('exited'))
                     and str(saved_cli.get('pid') or '') == str(self.cli['pid'])
                     and str(saved_cli.get('start') or '') == str(self.cli['start'])
                     and (not saved_cli.get('stdout') or str(saved_cli.get('stdout')) == str(self.cli['stdout']))
                 )
-            )
-            if same_cli and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
-                self.state['offset'] = saved_off
+                if same_cli and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
+                    restored_off = saved_off
+            elif saved_cli is None and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
+                same_cli = True
+                if saved_off == 0:
+                    restored_off = 0
+                else:
+                    try:
+                        with Path(self.cli['stdout']).open('rb') as sfh:
+                            sfh.seek(saved_off - 1)
+                            prev_ch = sfh.read(1)
+                            if prev_ch == b'\n':
+                                restored_off = saved_off
+                            else:
+                                sfh.seek(0)
+                                prefix = sfh.read(saved_off)
+                                nl_pos = prefix.rfind(b'\n')
+                                restored_off = (nl_pos + 1) if nl_pos >= 0 else 0
+                    except OSError:
+                        restored_off = None
+            if same_cli and restored_off is not None:
+                self.state['offset'] = restored_off
                 saved_lr = self.state.get('last_result')
                 self.last_result = dict(saved_lr) if isinstance(saved_lr, dict) else {}
             else:
-                self.state['offset'] = cur_size
+                aligned_off = cur_size
+                if cur_size > 0:
+                    try:
+                        with Path(self.cli['stdout']).open('rb') as sfh:
+                            tail_start = max(0, cur_size - 1024 * 1024)
+                            sfh.seek(tail_start)
+                            chunk = sfh.read(cur_size - tail_start)
+                            nl_pos = chunk.rfind(b'\n')
+                            if nl_pos >= 0:
+                                aligned_off = tail_start + nl_pos + 1
+                            elif tail_start == 0:
+                                aligned_off = 0
+                    except OSError:
+                        aligned_off = cur_size
+                self.state['offset'] = aligned_off
                 self.last_result = {}
                 self.state['last_result'] = {}
             self.state['offset_cli'] = dict(self.cli)
@@ -1274,6 +1321,7 @@ class Owner:
                     last = str(result.get('result', ''))
                     reset = self.quota(last)
                     changed = self.science_fingerprint() != self.fingerprint_before
+                    self.state['offset_cli'] = dict(self.cli, exited=True)
                     self.cli = None
                     self.child = None
                     self.state['cli'] = None

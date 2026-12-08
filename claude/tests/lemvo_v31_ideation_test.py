@@ -590,9 +590,10 @@ class LemvoV31IdeationTests(unittest.TestCase):
         self.assertTrue(unit_next['objective_source'].startswith('active-blueprint:'))
         self.assertIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', (td_next / 'out.md').read_text(encoding='utf-8'))
 
-        # Settling execution turn transitions blueprint status to executed
+        # Settling execution turn transitions blueprint status to executed once real metrics are observed
         (td_next / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
-        work.report(td_next, 'completed', 'Executed region_zoom_v1', next_objective='Run matched follow-up', next_kind='experiment')
+        (td_next / 'metrics.json').write_text(json.dumps([{'name': 'accuracy', 'value': 0.85}]), encoding='utf-8')
+        work.report(td_next, 'completed', 'Executed region_zoom_v1', next_objective='Run matched follow-up', next_kind='experiment', metrics_file=td_next / 'metrics.json')
         work.settle(td_next, 0)
         self.assertEqual(work.load(Path('.lemvo-active-blueprint.json'))['status'], 'executed')
 

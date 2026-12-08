@@ -390,6 +390,29 @@ def contract_gate_state(root, include_resource=True, check_pause_files=False):
         return 'done', '|'.join(sorted(values & DONE_STATUSES)), runtime_wait
     if values & HUMAN_STATUSES:
         return 'human', '|'.join(sorted(values & HUMAN_STATUSES)), runtime_wait
+    sg_path = root / '.lemvo-supervisor-gate.json'
+    if sg_path.is_file():
+        sg = load_json(sg_path, None)
+        if isinstance(sg, dict):
+            sg_valid = True
+            exp_sha = str(sg.get('state_sha256') or '').strip()
+            if exp_sha and state_path.is_file():
+                try:
+                    cur_sha = hashlib.sha256(state_path.read_bytes()).hexdigest()
+                    if cur_sha != exp_sha:
+                        sg_valid = False
+                except OSError:
+                    pass
+            if sg_valid:
+                sg_kind = str(sg.get('kind') or '').strip().lower()
+                if sg_kind == 'human':
+                    if sg.get('question_id') and not runtime_wait.get('question_id'):
+                        runtime_wait['question_id'] = str(sg.get('question_id'))
+                    if sg.get('question') and not runtime_wait.get('question'):
+                        runtime_wait['question'] = str(sg.get('question'))
+                    return 'human', str(sg.get('reason') or 'SUPERVISOR_REQUEST_AUTHORIZATION'), runtime_wait
+                if include_resource and sg_kind == 'resource':
+                    return 'resource', str(sg.get('reason') or 'SUPERVISOR_CONTINUE_WAIT'), runtime_wait
     if include_resource and 'WAITING_RESOURCE' in values:
         return 'resource', 'resource', runtime_wait
     return 'ready', 'ready', runtime_wait

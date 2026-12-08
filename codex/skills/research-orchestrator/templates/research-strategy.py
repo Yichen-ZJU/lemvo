@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-VERSION = '3.2.1'
+VERSION = '3.2.2'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -3458,10 +3458,15 @@ def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val
 
 
 _CONSTRAINT_SAFETY_RE = re.compile(
-    r'\b(?:secret|credential|api[-_ ]?key|token|password|private[-_ ]?data|data[-_ ]?leak|'
-    r'other[-_ ]?user|unauthorized[-_ ]?gpu|owned[-_ ]?by|safety[-_ ]?boundary)\b',
+    r'\b(?:secret|credential|api[-_ ]?key|token|password)\b'
+    r'|(?:^|[^a-z0-9])(?:private[-_ ]?data|data[-_ ]?leak|'
+    r'other[-_ ]?user|unauthorized[-_ ]?gpu|owned[-_ ]?by|safety[-_ ]?boundary|'
+    r'exclude[-_ ]+(?:[a-z]+[-_ ]+)?(?:gpu|[0-9]+|tyq|user)|'
+    r'do[-_ ]+not[-_ ]+(?:use|touch|kill|modify|delete)|'
+    r'never[-_ ]+(?:use|touch|kill)|forbid(?:den)?|prohibit(?:ed)?)(?:$|[^a-z0-9])',
     re.I,
 )
+_INACTIVE_CONSTRAINT_STATUSES = frozenset(('resolved', 'retired', 'closed', 'inactive', 'revised_exploratory'))
 _CONSTRAINT_AGENT_LOCK_RE = re.compile(
     r'(?:answer[-_ ]?blind|human[-_ ]?review(?:er)?|independent[-_ ]?review(?:er)?|'
     r'manual[-_ ]?(?:annotation|review|relabel|check)|self[-_ ]?imposed|'
@@ -3557,14 +3562,14 @@ def _normalize_constraint_record(raw, stage='exploration', idx=0):
     protected = (auth in PROTECTED_AUTHORITIES) or (kind in ('safety_boundary', 'approved_resource_cap'))
     revisable = (
         (not protected)
-        and (status not in ('resolved', 'retired', 'closed', 'inactive'))
+        and (status not in _INACTIVE_CONSTRAINT_STATUSES)
         and (auth in ('agent_proposed', 'inferred'))
         and (not confirmation_locked)
     )
-    # Note: needs_source non-safety confirmation locks are not user-verified; mark needs_source_review=True in exploration
+    # Note: needs_source non-safety constraints are not user-verified; never auto-revise without authorization
     needs_source_review = (
         (not protected)
-        and (status not in ('resolved', 'retired', 'closed', 'inactive'))
+        and (status not in _INACTIVE_CONSTRAINT_STATUSES)
         and (auth == 'needs_source')
         and (not confirmation_locked)
     )
@@ -3617,7 +3622,7 @@ def match_constraint_for_text(constraints, text, fp=''):
     txt_s = str(text or '').strip().lower()
     ordered = sorted(
         c_list,
-        key=lambda c: 1 if c.get('status') in ('resolved', 'retired', 'closed', 'inactive') else 0,
+        key=lambda c: 1 if c.get('status') in _INACTIVE_CONSTRAINT_STATUSES else 0,
     )
     if fp_s:
         for c in ordered:
@@ -3637,7 +3642,7 @@ def match_constraint_for_text(constraints, text, fp=''):
     best_score = None
     best_c = None
     for c in ordered:
-        if c.get('status') in ('resolved', 'retired', 'closed', 'inactive'):
+        if c.get('status') in _INACTIVE_CONSTRAINT_STATUSES:
             continue
         c_toks = _constraint_meaningful_tokens(c.get('statement') or '')
         if not c_toks:
@@ -3807,7 +3812,7 @@ def parse_research_constraints(root=Path('.')):
     out['constraints'] = normalized
     out['runtime_blockers'] = []
     for rec in normalized:
-        if rec.get('status') in ('resolved', 'retired', 'closed', 'inactive'):
+        if rec.get('status') in _INACTIVE_CONSTRAINT_STATUSES:
             continue
         out['active_blockers'].append(rec)
         if rec.get('runtime_blocking') or rec.get('derived_from'):
@@ -3903,10 +3908,19 @@ def backfill_commitment_from_turns(root=Path('.'), rc_data=None, max_turns=12, e
         nxt_d = wr.get('next_task') if isinstance(wr.get('next_task'), dict) else {}
         proposed_next = str(nxt_d.get('objective') or '').strip()
         action_fp = normalize_blocker_fingerprint(proposed_next)
-        non_rt = [
-            str(x).strip() for x in (wr.get('artifact_refs') or ())
-            if x and not str(x).strip().startswith('.lemvo-') and not str(x).strip().startswith('.autoloop-')
-        ]
+        non_rt = []
+        for x in (wr.get('artifact_refs') or ()):
+            xs = str(x or '').strip().replace('\\', '/')
+            if not xs:
+                continue
+            base = xs.rsplit('/', 1)[-1]
+            if base.startswith('.lemvo-') or base.startswith('.autoloop-'):
+                continue
+            if (xs.startswith('turns/') or '/turns/' in xs) and base in (
+                'result.json', 'progress.json', 'work-result.json', 'context-plan.json', 'work-unit.json', 'manifest.json', 'receipt.json'
+            ):
+                continue
+            non_rt.append(xs)
         is_work = not (res_status == 'waiting' and not non_rt and not metrics)
 
         explicit_blk = ''
@@ -3923,13 +3937,18 @@ def backfill_commitment_from_turns(root=Path('.'), rc_data=None, max_turns=12, e
 
         if is_work:
             work_total += 1
+            same_unresolved_blocker = bool(blocker_fp and prev_blocker_fp and blocker_fp == prev_blocker_fp and res_status != 'completed')
+            effective_metrics_ev = bool(new_metrics_evidence and not same_unresolved_blocker)
             unblocked_prog = bool(
-                res_status == 'completed'
-                and not blocker_fp
-                and (new_metrics_evidence or (non_rt and (action_fp != prev_action_fp or bool(prev_blocker_fp))))
+                not blocker_fp
+                and res_status in ('completed', 'partial')
+                and (
+                    effective_metrics_ev
+                    or (non_rt and (res_status == 'completed' or bool(prev_blocker_fp) or action_fp != prev_action_fp or not proposed_next))
+                )
             )
-            blk_cleared = bool(prev_blocker_fp and not blocker_fp and res_status == 'completed')
-            ev_changed = bool(new_metrics_evidence or blk_cleared or unblocked_prog)
+            blk_cleared = bool(prev_blocker_fp and not blocker_fp and res_status in ('completed', 'partial') and (effective_metrics_ev or non_rt or res_status == 'completed'))
+            ev_changed = bool(effective_metrics_ev or blk_cleared or unblocked_prog)
             if ev_changed:
                 turns_no_dec = 0
                 act_streak = 0
@@ -5005,8 +5024,27 @@ def analyze(root=Path('.')):
     if open_commitment is None:
         open_commitment = backfill_commitment_from_turns(root, rc_data=research_constraints)
     supervisor_state = load_supervisor_state(root) or {}
+    rev_map = (open_commitment or {}).get('revised_constraints') if isinstance((open_commitment or {}).get('revised_constraints'), dict) else {}
+    rev_fps = set(str(x) for x in (supervisor_state.get('revised_blocker_fps') or ()) if x)
+    if rev_map or rev_fps:
+        for rec in research_constraints.get('constraints') or ():
+            if not isinstance(rec, dict) or rec.get('protected'):
+                continue
+            rcid = str(rec.get('id') or '')
+            rfp = str(rec.get('fingerprint') or '')
+            if (rcid and rcid in rev_map) or (rfp and (rfp in rev_map or rfp in rev_fps)):
+                rec['status'] = 'revised_exploratory'
+                rec['revisable_in_exploration'] = False
+                rec['needs_source_review'] = False
+        for lk in ('active_blockers', 'runtime_blockers', 'revisable_blockers', 'protected_blockers'):
+            research_constraints[lk] = [
+                c for c in (research_constraints.get(lk) or ())
+                if isinstance(c, dict) and c.get('status') not in _INACTIVE_CONSTRAINT_STATUSES
+            ]
     turns_no_dec = int((open_commitment or {}).get('turns_without_decision_change') or 0)
     max_no_dec = max(1, int(pol.get('max_turns_without_decision_change') or 3))
+    hist_tail = (open_commitment or {}).get('history_tail') if isinstance((open_commitment or {}).get('history_tail'), list) else []
+    latest_hist = hist_tail[-1] if hist_tail and isinstance(hist_tail[-1], dict) else {}
     commit_blocker = (open_commitment or {}).get('blocking_constraint')
     if isinstance(commit_blocker, dict) and commit_blocker.get('statement'):
         active_blk = dict(commit_blocker)
@@ -5018,8 +5056,22 @@ def analyze(root=Path('.')):
                 merged_c = dict(c_item)
                 if active_blk.get('status') == 'revised_exploratory' and not merged_c.get('protected'):
                     merged_c['status'] = 'revised_exploratory'
+                    merged_c['revisable_in_exploration'] = False
                 active_blk = merged_c
                 break
+        if (
+            turns_no_dec == 0
+            and latest_hist.get('evidence_changed')
+            and not research_constraints.get('runtime_blockers')
+            and not (open_commitment or {}).get('active_directive')
+        ):
+            active_blk = None
+        elif (
+            active_blk.get('status') == 'revised_exploratory'
+            and not (open_commitment or {}).get('last_blocker_fp')
+            and not (open_commitment or {}).get('active_directive')
+        ):
+            active_blk = None
     elif (open_commitment or {}).get('missing_answer') or (open_commitment or {}).get('last_blocker_fp'):
         miss_txt = str((open_commitment or {}).get('missing_answer') or '')
         miss_fp = str((open_commitment or {}).get('last_blocker_fp') or '')
@@ -5038,12 +5090,22 @@ def analyze(root=Path('.')):
         and (bool(blocker_fp) or action_streak >= max_no_dec)
     )
     sv_seen = supervisor_state.get('seen_blocker_states') if isinstance(supervisor_state.get('seen_blocker_states'), dict) else {}
+    sv_seen_stall = supervisor_state.get('seen_blocker_stall_versions') if isinstance(supervisor_state.get('seen_blocker_stall_versions'), dict) else {}
     cur_sv = int((open_commitment or {}).get('state_version') or 0)
-    sv_handled_ver = sv_seen.get(blocker_fp) if blocker_fp else None
-    repeated_blocker_armed = bool(
-        repeated_blocker_detected
-        and (sv_handled_ver is None or int(sv_handled_ver) < cur_sv)
-    )
+    if isinstance(open_commitment, dict) and 'stall_version' in open_commitment and sv_seen_stall:
+        cur_stall_ver = int(open_commitment.get('stall_version') or 0)
+        stall_key = blocker_fp or ('act:' + str(open_commitment.get('action_fingerprint') or ''))
+        sv_handled_stall = sv_seen_stall.get(stall_key) if stall_key else None
+        repeated_blocker_armed = bool(
+            repeated_blocker_detected
+            and (sv_handled_stall is None or int(sv_handled_stall) < cur_stall_ver)
+        )
+    else:
+        sv_handled_ver = sv_seen.get(blocker_fp) if blocker_fp else None
+        repeated_blocker_armed = bool(
+            repeated_blocker_detected
+            and (sv_handled_ver is None or int(sv_handled_ver) < cur_sv)
+        )
 
     return {
         'schema': 'lemvo-strategy-snapshot',

@@ -786,12 +786,25 @@ def attached_jobs(engine_pid):
     """Do not let CLI signal handlers cascade into a registered live experiment."""
     protected = []
     seen_ids = set()
+    terminal_statuses = (
+        'succeeded', 'success', 'ok', 'complete', 'completed',
+        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
+    )
     for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
         path = Path(rel)
         if not path.exists():
             continue
         raw = load(path)
-        jobs = raw.get('jobs') if (isinstance(raw, dict) and isinstance(raw.get('jobs'), list)) else raw
+        if raw == {}:
+            jobs = []
+        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
+            jobs = raw.get('jobs')
+        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), dict):
+            jobs = list(raw.get('jobs').values())
+        elif isinstance(raw, dict) and all(isinstance(v, dict) for v in raw.values()):
+            jobs = list(raw.values())
+        else:
+            jobs = raw
         if not isinstance(jobs, list):
             if rel == '.lemvo-jobs.json' and not protected:
                 return ['unreadable-job-registry']
@@ -803,9 +816,12 @@ def attached_jobs(engine_pid):
                     return ['invalid-job-registry']
                 protected.append('invalid-job-registry')
                 continue
+            st_low = str(job.get('status') or '').strip().lower()
+            if st_low in terminal_statuses or job.get('already_harvested') is True:
+                continue
             cand_specs = (
                 ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
-                ('driver_pid', job.get('driver_pid_start') if job.get('driver_pid_start') is not None else job.get('start')),
+                ('driver_pid', job.get('driver_pid_start')),
                 ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
                 ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
                 ('current_pid', job.get('current_pid_start')),

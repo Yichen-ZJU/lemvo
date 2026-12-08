@@ -948,32 +948,85 @@ def extract_milestones(job, attempt, root, all_jobs=None):
     return [by_id[mid] for mid in ordered_ids], unstarted, prog_meta
 
 
-def _count_jsonl_lines_bounded(path, max_bytes=33554432):
-    """Count complete, non-empty, valid JSONL records bounded by max_bytes."""
+_JSONL_PROGRESS_CACHE = {}
+
+
+def _count_jsonl_lines_bounded(path, max_bytes=536870912):
+    """Count complete, non-empty, valid JSONL records incrementally, bounded by max_bytes."""
     p = Path(path)
     try:
         st = p.stat()
         if not p.is_file() or st.st_size > max_bytes:
             return None
-        raw = p.read_bytes()
+        key = str(p.resolve())
+        use_cache = (st.st_size > 1048576)
+        with p.open('rb') as stream:
+            head_sig = stream.read(128) if use_cache else b''
+            cached = _JSONL_PROGRESS_CACHE.get(key) if use_cache else None
+            if (
+                isinstance(cached, dict)
+                and cached.get('ino') == st.st_ino
+                and cached.get('head_sig') == head_sig
+                and cached.get('size') == st.st_size
+                and cached.get('mtime_ns') == getattr(st, 'st_mtime_ns', st.st_mtime)
+            ):
+                return int(cached['count'])
+            if (
+                isinstance(cached, dict)
+                and cached.get('ino') == st.st_ino
+                and cached.get('head_sig') == head_sig
+                and cached.get('size', 0) < st.st_size
+                and cached.get('offset', 0) <= st.st_size
+            ):
+                scan_from = int(cached['offset'])
+                cnt = int(cached['count'])
+            else:
+                scan_from = 0
+                cnt = 0
+            stream.seek(scan_from)
+            buf = b''
+            cur_off = scan_from
+            last_nl_off = scan_from
+            first_line = (scan_from == 0)
+            while True:
+                chunk = stream.read(262144)
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    nl_idx = buf.find(b'\n')
+                    if nl_idx < 0:
+                        break
+                    line = buf[:nl_idx]
+                    buf = buf[nl_idx + 1:]
+                    cur_off += nl_idx + 1
+                    last_nl_off = cur_off
+                    if first_line:
+                        first_line = False
+                        if line.startswith(b'\xef\xbb\xbf'):
+                            line = line[3:]
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if not (s.startswith(b'{') or s.startswith(b'[')):
+                        continue
+                    try:
+                        json.loads(s.decode('utf-8'))
+                        cnt += 1
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+        if use_cache:
+            _JSONL_PROGRESS_CACHE[key] = {
+                'ino': st.st_ino,
+                'head_sig': head_sig,
+                'size': st.st_size,
+                'mtime_ns': getattr(st, 'st_mtime_ns', st.st_mtime),
+                'offset': last_nl_off,
+                'count': cnt,
+            }
+        return cnt
     except OSError:
         return None
-    last_nl = raw.rfind(b'\n')
-    if last_nl < 0:
-        return 0
-    cnt = 0
-    for line in raw[:last_nl].splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if not (s.startswith(b'{') or s.startswith(b'[')):
-            continue
-        try:
-            json.loads(s.decode('utf-8'))
-            cnt += 1
-        except (ValueError, UnicodeDecodeError):
-            continue
-    return cnt
 
 
 _COLD_START_STAGES = frozenset(('loading', 'compiling', 'warmup', 'init', 'starting'))
@@ -1105,7 +1158,8 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_
     started = attempt.get('started_epoch') if attempt.get('resumed') and attempt.get('started_epoch') else job.get('started_epoch')
     started_f = _to_float_opt(started)
     elapsed_sec = max(0.0, float(now) - started_f) if started_f is not None else None
-    stage = ms_meta.get('stage') if ms_meta.get('stage') is not None else job.get('stage')
+    dyn_stage = ms_meta.get('stage')
+    stage = dyn_stage if dyn_stage is not None else job.get('stage')
     comp_u = _to_float_opt(ms_meta.get('completed_units') if ms_meta.get('completed_units') is not None else job.get('completed_units'))
     tot_u = _to_float_opt(ms_meta.get('total_units') if ms_meta.get('total_units') is not None else (
         job.get('total_units') or job.get('total_items') or job.get('target_items')
@@ -1132,6 +1186,14 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_
                 if lcnt is not None:
                     comp_u = float(lcnt)
                     unit_name = unit_name or 'items'
+    if (
+        dyn_stage is None
+        and str(stage or '').strip().lower() in _COLD_START_STAGES
+        and job.get('completed_units') is None
+        and comp_u is not None
+        and comp_u >= 1.0
+    ):
+        stage = 'running'
     if tot_u is None:
         inferred_tot = _infer_total_units_from_manifest(job, root)
         if inferred_tot is not None:

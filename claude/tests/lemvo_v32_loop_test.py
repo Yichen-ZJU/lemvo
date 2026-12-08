@@ -50,10 +50,12 @@ class LemvoV32LoopTests(unittest.TestCase):
         self._saved_env = {}
         for k in (
             'LEMVO_MESSAGE_KIND', 'LEMVO_SUPERVISOR_MOCK_JSON', 'LEMVO_PI_MOCK_VERDICT_JSON',
+            'LEMVO_PI_ARBITER_MODE',
             'LEMVO_MAX_TURNS_WITHOUT_DECISION_CHANGE', 'LEMVO_SUPERVISOR_MODE',
             'LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS',
         ):
             self._saved_env[k] = os.environ.pop(k, None)
+        os.environ['LEMVO_PI_ARBITER_MODE'] = 'off'
 
     def tearDown(self):
         for k, v in self._saved_env.items():
@@ -1057,6 +1059,247 @@ class LemvoV32LoopTests(unittest.TestCase):
         with raw.open('ab') as fh:
             fh.write(b'2}\n\nmalformed\n')
         self.assertEqual(job_events._count_jsonl_lines_bounded(raw), 2)
+
+    def test_v322_empty_completed_next_task_retry_and_untagged_partial_binding(self):
+        (self.root / 'CHARTER.md').write_text('Compare mechanisms.\n', encoding='utf-8')
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Measure mechanism A\nprep:\n  next_min_probe: Old alpha sweep\n',
+            encoding='utf-8',
+        )
+        bp = work._blueprint_payload('t0', 'PIVOT_ARCHITECTURE', {
+            'selected_candidate': {'family_id': 'branch-a', 'operator_diff': 'Implement mechanism A'},
+        }, smod=strategy)
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+
+        # 1) Empty completed turn WITH next_task (with or without progress.json) MUST NOT bypass active blueprint
+        td1 = self.root / 'turns/t_empty_nxt'
+        td1.mkdir(parents=True, exist_ok=True)
+        work.prepare(td1, self.input, td1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (td1 / 'progress.json').write_text(json.dumps({'progress': False, 'changes': []}), encoding='utf-8')
+        (td1 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'}), encoding='utf-8')
+        (td1 / 'work-result.json').write_text(json.dumps({
+            'status': 'completed', 'summary': 'Reviewed only.',
+            'artifact_refs': [], 'metrics': [], 'limitations': [],
+            'next_task': {'kind': 'experiment', 'objective': 'Run old alpha sweep'},
+        }), encoding='utf-8')
+        work.settle(td1, 0, '.autoloop-session-id')
+        self.assertEqual(work.load(work.ACTIVE_BLUEPRINT)['status'], 'pending_execution')
+        td1b = self.root / 'turns/t_next_chk'
+        plan1b = work.prepare(td1b, self.input, td1b / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        self.assertEqual(plan1b['blueprint_dispatched_turn_id'], 't0')
+        self.assertNotIn('old alpha sweep', work.load(td1b / 'work-unit.json')['objective'].lower())
+
+        # Without progress.json either:
+        td1c = self.root / 'turns/t_no_prog'
+        td1c.mkdir(parents=True, exist_ok=True)
+        work.prepare(td1c, self.input, td1c / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (td1c / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td1c / 'work-result.json').write_text(json.dumps({
+            'status': 'completed', 'summary': 'Done without deliverables', 'artifact_refs': [], 'metrics': [],
+        }), encoding='utf-8')
+        work.settle(td1c, 0, '.autoloop-session-id')
+        self.assertEqual(work.load(work.ACTIVE_BLUEPRINT)['status'], 'pending_execution')
+
+        # 2) Partial turn launching an untagged newly created job binds to named blueprint
+        td2 = self.root / 'turns/t_partial_job'
+        td2.mkdir(parents=True, exist_ok=True)
+        work.prepare(td2, self.input, td2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (self.root / 'src').mkdir(exist_ok=True)
+        (self.root / 'src/run_a.py').write_text('print(1)\n', encoding='utf-8')
+        (td2 / 'progress.json').write_text(json.dumps({'progress': True, 'changes': [{'path': 'src/run_a.py'}]}), encoding='utf-8')
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'untagged-v1', 'status': 'running', 'pid': os.getpid()},
+        ]), encoding='utf-8')
+        (td2 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'}), encoding='utf-8')
+        (td2 / 'work-result.json').write_text(json.dumps({
+            'status': 'partial', 'summary': 'Edited run_a.py and started job', 'artifact_refs': ['src/run_a.py'], 'metrics': [],
+        }), encoding='utf-8')
+        work.settle(td2, 0, '.autoloop-session-id')
+        bp2 = work.load(work.ACTIVE_BLUEPRINT)
+        self.assertEqual(bp2['status'], 'running_job')
+        self.assertIn('untagged-v1', bp2['bound_run_ids'])
+
+        # 3) Failed v1 job does NOT poison subsequent succeeded retry v2 in bound_run_ids
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'untagged-v1', 'status': 'failed'},
+        ]), encoding='utf-8')
+        (self.root / '.lemvo-jobs-history.jsonl').write_text(json.dumps({'run_id': 'untagged-v1', 'status': 'failed'}) + '\n', encoding='utf-8')
+        td_r2 = self.root / 'turns/t_retry2'
+        td_r2.mkdir(parents=True, exist_ok=True)
+        work.prepare(td_r2, self.input, td_r2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([
+            {'run_id': 'untagged-v2', 'status': 'running', 'pid': os.getpid()},
+        ]), encoding='utf-8')
+        (td_r2 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0, 'next_action': 'waiting_jobs'}), encoding='utf-8')
+        (td_r2 / 'work-result.json').write_text(json.dumps({'status': 'waiting', 'summary': 'Relaunched v2', 'artifact_refs': [], 'metrics': []}), encoding='utf-8')
+        work.settle(td_r2, 0, '.autoloop-session-id')
+        (self.root / '.lemvo-jobs.json').write_text(json.dumps([{'run_id': 'untagged-v2', 'status': 'succeeded'}]), encoding='utf-8')
+        with (self.root / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({'run_id': 'untagged-v2', 'status': 'succeeded'}) + '\n')
+        td_r3 = self.root / 'turns/t_retry3'
+        td_r3.mkdir(parents=True, exist_ok=True)
+        work.prepare(td_r3, self.input, td_r3 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        (self.root / 'results.tsv').write_text('ok\n', encoding='utf-8')
+        (td_r3 / 'progress.json').write_text(json.dumps({'progress': True, 'changes': [{'path': 'results.tsv'}]}), encoding='utf-8')
+        (td_r3 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.settle(td_r3, 0, '.autoloop-session-id')
+        bp_done = work.load(work.ACTIVE_BLUEPRINT)
+        self.assertEqual(bp_done['status'], 'executed')
+        self.assertTrue(bp_done['deliverable_verified'])
+        self.assertEqual(bp_done['completion_basis'], 'bound_job_succeeded')
+
+    def test_v322_constraint_revision_compliance_auth_gate_and_safety_authority(self):
+        # 1) Underscore GPU exclusion constraint is protected and needs_source cannot auto-revise
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Train safely\nresearch_plan:\n  stage: exploration\n  constraints:\n'
+            '    - MULTI_GPU_1_2_3_EXCLUDE_TYQ_0_4\n'
+            '    - id: vague_rule\n      statement: Keep batch size fixed until source checked\n      authority: needs_source\n      status: active\n',
+            encoding='utf-8',
+        )
+        rc = strategy.parse_research_constraints(self.root)
+        by_stmt = dict((c['statement'], c) for c in rc['constraints'])
+        self.assertTrue(by_stmt['MULTI_GPU_1_2_3_EXCLUDE_TYQ_0_4']['protected'])
+        self.assertEqual(by_stmt['MULTI_GPU_1_2_3_EXCLUDE_TYQ_0_4']['authority'], 'safety_inherent')
+        self.assertFalse(by_stmt['Keep batch size fixed until source checked']['revisable_in_exploration'])
+
+        # 2) REVISE_AGENT_CONSTRAINT followed by compliant partial coding turn clears cleanly (no REQUEST_AUTHORIZATION loop)
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Visual OPD\nresearch_plan:\n  stage: exploration\n  constraints:\n'
+            '    - id: audit_gate\n      kind: confirmation_lock\n      statement: Awaiting manual correspondence verification before training\n      authority: agent_proposed\n      status: active\n'
+            'prep:\n  ready_blocker: Awaiting manual correspondence verification before training\n',
+            encoding='utf-8',
+        )
+        for i in range(1, 4):
+            self._run_turn_with_result(
+                't_rev_%d' % i, work_status='partial',
+                summary='Audit %d' % i, limitations=['Awaiting manual correspondence verification before training'],
+                changed_files=['audit_%d.py' % i],
+            )
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REVISE_AGENT_CONSTRAINT', 'target_constraint_id': 'audit_gate',
+            'next_action': 'Launch smoke training on GPU 3 immediately', 'rationale': 'Self-imposed lock',
+        })
+        td4 = self.root / 'turns/t_rev_4'
+        work.prepare(td4, self.input, td4 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+        (self.root / 'src').mkdir(exist_ok=True)
+        (self.root / 'src/train_gpu3.py').write_text('print(3)\n', encoding='utf-8')
+        (td4 / 'progress.json').write_text(json.dumps({'progress': True, 'changes': [{'path': 'src/train_gpu3.py'}]}), encoding='utf-8')
+        (td4 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        (td4 / 'work-result.json').write_text(json.dumps({
+            'status': 'partial', 'summary': 'Wrote train_gpu3.py with caveat',
+            'artifact_refs': ['src/train_gpu3.py'], 'metrics': [], 'limitations': [],
+            'next_task': {'kind': 'experiment', 'objective': 'Run GPU 3 smoke script'},
+        }), encoding='utf-8')
+        work.settle(td4, 0, '.autoloop-session-id')
+        snap5 = strategy.analyze(self.root)
+        self.assertIsNone(snap5['active_blocking_constraint'])
+        self.assertFalse(snap5['repeated_blocker_armed'])
+        td5 = self.root / 'turns/t_rev_5'
+        plan5 = work.prepare(td5, self.input, td5 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        self.assertFalse(plan5['supervisor_invoked'])
+
+        # 3) REQUEST_AUTHORIZATION writes .lemvo-supervisor-gate.json so contract_gate_state stops controller immediately, then clears on user wake
+        lc = _load(TPL_DIR / 'lemvo_common.py', 'lemvo_v322_lc')
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Shared host\nresearch_plan:\n  stage: exploration\n  constraints:\n'
+            '    - id: gpu_bound\n      kind: safety_boundary\n      statement: Do not touch GPU 0 owned by tyq\n      authority: user_explicit\n      status: active\n',
+            encoding='utf-8',
+        )
+        os.environ['LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS'] = '1'
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REQUEST_AUTHORIZATION', 'target_constraint_id': 'gpu_bound',
+            'next_action': 'Ask user for GPU slot', 'authorization_gap': 'No authorized free GPU',
+        })
+        td_auth = self.root / 'turns/t_auth_gate'
+        work.prepare(td_auth, self.input, td_auth / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+        os.environ.pop('LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS', None)
+        self.assertEqual(lc.contract_gate_state(self.root)[0], 'human')
+        os.environ['LEMVO_MESSAGE_KIND'] = 'user'
+        try:
+            td_usr = self.root / 'turns/t_usr_wake'
+            work.prepare(td_usr, self.input, td_usr / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        finally:
+            os.environ.pop('LEMVO_MESSAGE_KIND', None)
+        self.assertEqual(lc.contract_gate_state(self.root)[0], 'ready')
+
+    def test_v322_fallback_coding_no_false_stall_metric_masking_and_telemetry_boundaries(self):
+        # 1) 4 consecutive fallback partial coding turns on an active blueprint -> 0 stall
+        (self.root / 'research-state.yaml').write_text('project:\n  objective: Build model\nresearch_plan:\n  stage: exploration\n', encoding='utf-8')
+        bp = work._blueprint_payload('t0', 'PIVOT_ARCHITECTURE', {
+            'selected_candidate': {'family_id': 'arch_v1', 'operator_diff': 'Implement adapter'},
+        }, smod=strategy)
+        work.atomic(work.ACTIVE_BLUEPRINT, bp)
+        for i in range(1, 5):
+            self._run_turn_with_result('t_fb_%d' % i, work_status='partial', is_fallback=True, changed_files=['step%d.py' % i])
+        snap_fb = strategy.analyze(self.root)
+        self.assertEqual(snap_fb['turns_without_decision_change'], 0)
+        self.assertFalse(snap_fb['repeated_blocker_detected'])
+
+        # 2) Varying dummy audit metric cannot mask same explicit unresolved blocker
+        (self.root / 'research-state.yaml').write_text(
+            'research_plan:\n  stage: exploration\n  constraints:\n'
+            '    - id: audit_lock\n      kind: confirmation_lock\n      statement: Awaiting manual correspondence verification\n      authority: agent_proposed\n      status: active\n',
+            encoding='utf-8',
+        )
+        if work.COMMITMENT_STATE.exists():
+            work.COMMITMENT_STATE.unlink()
+        if work.ACTIVE_BLUEPRINT.exists():
+            work.ACTIVE_BLUEPRINT.unlink()
+        for i in range(1, 5):
+            self._run_turn_with_result(
+                't_mask_%d' % i, work_status='partial',
+                summary='Still blocked on manual review',
+                limitations=['Awaiting manual correspondence verification'],
+                changed_files=['audit.py'],
+                metrics=[{'checked': 2, 'pass_idx': i}],
+            )
+        snap_m = strategy.analyze(self.root)
+        self.assertGreaterEqual(snap_m['turns_without_decision_change'], 3)
+        self.assertTrue(snap_m['repeated_blocker_armed'])
+
+        # 3) Non-sticky static cold-start stage transitions once real JSONL units arrive; incremental >32MiB scan stays valid
+        big = self.root / 'big.jsonl'
+        big.write_bytes(b'\xef\xbb\xbf{"id":1}\n{"id":2}\n')
+        self.assertEqual(job_events._count_jsonl_lines_bounded(big), 2)
+        jp = {'name': 'j1', 'run_id': 'j1', 'stage': 'loading', 'total_units': 10, 'started_epoch': 100, 'raw_result_file': str(big)}
+        pg = job_events._extract_job_progress(jp, {}, self.root, {}, [], 200)
+        self.assertEqual(pg.get('stage'), 'running')
+        self.assertIn('eta_remaining_sec', pg)
+
+    @unittest.skipIf(os.name == 'nt', 'Linux /proc & adopt offset rewind test')
+    def test_v322_linux_adopt_newline_rewind_and_empty_dict_watchdog(self):
+        no = _load(NATIVE_OWNER_PATH, 'lemvo_v322_no')
+        # 1) Empty dict {} in .runtime-events/jobs.json must NOT permanently disable watchdog
+        (self.root / '.runtime-events').mkdir(parents=True, exist_ok=True)
+        (self.root / '.runtime-events/jobs.json').write_text('{}', encoding='utf-8')
+        self.assertEqual(no._attached_jobs_for_cli(self.root, os.getpid()), [])
+
+        # 2) Legacy offset landing mid-line in new CLI stdout rewinds to newline boundary and captures turn.completed
+        sub = Path(tempfile.mkdtemp(prefix='lemvo-v322-adopt-'))
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], cwd=str(sub),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            so = sub / 'native-stdout.jsonl'
+            line1 = '{"type":"thread.started"}\n'
+            line2 = '{"type":"turn.completed","usage":{"output_tokens":11}}\n'
+            so.write_text(line1 + line2, encoding='utf-8')
+            owner1 = no.Owner(sub, engine='codex')
+            # Offset=45 cuts inside line2; must rewind to len(line1) and NOT lose turn.completed!
+            no.save(owner1.path, {'offset': len(line1) + 18, 'consumed': {}})
+            ident = no.identity(proc.pid)
+            no.save(sub / 'EXECUTION_PRODUCER.json', {'pid': proc.pid, 'start': ident['start'], 'stdout': str(so)})
+            owner2 = no.Owner(sub, engine='codex')
+            self.assertTrue(owner2.adopt())
+            owner2.consume_stream()
+            self.assertEqual(owner2.last_result.get('subtype'), 'success')
+            self.assertEqual((owner2.last_result.get('usage') or {}).get('output_tokens'), 11)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+            shutil.rmtree(str(sub), ignore_errors=True)
 
 
 if __name__ == '__main__':

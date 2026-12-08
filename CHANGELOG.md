@@ -1,3 +1,18 @@
+## 2026-12-08 (v3.2.2) — Release Bundle Layout, Blueprint Retry/Empty-Handoff Guards, Constraint Authority & Supervisor Human Gate
+
+- **Release bundle layout & `purge`**: restored top-level `templates/` alongside `skills/research-orchestrator/` inside release bundles so `~/.lemvo/lemvo-run.sh` and companion symlinks resolve cleanly across all hosts; added `.lemvo-commitment-state.json`, `.lemvo-supervisor-state.json`, `.lemvo-supervisor-decisions.jsonl`, `.lemvo-supervisor-gate.json`, and `.lemvo-jobs-progress-history.json` to `lemvo-run.sh purge`.
+- **`work-unit.py` + `lemvo_common.py`**: stopped empty `completed` turns with a `next_task` (or missing `progress.json`) from bypassing open experiment blueprints (`completed_claim_without_deliverable`); ordered retry evaluation (`_latest_bound_job_succeeded`) so a prior failed `v1` attempt no longer poisons a succeeded `v2` attempt in `bound_run_ids`; bound newly launched untagged jobs on `partial` blueprint turns; persisted `.lemvo-supervisor-gate.json` so `REQUEST_AUTHORIZATION` transitions `contract_gate_state` directly into `WAITING_USER` without burning worker turns and auto-clears on user wake or YAML edits; disallowed deterministic auto-revision on unverified `needs_source` constraints; excluded already-revised exploratory blockers from being resurrected by stale `research-state.yaml` `ready_blocker` fields; prevented healthy multi-turn fallback coding on active blueprints from tripping false stagnation while blocking varying dummy metrics from masking an unresolved explicit blocker.
+- **`research-strategy.py`**: fixed `_CONSTRAINT_SAFETY_RE` boundaries to recognize underscore-joined exclusion/ownership constraints (e.g., `MULTI_GPU_1_2_3_EXCLUDE_TYQ_0_4`), excluded `revised_exploratory` constraints from active blockers, tracked `stall_version` for Supervisor arming, and self-healed stale zero-stall `blocking_constraint` snapshots.
+- **`native-event-owner.py`, `runtime-support.py`, `job-events.py`**: supported `{}` and dict-keyed `.runtime-events/jobs.json` registries and strict `driver_pid_start` checks in watchdog child protection while skipping terminal/harvested jobs; marked exited CLIs on `offset_cli` and verified newline alignment on legacy mid-line offsets in `adopt()`; added incremental chunked JSONL counting past 32 MiB (`_count_jsonl_lines_bounded`) and cleared sticky static cold-start `stage` values once real JSONL units advance.
+
+## 2026-12-08 (v3.2.1) — Watchdog Native Registry, Adopt Offset Replay, Branch-Scoped Blueprints & Targeted Constraint Governance
+
+- Fixed native `.runtime-events/jobs.json` child protection in `native-event-owner.py` / `runtime-support.py`, preserved `offset_cli` and `last_result` across same-CLI adoptions, isolated blueprint job/ledger/directive settlement by `family_id`, prevented `REVISE_AGENT_CONSTRAINT` cross-constraint corruption and `REQUEST_AUTHORIZATION` `next_action` leakage, enforced optimistic `state_version` aborts, backfilled commitment stagnation from historical turns, and isolated per-attempt retry throughput + JSONL parsing in `job-events.py`.
+
+## 2026-12-08 (v3.2) — Closed-Loop Blueprint Settlement, Commitment/Constraint Governance & Event-Driven Supervisor
+
+- Introduced `.lemvo-active-blueprint.json` lifecycle handoffs (`pending_execution` → `implementing` → `running_job` → `executed`), `.lemvo-commitment-state.json` cross-turn blocker/action fingerprinting, clean-context event-driven Supervisor arbitration with protected safety guardrails, and steady-state long-job ETA telemetry (`recent_sec_per_unit`).
+
 ## 2026-12-07 (v3.0.11) — Milestone Child-ID/Attempt/Stream/Scope Hardening, Native Batch Delivery & Strategy Harvest/Seed/Comparator Fixes
 
 - `job-events.py`: honored `parent_run_id`/`parent_job_id` when child milestone artifacts carry distinct nested `run_id` values (`nested_run_ids`), preferred explicit arm/dict keys over parent `run_id` (`distinct_arms`), recognized `'attempt'` on progress containers (`retry_container`), let referenced result failure/non-zero `exit_code` override default JSONL `'completed'` envelopes (`failed_references`), replaced the 1 MiB JSONL abort cap with bounded streaming scan (`growing_event_stream`), disambiguated sibling `*-progress.json` prefix matches (`unscoped_autodiscovery`), switched `_file_content_sig` to chunked streaming SHA-256 up to 32 MiB (`identical_large_eval_rewrites`), loaded structured ledger entries in `publish_telemetry_advisories()` (`dispatch_harvest`), and added `reconcile_non_terminal_job_list()` for native-only registries.
@@ -31,7 +46,7 @@
 
 - Added `skills/research-orchestrator/templates/research-strategy.py` across all 4 distribution trees: tracks intervention tiers (`T0` replicate/compute scaling, `T1` hyperparameter/weight/coef tweaks, `T2` new objective/data/inference mechanisms, `T3` architecture/representation leaps), separates noise-band perturbations from true breakthroughs (retaining `r29 A7` small signals without resetting stagnation), checks duplicate config fingerprints (`check-dup`), tracks orthogonal `exploit`/`explore` portfolio slots with `INCUBATING` protection, and persists `logs/failure-taxonomy.jsonl`.
 - Integrated `research-strategy.py` into `work-unit.py` (`prepare` injects `RESEARCH STRATEGY LEDGER`, arms `kind=macro_review` fresh sessions when `incremental_streak >= macro_review_threshold` while respecting user guidance, waiting jobs, and active runs; `settle` marks one-shot completion via `mark_macro_review`; `report` supports `--tier`/`--family`), `lemvo-run.sh purge` (archives `.lemvo-strategy-state.json` safely), and `autoloop-reference.sh` (removes minimal-probe incremental framing from cold-start prompt recovery).
-- Modularized `skills/research-orchestrator/SKILL.md` (>55% leaner per-turn prompt footprint) with `references/macro-strategy.md` and `references/verdict-and-gates.md`, upgraded `experiment-forge/references/contract.md` (`v2.3`), `skills/autoresearch/SKILL.md` (`incubate`/`leap` moves), `skills/experiment-forge/SKILL.md`, `templates/research-state.yaml`, and Pro `autoscientist/system/templates/ROLE-ANALYST.md` while preserving all `r29` gates and `results.tsv` schema.
+- Modularized `skills/research-orchestrator/SKILL.md` (>55% leaner per-turn prompt footprint) with `references/macro-strategy.md` and `references/verdict-and-gates.md`, upgraded `experiment-forge/references/contract.md` (`v2.3`), `skills/autoresearch/SKILL.md` (`incubate`/`leap` moves), `skills/experiment-forge/SKILL.md`, and `templates/research-state.yaml` while preserving all `r29` gates and `results.tsv` schema.
 - Upgraded `console/` (`collector.py`), `desktop/` (`remote_codex_bridge.py`), and `scripts/check-runtime-drift.py` (Python 3.6 compatible, 12 canonical templates + 5 shared skill/contract docs), plus `tests/research_strategy_test.py` and `tests/installer_test.sh` across all 4 trees.
 
 ## 2026-11-23 — Idle settlement, job-event hardening, cross-tree parity and companion observability
@@ -62,7 +77,7 @@
 
 - Carry neighboring methods' actual operations, inputs/outputs and necessary conditions into generation, then adapt them to target conditions rather than adding citations after drafting.
 - Reuse the existing candidate schema and read-only context helper; optional repeatable --methods forwards source notes before candidates, preserving legacy calls and missing-note fallback. Explicit UTF-8 output supports Windows consumers.
-- Connect literature assets, brainstorming, orchestrator, Forge/Autoresearch, native Arbor skill/freeform prompts and AutoScientists analyst handoff. No new research stage, role, source quota or novelty gate.
+- Connect literature assets, brainstorming, orchestrator, and Forge/Autoresearch interfaces. No new research stage, role, source quota or novelty gate.
 - Relevant context tests pass in all four distributions; a fresh real-model Reframe run consumed method excerpts through the helper and used them in concrete adapted operations. Source-conditioned generation only; no training or end-to-end automatic retrieval claim.
 - Existing research/review step order, runtime, authorization and project state remain intact.
 
@@ -70,7 +85,7 @@
 
 - Extend existing ideation with concrete operator, supervision, objective, representation and information-flow design moves inspired by ResearchStudio.
 - Turn a seed paper into implementable candidates and first development comparisons; reuse current candidate/experiment interfaces without new gates, quotas or review roles.
-- Route public Claude/Codex and Pro ideation; cover native Arbor skill/freeform prompts and the AutoScientists analyst handoff.
+- Route public Claude/Codex ideation to concrete mechanism generation and handoffs.
 - Real-model demonstration on Reframe (2611.12886) generated three methods and revised local objective/provenance/accounting issues in the same session. Full source supplied inline after isolated CLI tool-read failures; not an automatic-loading or training-success benchmark.
 - Existing full research/review workflows, runtime state and experiment permissions unchanged.
 
