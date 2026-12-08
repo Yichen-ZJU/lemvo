@@ -45,7 +45,7 @@ class StrategyEngineTests(unittest.TestCase):
             for k in (
                 'LEMVO_MESSAGE_KIND', 'LEMVO_CURRENT_MESSAGE_PATH',
                 'LEMVO_MACRO_REVIEW_THRESHOLD', 'LEMVO_MACRO_REVIEW_MODE',
-                'LEMVO_RESOURCE_WAKE',
+                'LEMVO_MACRO_REVIEW_AUTO_ESCALATE', 'LEMVO_RESOURCE_WAKE',
             )
         }
         for k in self.saved_env:
@@ -536,7 +536,8 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertNotIn('steer_vec_v5', audits)
         self.assertIn('Tier audit downgrades', strategy.render_ledger_text(snap))
 
-        # was_waiting + pending receipt + auto-escalated streak => MACRO REVIEW HARVEST GATE (not suppressed!)
+        # was_waiting + pending receipt + opt-in auto-escalated streak => MACRO REVIEW HARVEST GATE
+        os.environ['LEMVO_MACRO_REVIEW_AUTO_ESCALATE'] = '1'
         (self.root / '.lemvo-last-work-result.json').write_text(json.dumps({'status': 'waiting', 'summary': 'waiting gpu'}), encoding='utf-8')
         rcpt_dir = self.root / '.lemvo-receipts'
         rcpt_dir.mkdir()
@@ -565,6 +566,7 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertIn('OUTER_MACRO_REVIEW', (td2 / 'out.md').read_text(encoding='utf-8'))
 
     def test_multi_turn_advisory_then_auto_escalates_via_cumulative_streak(self):
+        os.environ['LEMVO_MACRO_REVIEW_AUTO_ESCALATE'] = '1'
         (self.root / '.lemvo-strategy-policy.json').write_text(
             json.dumps({'macro_review_threshold': 3, 'macro_review_mode': 'advisory', 'noise_band': 0.05}),
             encoding='utf-8',
@@ -612,6 +614,9 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertIn('OUTER_MACRO_REVIEW', (td2 / 'out.md').read_text(encoding='utf-8'))
 
     def test_sandbox_graduation_gate_and_real_benchmark_reset_and_opt_out(self):
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'macro_review_mode': 'gate'}), encoding='utf-8'
+        )
         Path('research-state.yaml').write_text(
             'project:\n  objective: Improve real VLM benchmarks\nprep:\n  next_min_probe: continue dev24 tuning\n',
             encoding='utf-8',
@@ -669,7 +674,7 @@ class StrategyEngineTests(unittest.TestCase):
         td2.mkdir(parents=True)
         plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
         self.assertFalse(plan2['sandbox_graduation_triggered'])
-        self.assertIn('SANDBOX GRADUATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+        self.assertIn('SANDBOX FIDELITY NOTE', (td2 / 'out.md').read_text(encoding='utf-8'))
 
         # Logging >=2 more toy runs immediately re-arms the hard gate
         with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
@@ -697,7 +702,7 @@ class StrategyEngineTests(unittest.TestCase):
         with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
             for k in range(6):
                 fh.write(json.dumps({'exp_id': 'synth_allowed_%d' % k, 'family_id': 'opd', 'split': 'fresh_synthetic_dev24', 'intervention_tier': 'T1', 'metric': 0.75, 'outcome': 'NULL'}) + '\n')
-        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'allow_synthetic_campaign': True}), encoding='utf-8')
+        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'macro_review_mode': 'gate', 'allow_synthetic_campaign': True}), encoding='utf-8')
         snap_opt = strategy.analyze(self.root)
         self.assertEqual(snap_opt['consecutive_toy_runs'], 6)
         self.assertFalse(snap_opt['sandbox_graduation_armed'])
@@ -763,6 +768,9 @@ class StrategyEngineTests(unittest.TestCase):
         )
 
     def test_job_history_fallback_and_model_scale_graduation_gate(self):
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'macro_review_mode': 'gate'}), encoding='utf-8'
+        )
         Path('CHARTER.md').write_text(
             '# Charter\n'
             'Hardware: 1x RTX A5000 (24 GB VRAM)\n'
@@ -825,7 +833,7 @@ class StrategyEngineTests(unittest.TestCase):
         td2.mkdir(parents=True)
         plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
         self.assertFalse(plan2['model_scale_graduation_triggered'])
-        self.assertIn('MODEL SCALE GRADUATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+        self.assertIn('MODEL SCALE NOTE', (td2 / 'out.md').read_text(encoding='utf-8'))
 
         # Adding 2 more 0.8B runs re-arms
         with (self.root / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as fh:
@@ -840,12 +848,12 @@ class StrategyEngineTests(unittest.TestCase):
 
         # Explicit allow_small_model_campaign opt-out suppresses model scale gate
         (self.root / '.lemvo-strategy-policy.json').write_text(
-            json.dumps({'allow_small_model_campaign': True}), encoding='utf-8'
+            json.dumps({'macro_review_mode': 'gate', 'allow_small_model_campaign': True}), encoding='utf-8'
         )
         snap_opt_small = strategy.analyze(self.root)
         self.assertFalse(snap_opt_small['small_model_retention_detected'])
         self.assertFalse(snap_opt_small['model_scale_graduation_armed'])
-        (self.root / '.lemvo-strategy-policy.json').unlink()
+        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'macro_review_mode': 'gate'}), encoding='utf-8')
 
         # OPD 3B + 7B jobs must NOT false-positive on small-model gate and reset prior streak
         with (self.root / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as fh:
@@ -896,6 +904,9 @@ class StrategyEngineTests(unittest.TestCase):
         self.assertFalse(snap_clear['sandbox_retention_detected'])
 
     def test_diagnostic_churn_gate_and_metric_rotation_streak_preservation(self):
+        (self.root / '.lemvo-strategy-policy.json').write_text(
+            json.dumps({'macro_review_mode': 'gate'}), encoding='utf-8'
+        )
         Path('research-state.yaml').write_text(
             'project:\n  objective: Improve reasoning accuracy\n'
             'prep:\n  next_min_probe: Run wording sensitivity sweep 9\n',
@@ -951,7 +962,7 @@ class StrategyEngineTests(unittest.TestCase):
         td2.mkdir(parents=True)
         plan2 = work.prepare(td2, 'inp.md', td2 / 'out.md', 'codex')
         self.assertFalse(plan2['diagnostic_churn_triggered'])
-        self.assertIn('DIAGNOSTIC CHURN MITIGATION IN PROGRESS', (td2 / 'out.md').read_text(encoding='utf-8'))
+        self.assertIn('DIAGNOSTIC COUNT NOTE', (td2 / 'out.md').read_text(encoding='utf-8'))
 
         # Substantive non-diag T2 run resets diagnostic churn
         with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:

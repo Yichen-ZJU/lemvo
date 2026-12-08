@@ -1011,9 +1011,17 @@ def _invoke_readonly_cli(engine, prompt_txt, timeout_sec, err_log_path):
 
 
 def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi_arbiter=False, prefetched_lit=None):
-    """Run de-anchored dual-Explorer (G02 vs G03/G05 T3) -> anti-conservative PI Selector tournament."""
+    """Run opt-in de-anchored dual-Explorer -> PI Selector tournament when explicitly enabled."""
     mock_spec = os.environ.get('LEMVO_IDEATION_MOCK_TOURNAMENT_JSON')
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
+        return None
+    env_tourn = str(os.environ.get('LEMVO_IDEATION_TOURNAMENT') or '').strip().lower()
+    tourn_enabled = bool(
+        mock_spec
+        or env_tourn in ('1', 'true', 'yes', 'on')
+        or (isinstance(strategy, dict) and strategy.get('ideation_tournament_enabled') is True)
+    )
+    if not tourn_enabled:
         return None
     if not run_pi_arbiter and not mock_spec:
         return None
@@ -1058,12 +1066,12 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
             '"insightpro_collide_queries":[{"anomaly":"...","exclude_domain":"..."}]}\n\nCLEAN_PACKET:\n' + packet_str
         )
         prompt_b = (
-            'You are Isolated Explorer B (G03/G05 Paradigm Shift). You have ZERO conversation history or Explorer A context.\n'
-            'Inspect `empirical_cards` and `prefetched_literature` (`fails_when` and `prior_attempts` of closest prior work). Propose 2 MANDATORY T3 paradigm-shifting candidates '
-            'that challenge an implicit pipeline/architecture/representation/objective assumption on a DIFFERENT layer from stalled sweeps, with testable discriminating predictions.\n'
+            'You are Isolated Explorer B (Paradigm & Assumption Challenger). You have ZERO conversation history or Explorer A context.\n'
+            'Inspect `empirical_cards` and `prefetched_literature` (`fails_when` and `prior_attempts` of closest prior work). Propose 1-2 mechanism/assumption-challenging candidates '
+            'with testable discriminating predictions (whether an architecture/objective shift or a surgical gradient/data fix).\n'
             'Reply STRICT JSON ONLY:\n'
             '{"explorer":"G03_G05_PARADIGM","candidates":['
-            '{"family_id":"...","intervention_tier":"T3","intervention_layer":"...",'
+            '{"family_id":"...","intervention_tier":"T2|T3","intervention_layer":"...",'
             '"challenged_assumption":"...","operator_diff":"...","minimum_viable_dose":{"is_training":false,"eval_units_min":50,"rationale":"..."}}],'
             '"insightpro_collide_queries":[{"anomaly":"...","exclude_domain":"..."}]}\n\nCLEAN_PACKET:\n' + packet_str
         )
@@ -1074,10 +1082,10 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
         if not isinstance(out_a, dict) and not isinstance(out_b, dict):
             return None
         selector_prompt = (
-            'You are the Anti-Conservative Research PI Selector.\n'
+            'You are the Research PI Selector.\n'
             'Inspect `prefetched_literature` (`works_when`, `fails_when`, `prior_attempts`) plus Explorer A and Explorer B candidates.\n'
-            'Rank candidates by bottleneck leverage, non-trivial structural change (reject reskinned T1 scalar/prompt-only tweaks), discriminating power against closest prior work, and feasible dose. Retains strong simple mechanisms if they make a sharper prediction than inflated T3 renames.\n'
-            'Select the top 2 concrete candidates (>=1 MUST be T3) and list any follow-up queries.\n'
+            'Rank candidates by bottleneck leverage, problem-relevant mechanism clarity, discriminating power against closest prior work, and feasible dose. Retains strong simple mechanisms if they make a sharper prediction than inflated renames.\n'
+            'Select the top 1-2 concrete candidates and list any follow-up queries.\n'
             'Reply STRICT JSON ONLY:\n'
             '{"recommended_candidates":[...],"recommended_insightpro_queries":[...],'
             '"rejected_conservative_traps":["..."],"rationale":"..."}\n\n'
@@ -1233,18 +1241,24 @@ def _derive_blueprint_task(decision, norm):
         return '', 'experiment'
     if decision in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE'):
         sel = norm.get('selected_candidate') if isinstance(norm.get('selected_candidate'), dict) else {}
-        fid = str(sel.get('family_id') or 'blueprint_candidate').strip()
-        tier = str(sel.get('intervention_tier') or 'T2').strip()
+        fid = str(sel.get('family_id') or norm.get('family_id') or 'blueprint_candidate').strip()
+        tier = str(sel.get('intervention_tier') or '').strip()
         layer = str(sel.get('intervention_layer') or '').strip()
-        op_diff = str(sel.get('operator_diff') or norm.get('summary') or '').strip()[:260]
-        pred = str(sel.get('falsifiable_prediction') or '').strip()[:200]
-        fail_c = str(sel.get('failure_conditions') or '').strip()[:180]
+        op_diff = str(sel.get('operator_diff') or norm.get('operator_diff') or norm.get('summary') or '').strip()[:260]
+        pred = str(sel.get('falsifiable_prediction') or norm.get('falsifiable_prediction') or '').strip()[:200]
+        fail_c = str(sel.get('failure_conditions') or norm.get('failure_conditions') or '').strip()[:180]
         delta = sel.get('delta_vs_neighbor') if isinstance(sel.get('delta_vs_neighbor'), dict) else {}
-        comp = str(delta.get('closest_prior_work') or 'current anchor').strip()[:120]
-        task_txt = 'Execute blueprint %s (%s, %s): %s | Direct comparator: %s | Prediction: %s | Failure criteria: %s' % (
-            fid, tier, layer or 'structural', op_diff, comp, pred or 'see .lemvo-active-blueprint.json',
-            fail_c or 'see .lemvo-active-blueprint.json',
+        comp = str(delta.get('closest_prior_work') or '').strip()[:120]
+        hdr_meta = ', '.join(x for x in (tier, layer) if x)
+        task_txt = 'Execute blueprint %s%s: %s' % (
+            fid, (' (%s)' % hdr_meta) if hdr_meta else '', op_diff,
         )
+        if comp:
+            task_txt += ' | Direct comparator: ' + comp
+        if pred:
+            task_txt += ' | Prediction: ' + pred
+        if fail_c:
+            task_txt += ' | Failure criteria: ' + fail_c
         return task_txt[:700], 'experiment'
     if decision == 'CAUSAL_DIAGNOSE':
         dpred = str(norm.get('discriminating_prediction') or norm.get('falsifiable_prediction') or norm.get('summary') or '').strip()[:360]
@@ -1374,8 +1388,8 @@ def _latest_bound_job_succeeded(bound_ids_list, active_ids, succeeded_ids, faile
     return bool(last_succ >= 0 and last_succ > last_fail)
 
 
-def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_pending_receipts=False):
-    """Return open blueprint and whether it overrides fallback/stale next_task (v3.2 lifecycle-aware)."""
+def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_pending_receipts=False, smod=None):
+    """Return open blueprint and whether it overrides fallback/stale next_task (v3.3 evidence-adaptive)."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None, False
     bp = load(ACTIVE_BLUEPRINT, None)
@@ -1384,6 +1398,7 @@ def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_p
     bp_status = str(bp.get('status') or '')
     if bp_status not in ACTIVE_BLUEPRINT_OPEN_STATUSES:
         return None, False
+    is_sup_bp = bool(bp.get('supervisor_decision_id'))
 
     if bp_status == 'running_job':
         active_ids, succeeded_ids, failed_ids, _ = _collect_job_run_states(raw_jobs if raw_jobs is not None else _raw_jobs_list())
@@ -1397,6 +1412,9 @@ def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_p
         if _latest_bound_job_succeeded(bound_list, active_ids, succeeded_ids, failed_ids):
             return None, False
         return bp, True
+
+    if not is_sup_bp and has_pending_receipts:
+        return bp, False
 
     worker_explicit = bool(
         origin and (
@@ -1413,8 +1431,24 @@ def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_p
             or (dec == 'ENTER_PAPER_MATRIX' and ('matrix' in obj_low or 'evidence_matrix' in obj_low or 'parent' in obj_low))
             or (dec == 'CAUSAL_DIAGNOSE' and ('diagnos' in obj_low or 'causal' in obj_low or 'discriminat' in obj_low))
         )
-        # While blueprint lacks a verified deliverable, only cede to explicit handoff targeting same commitment
-        if matches_bp:
+        new_exps_since_bp = False
+        if not is_sup_bp and not matches_bp and smod is not None and hasattr(smod, 'load_experiments'):
+            try:
+                cur_exps = smod.load_experiments(Path('.'))
+                cur_done = [
+                    r for r in cur_exps
+                    if isinstance(r, dict) and str(r.get('status') or r.get('outcome') or '').strip().lower() not in (
+                        'pending', 'running', 'queued', 'dispatched', 'in_progress', 'planned',
+                        'unstarted', 'draft', 'crash', 'timeout', 'failed', 'error', 'blocked', 'no-op',
+                    )
+                ]
+                base_exps = int(bp.get('exp_count_at_creation') or 0)
+                if len(cur_done) > base_exps:
+                    new_exps_since_bp = True
+            except Exception:
+                pass
+        # Honor worker next_task when targeting same blueprint OR after new experiment evidence arrived
+        if matches_bp or new_exps_since_bp:
             return bp, False
     return bp, True
 
@@ -1465,7 +1499,7 @@ def _active_job_blocks_ideation(raw_jobs, objective, branch, last):
 
 
 def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, graduation_suppressed, macro_review_active):
-    """Determine v3.1 ideation checkpoint mode and individual signal flags."""
+    """Determine opt-in ideation checkpoint mode; default advisory mode never hijacks dispatch."""
     out = {
         'ideation_mode': None,
         'ideation_checkpoint_triggered': False,
@@ -1479,12 +1513,14 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
     }
     if not isinstance(strategy, dict) or not base_gate_eligible:
         return out
-    ic_mode = str(strategy.get('effective_idea_checkpoint_mode') or 'auto').lower()
+    ic_mode = str(strategy.get('effective_idea_checkpoint_mode') or 'advisory').lower()
+    if ic_mode != 'gate':
+        return out
     t1_armed = bool(strategy.get('t1_quota_gate_armed') is True)
     smoke_armed = bool(strategy.get('smoke_churn_armed') is True)
     cadence_armed = bool(strategy.get('idea_cadence_armed') is True)
     pm_armed = bool(strategy.get('paper_matrix_armed') is True)
-    tension_armed = bool(strategy.get('tension_anomaly_armed') is True and ic_mode == 'gate')
+    tension_armed = bool(strategy.get('tension_anomaly_armed') is True)
     rej_armed = bool(strategy.get('idea_gate_rejection_armed') is True)
     if graduation_suppressed:
         return out
@@ -1567,9 +1603,8 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
             )
         blocks.append(
             'HARD_PIVOT_IDEATION_CHECKPOINT (mode=hard_pivot, t1_locked=%s, non_t0=%d/%d, t1_window=%d/%d, smoke_churn=%s; deferred=%s):\n'
-            '- ZERO GPU TRAINING/EVAL LAUNCHES IN THIS TURN until a non-conservative T2/T3 blueprint passes `idea-gate.py`.\n'
-            '- History logs (`research-state.yaml`, `logs/experiments.jsonl`) were intentionally withheld from inline context to break anchoring.\n'
-            '- EXPLOIT_BOUNDED is LOCKED/FORBIDDEN. You MUST compare >=2 structurally distinct candidates (at least ONE MUST be T3) and select a genuine T2 or T3 intervention addressing the physical/representation/objective bottleneck (NO reskinned T1 scalar/LR/weight/prompt wrappers).%s'
+            '- History logs (`research-state.yaml`, `logs/experiments.jsonl`) were withheld from inline context to reduce anchoring.\n'
+            '- Decide the next mechanism or discriminating experiment directly from the bottleneck and cards; whether it is an architectural change, objective change, or a targeted 1-line gradient/data intervention, execute cleanly within authorization.%s'
             % (
                 str(t1_locked).lower(),
                 int(strategy.get('non_t0_logical_since_checkpoint') or 0),
@@ -1584,9 +1619,8 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
     else:
         blocks.append(
             'PROACTIVE_IDEATION_CHECKPOINT (mode=idea_checkpoint, cadence=%d/%d, tension_anomalies=%d; deferred=%s):\n'
-            '- ZERO GPU TRAINING/EVAL LAUNCHES IN THIS TURN. Use only clean Charter + `.lemvo-cards.jsonl` empirical cards below.\n'
-            '- Diagnose why recent mechanisms plateaued or why primary vs guard/cost metrics regressed (G04 anomaly attribution),\n'
-            '  inspect the prefetched InsightPro/local literature below, compare >=2 structural candidates, and verify `idea-decision.json`.'
+            '- Diagnose why recent mechanisms plateaued or why primary vs guard/cost metrics shifted, '
+            'consult local/external literature if helpful, record your choice in `idea-decision.json` if continuing structured tracking, and execute the best next step within authorization.'
             % (
                 int(strategy.get('non_t0_logical_since_checkpoint') or 0),
                 int(strategy.get('idea_cadence_threshold') or 4),
@@ -1669,10 +1703,20 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
 def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields, strategy, jobs, pending_receipts, smod, run_pi_arbiter=False):
     if not isinstance(strategy, dict):
         return None
-    pi_mode = str(strategy.get('pi_arbiter_mode') or os.environ.get('LEMVO_PI_ARBITER_MODE') or 'on_demand').lower()
+    mock_spec = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
+    env_pi = str(os.environ.get('LEMVO_PI_ARBITER_MODE') or '').strip().lower()
+    if env_pi == 'off':
+        return None
+    if env_pi in ('on_demand', 'always'):
+        pi_mode = env_pi
+    elif mock_spec:
+        pi_mode = str(strategy.get('pi_arbiter_mode') or '').lower()
+        if pi_mode in ('', 'off'):
+            pi_mode = 'on_demand'
+    else:
+        pi_mode = str(strategy.get('pi_arbiter_mode') or 'off').lower()
     if pi_mode == 'off':
         return None
-    mock_spec = os.environ.get('LEMVO_PI_MOCK_VERDICT_JSON')
     if not run_pi_arbiter and not mock_spec:
         return None
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
@@ -3079,7 +3123,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     bp_override = False
     if os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
         active_bp, bp_override = _active_blueprint_for_dispatch(
-            last, origin, objective, raw_jobs=raw_jobs, has_pending_receipts=has_pending_receipts,
+            last, origin, objective, raw_jobs=raw_jobs, has_pending_receipts=has_pending_receipts, smod=smod,
         )
         if active_bp is not None and bp_override and not fixed_protocol_task:
             objective = active_bp['derived_next_task']
@@ -3090,24 +3134,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             origin = 'active-blueprint:' + str(active_bp.get('turn_id') or '')
             kind = active_bp.get('derived_kind') or 'experiment'
 
-    pi_verdict = None
-    if has_strategy_data:
-        pi_verdict = _run_pi_arbiter_if_needed(
-            td, engine, objective, branch, kind, fields, strategy, jobs,
-            pending_receipts, smod, run_pi_arbiter=run_pi_arbiter,
-        )
-        if pi_verdict and not pi_verdict.get('reused_cached') and smod is not None:
-            try:
-                strategy = smod.analyze(Path('.'))
-            except Exception:
-                pass
-
+    # Single-decision arbitration: runtime supervisor -> opt-in PI -> opt-in ideation (never double-decide per evidence batch)
     supervisor_verdict = _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
     )
     supervisor_override_active = False
+    single_decision_locked = False
     if supervisor_verdict is not None:
+        single_decision_locked = True
         if not supervisor_verdict.get('reused_cached') and smod is not None:
             try:
                 strategy = smod.analyze(Path('.'))
@@ -3186,6 +3221,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                         SUPERVISOR_GATE.unlink()
                     except OSError:
                         pass
+    pi_verdict = None
+    if has_strategy_data and not single_decision_locked:
+        pi_verdict = _run_pi_arbiter_if_needed(
+            td, engine, objective, branch, kind, fields, strategy, jobs,
+            pending_receipts, smod, run_pi_arbiter=run_pi_arbiter,
+        )
+        if isinstance(pi_verdict, dict):
+            single_decision_locked = True
+        if pi_verdict and not pi_verdict.get('reused_cached') and smod is not None:
+            try:
+                strategy = smod.analyze(Path('.'))
+            except Exception:
+                pass
     strategy_mode = str((strategy or {}).get('macro_review_mode') or 'advisory').lower()
     plateau_ready = bool(
         strategy
@@ -3212,21 +3260,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and not branch_blocked_by_job
         and not fixed_protocol_task
         and not supervisor_override_active
+        and not single_decision_locked
     )
-    sandbox_grad_ready = bool(base_gate_eligible and strategy.get('sandbox_graduation_armed') is True)
-    model_scale_grad_ready = bool(base_gate_eligible and strategy.get('model_scale_graduation_armed') is True)
-    diag_churn_ready = bool(base_gate_eligible and strategy.get('diagnostic_churn_armed') is True)
+    allow_auto_esc = (os.environ.get('LEMVO_MACRO_REVIEW_AUTO_ESCALATE') == '1')
     plateau_auto_escalated = bool(
-        plateau_ready and strategy_mode != 'gate' and (
+        allow_auto_esc and plateau_ready and strategy_mode != 'gate' and (
             (has_sat_non_t0 and (streak_rev >= max(8, 2 * thr_val) or total_streak >= max(8, 2 * thr_val)))
             or (has_non_t0_runs and total_streak >= max(12, 3 * thr_val))
         )
     )
-    auto_escalated = bool(plateau_auto_escalated or sandbox_grad_ready or model_scale_grad_ready or diag_churn_ready)
-    effective_strategy_mode = 'gate' if (strategy_mode == 'gate' or auto_escalated) else strategy_mode
-    gate_ready = bool(base_gate_eligible and (plateau_ready or sandbox_grad_ready or model_scale_grad_ready or diag_churn_ready))
-    macro_review_active = bool(gate_ready and effective_strategy_mode == 'gate' and not has_pending_receipts)
-    macro_review_harvest_gate = bool(gate_ready and effective_strategy_mode == 'gate' and has_pending_receipts)
+    effective_strategy_mode = 'gate' if (strategy_mode == 'gate' or plateau_auto_escalated) else strategy_mode
+    sandbox_grad_ready = bool(base_gate_eligible and effective_strategy_mode == 'gate' and strategy.get('sandbox_graduation_armed') is True)
+    model_scale_grad_ready = bool(base_gate_eligible and effective_strategy_mode == 'gate' and strategy.get('model_scale_graduation_armed') is True)
+    diag_churn_ready = bool(base_gate_eligible and effective_strategy_mode == 'gate' and strategy.get('diagnostic_churn_armed') is True)
+    auto_escalated = bool(plateau_auto_escalated)
+    gate_ready = bool(base_gate_eligible and effective_strategy_mode == 'gate' and (plateau_ready or sandbox_grad_ready or model_scale_grad_ready or diag_churn_ready))
+    macro_review_active = bool(gate_ready and not has_pending_receipts)
+    macro_review_harvest_gate = bool(gate_ready and has_pending_receipts)
     macro_review_advisory = bool(base_gate_eligible and plateau_ready and effective_strategy_mode != 'gate')
     sandbox_graduation_triggered = bool(sandbox_grad_ready and not has_pending_receipts)
     model_scale_graduation_triggered = bool(
@@ -3579,11 +3629,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
+    non_sup_bp = bool(isinstance(active_bp, dict) and not active_bp.get('supervisor_decision_id'))
     revisable_origin = (
         origin in ('previous-work-result.next_task', 'research-state.yaml')
         or origin.startswith('runtime-event+previous-work-result.next_task')
         or origin.startswith('runtime-event+research-state.yaml')
-        or (origin.startswith('active-blueprint:') and has_pending_receipts)
+        or (origin.startswith('active-blueprint:') and (has_pending_receipts or non_sup_bp))
     )
     open_handoff = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
                     and (not active_job_running or dag_handoff_override)
@@ -3591,13 +3642,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     and kind_low not in ('confirmation', 'replication', 'reproduction'))
     open_choice = (open_handoff and not has_pending_receipts
                    and not (isinstance(last, dict) and last.get('status') == 'waiting'))
+    use_open_packet = bool((open_choice or (open_handoff and has_pending_receipts)) and revisable_origin)
     packet = task
     assignment = 'Use the dispatch and current evidence to carry out the assigned work, then hand back useful changes/results.'
-    if (open_choice or (open_handoff and has_pending_receipts)) and revisable_origin:
+    if use_open_packet:
         packet = {}
         if task['project_objective']:
             packet['project_objective'] = task['project_objective']
-        packet['previously_suggested_next_task'] = {'kind': kind, 'suggestion': objective, 'source': origin}
+        prop_doc = {'kind': kind, 'suggestion': objective, 'source': origin}
+        if isinstance(active_bp, dict) and non_sup_bp:
+            prop_doc['prior_blueprint'] = {
+                'turn_id': active_bp.get('turn_id'),
+                'status': active_bp.get('status'),
+                'decision': active_bp.get('decision'),
+                'family_id': active_bp.get('family_id'),
+                'derived_next_task': active_bp.get('derived_next_task'),
+            }
+        packet['previously_suggested_next_task'] = prop_doc
         packet.update((k, v) for k, v in task.items()
                       if k not in ('project_objective', 'objective', 'objective_source', 'kind'))
         if has_pending_receipts:
@@ -3609,7 +3670,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                           'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
     parts = [
         'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(packet, ensure_ascii=False),
-        assignment + ' Do not turn missing metadata into preparation or approval work. '
+        assignment + ' Update findings.md / research-log.md only when your research judgment changes (no fixed length, questionnaire, or empty-card filling required). '
+        'Dual-slot .lemvo-portfolio.json is optional for single-route projects. Do not turn missing metadata into preparation or approval work. '
         'A new metric is not required for coding, implementation repair or useful analysis to count. '
         'Select and improve methods; a scoped negative result or missing confirmation does not reject a whole direction. '
         'Current user guidance overrides a suggested next task. Relevant skill paths are optional focused entrypoints, '
@@ -3620,9 +3682,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
     suppress_bp_prompt = bool(
-        supervisor_override_active
-        and isinstance(supervisor_verdict, dict)
-        and supervisor_verdict.get('action') in ('REQUEST_AUTHORIZATION', 'CONTINUE_WAIT', 'STOP_OR_ESCALATE')
+        (supervisor_override_active
+         and isinstance(supervisor_verdict, dict)
+         and supervisor_verdict.get('action') in ('REQUEST_AUTHORIZATION', 'CONTINUE_WAIT', 'STOP_OR_ESCALATE'))
+        or (use_open_packet and non_sup_bp and (has_pending_receipts or not bp_override))
     )
     if isinstance(active_bp, dict) and not ideation_checkpoint_triggered and not suppress_bp_prompt and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
         parts.append(
@@ -3941,17 +4004,16 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             )
         if strategy.get('sandbox_retention_detected') and not sandbox_graduation_triggered:
             parts.append(
-                'SANDBOX GRADUATION IN PROGRESS (consecutive_toy_runs=%d/%d): '
-                'Select a test that addresses the project claim under its target conditions. '
-                'Logging >=2 more toy/synthetic/micro-scale runs will re-trigger the hard gate.' % (
+                'SANDBOX FIDELITY NOTE (consecutive_toy_runs=%d/%d): '
+                'Recent checks were micro/synthetic; when ready, select a condition directly evaluating the charter claim.' % (
                     strategy.get('consecutive_toy_runs', 0),
                     strategy.get('max_consecutive_toy_runs', 6),
                 )
             )
         if strategy.get('small_model_retention_detected') and not model_scale_graduation_triggered:
             parts.append(
-                'MODEL SCALE GRADUATION IN PROGRESS (consecutive_small_model_runs=%d/%d, charter_feasible_B=%s): '
-                'Move directly to >=%.4gB charter target models. Logging >=2 more sub-threshold runs will re-trigger the hard gate.' % (
+                'MODEL SCALE NOTE (consecutive_small_model_runs=%d/%d, charter_feasible_B=%s, target>=%.4gB): '
+                'Charters with feasible target-scale models can be tested once preliminary checks clarify the question.' % (
                     strategy.get('consecutive_small_model_runs', 0),
                     strategy.get('max_small_model_runs', 5),
                     strategy.get('charter_feasible_models_b') or [],
@@ -3960,20 +4022,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             )
         if strategy.get('diagnostic_churn_detected') and not diagnostic_churn_triggered:
             parts.append(
-                'DIAGNOSTIC CHURN MITIGATION IN PROGRESS (consecutive_diagnostic_runs=%d/%d): '
-                'Synthesize findings into a substantive T2/T3 intervention on the locked primary benchmark. '
-                'Logging >=2 more diagnostic runs will re-trigger the hard gate.' % (
+                'DIAGNOSTIC COUNT NOTE (consecutive_diagnostic_runs=%d/%d): '
+                'Ensure ongoing diagnostics are ruling out distinct explanations or converge onto an intervention test.' % (
                     strategy.get('consecutive_diagnostic_runs', 0),
                     strategy.get('max_consecutive_diagnostic_runs', 8),
                 )
             )
         sat_explore = strategy.get('saturated_explore_families') or []
         if sat_explore:
+            lbl = 'PORTFOLIO SLOT WARNING' if effective_strategy_mode == 'gate' else 'PORTFOLIO SLOT NOTE'
             parts.append(
-                'PORTFOLIO SLOT WARNING: explore slot family (%s) is SATURATED with 0 breakthroughs past saturation. '
-                'Continue if evidence supports a specific remaining test. Otherwise revise or close the family. '
-                'If revising, identify what changes how the method works; renaming it changes only its label.' % (
-                    ', '.join(sat_explore)
+                '%s: explore slot family (%s) has 0 breakthroughs across recent attempts; '
+                'continue if testing a clear remaining distinction, otherwise revise or pivot.' % (
+                    lbl, ', '.join(sat_explore)
                 )
             )
         parts.append(smod.render_ledger_text(strategy))
@@ -4965,14 +5026,30 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         if plan.get('ideation_checkpoint_triggered'):
             gmod = _load_idea_gate_module()
             gate_res = {'ok': False, 'decision': None, 'errors': ['idea-gate.py unavailable'], 'warnings': [], 'normalized': None}
-            if gmod is not None and hasattr(gmod, 'verify_idea_decision'):
+            dec_file = td / 'idea-decision.json'
+            prog_doc = load(td / 'progress.json', {}) or {}
+            substantive_without_card = bool(
+                not dec_file.is_file()
+                and os.environ.get('LEMVO_IDEA_GATE_STRICT') != '1'
+                and (_non_runtime_artifacts(result, prog_doc) or result.get('metrics'))
+            )
+            if substantive_without_card:
+                gate_res = {
+                    'ok': True,
+                    'decision': None,
+                    'errors': [],
+                    'warnings': ['Ideation turn yielded direct code/metric progress without idea-decision.json'],
+                    'normalized': None,
+                }
+            elif gmod is not None and hasattr(gmod, 'verify_idea_decision'):
                 try:
                     gate_res = gmod.verify_idea_decision(
-                        td / 'idea-decision.json',
+                        dec_file,
                         root=Path('.'),
                         mode=plan.get('ideation_mode') or 'idea_checkpoint',
                         t1_locked=bool(plan.get('t1_locked')),
                         allow_offline_fallback=False,
+                        strict_legacy=(os.environ.get('LEMVO_IDEA_GATE_STRICT') == '1'),
                     )
                 except Exception as exc:
                     gate_res = {'ok': False, 'decision': None, 'errors': ['idea-gate exception: %s' % exc], 'warnings': [], 'normalized': None}

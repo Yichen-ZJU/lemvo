@@ -127,6 +127,7 @@ class WorkUnits(unittest.TestCase):
         self.assertNotIn('treat the inherited next_task as a proposal', self.output.read_text(encoding='utf-8'))
 
     def test_sandbox_review_preserves_synthetic_target_and_allows_non_gpu_work(self):
+        Path('.lemvo-strategy-policy.json').write_text(json.dumps({'macro_review_mode': 'gate'}), encoding='utf-8')
         Path('CHARTER.md').write_text('Study worst-case complexity on synthetic graphs.', encoding='utf-8')
         Path('logs').mkdir()
         Path('logs/experiments.jsonl').write_text('\n'.join(

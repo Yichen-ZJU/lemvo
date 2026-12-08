@@ -268,17 +268,20 @@ class LemvoV31IdeationTests(unittest.TestCase):
         self.assertFalse(res_forged['ok'])
         self.assertTrue(any('forged-I999' in e for e in res_forged['errors']))
 
-        # 3. Reskinned T1 scalar tweak fails
+        # 3. Reskinned T1 scalar tweak fails under strict_legacy, allowed in open-research default
         reskin = self._valid_candidate_decision(
             operator_diff='Adjust lr=1e-5, alpha=0.35 and decoding threshold=0.6 across epochs'
         )
         p_reskin = self.root / 'reskin.json'
         p_reskin.write_text(json.dumps(reskin), encoding='utf-8')
-        res_reskin = idea_gate.verify_idea_decision(p_reskin, root=self.root, mode='idea_checkpoint')
+        res_reskin_open = idea_gate.verify_idea_decision(p_reskin, root=self.root, mode='idea_checkpoint')
+        self.assertTrue(res_reskin_open['ok'], res_reskin_open['errors'])
+        self.assertTrue(any('reskinned' in w.lower() or 'scalar hyperparameter' in w.lower() for w in res_reskin_open['warnings']))
+        res_reskin = idea_gate.verify_idea_decision(p_reskin, root=self.root, mode='idea_checkpoint', strict_legacy=True)
         self.assertFalse(res_reskin['ok'])
         self.assertTrue(any('reskinned' in e.lower() or 'scalar hyperparameter' in e.lower() for e in res_reskin['errors']))
 
-        # 4. Prompt wrapper on visual input bottleneck fails
+        # 4. Prompt wrapper on visual input bottleneck fails under strict_legacy
         prompt_wrap = self._valid_candidate_decision(
             operator_diff='Add prompt template for self-verify chain-of-thought reflection before answering',
             bottleneck_layer='input_view_or_crop',
@@ -286,34 +289,34 @@ class LemvoV31IdeationTests(unittest.TestCase):
         )
         p_pw = self.root / 'pw.json'
         p_pw.write_text(json.dumps(prompt_wrap), encoding='utf-8')
-        res_pw = idea_gate.verify_idea_decision(p_pw, root=self.root, mode='idea_checkpoint')
+        res_pw = idea_gate.verify_idea_decision(p_pw, root=self.root, mode='idea_checkpoint', strict_legacy=True)
         self.assertFalse(res_pw['ok'])
 
-        # 5. Stalled unaligned layer repeat fails
+        # 5. Stalled unaligned layer repeat fails under strict_legacy
         bad_layer = self._valid_candidate_decision(
             intervention_layer='decoding_distribution_calibration',
             stalled_layers=['decoding_distribution_calibration'],
         )
         p_bl = self.root / 'bl.json'
         p_bl.write_text(json.dumps(bad_layer), encoding='utf-8')
-        res_bl = idea_gate.verify_idea_decision(p_bl, root=self.root, mode='idea_checkpoint')
+        res_bl = idea_gate.verify_idea_decision(p_bl, root=self.root, mode='idea_checkpoint', strict_legacy=True)
         self.assertFalse(res_bl['ok'])
         self.assertTrue(any('Bottleneck-layer mismatch' in e for e in res_bl['errors']))
 
-        # 6. Micro-dose training mismatch fails without override, passes with override
+        # 6. Micro-dose training mismatch fails without override under strict_legacy, passes with override
         micro = self._valid_candidate_decision(train_n=100, bench_n=2000)
         p_micro = self.root / 'micro.json'
         p_micro.write_text(json.dumps(micro), encoding='utf-8')
-        res_micro = idea_gate.verify_idea_decision(p_micro, root=self.root, mode='idea_checkpoint')
+        res_micro = idea_gate.verify_idea_decision(p_micro, root=self.root, mode='idea_checkpoint', strict_legacy=True)
         self.assertFalse(res_micro['ok'])
         self.assertTrue(any('Micro-dose' in e for e in res_micro['errors']))
         micro['selected_candidate']['minimum_viable_dose']['dose_override_reason'] = (
             'Paired preference batch contains 100 high-signal counterfactual pairs = 10x compute density'
         )
         p_micro.write_text(json.dumps(micro), encoding='utf-8')
-        self.assertTrue(idea_gate.verify_idea_decision(p_micro, root=self.root, mode='idea_checkpoint')['ok'])
+        self.assertTrue(idea_gate.verify_idea_decision(p_micro, root=self.root, mode='idea_checkpoint', strict_legacy=True)['ok'])
 
-        # 7. hard_pivot without T3 candidate or with EXPLOIT_BOUNDED fails
+        # 7. hard_pivot without T3 candidate or with EXPLOIT_BOUNDED fails under strict_legacy
         no_t3 = self._valid_candidate_decision(tier='T2')
         no_t3['candidates_evaluated'] = [
             {'family_id': 'a', 'intervention_tier': 'T2', 'intervention_layer': 'multi_stage_architecture'},
@@ -321,13 +324,13 @@ class LemvoV31IdeationTests(unittest.TestCase):
         ]
         p_not3 = self.root / 'not3.json'
         p_not3.write_text(json.dumps(no_t3), encoding='utf-8')
-        res_not3 = idea_gate.verify_idea_decision(p_not3, root=self.root, mode='hard_pivot', t1_locked=True)
+        res_not3 = idea_gate.verify_idea_decision(p_not3, root=self.root, mode='hard_pivot', t1_locked=True, strict_legacy=True)
         self.assertFalse(res_not3['ok'])
 
         exp_bounded = {'decision': 'EXPLOIT_BOUNDED', 'summary': 'Try another minor hyperparameter tweak on stalled branch'}
         p_eb = self.root / 'eb.json'
         p_eb.write_text(json.dumps(exp_bounded), encoding='utf-8')
-        self.assertFalse(idea_gate.verify_idea_decision(p_eb, root=self.root, mode='hard_pivot', t1_locked=True)['ok'])
+        self.assertFalse(idea_gate.verify_idea_decision(p_eb, root=self.root, mode='hard_pivot', t1_locked=True, strict_legacy=True)['ok'])
 
         # 8. Paper matrix requires paper/EVIDENCE_MATRIX.md
         pm_doc = {
@@ -369,9 +372,15 @@ class LemvoV31IdeationTests(unittest.TestCase):
             encoding='utf-8',
         )
         Path('inp.md').write_text('runtime tick', encoding='utf-8')
-        # Set threshold=3 so plateau advisory also fires alongside 4 T1 runs
+        # Opt into gate + tournament explicitly to exercise the strict gate flow
         (self.root / '.lemvo-strategy-policy.json').write_text(
-            json.dumps({'macro_review_threshold': 3, 'noise_band': 0.05, 'idea_cadence_logical_runs': 4}),
+            json.dumps({
+                'macro_review_threshold': 3,
+                'noise_band': 0.05,
+                'idea_cadence_logical_runs': 4,
+                'idea_checkpoint_mode': 'gate',
+                'ideation_tournament_enabled': True,
+            }),
             encoding='utf-8',
         )
 
@@ -560,7 +569,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
         Path('research-state.yaml').write_text('prep:\n  next_min_probe: Run another alpha=0.25 tweak\n', encoding='utf-8')
         Path('inp.md').write_text('runtime tick', encoding='utf-8')
         (self.root / '.lemvo-strategy-policy.json').write_text(
-            json.dumps({'idea_cadence_logical_runs': 4, 'noise_band': 0.02}), encoding='utf-8',
+            json.dumps({'idea_cadence_logical_runs': 4, 'noise_band': 0.02, 'idea_checkpoint_mode': 'gate'}), encoding='utf-8',
         )
         rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.60, 'outcome': 'baseline'}]
         rows += [{'exp_id': 'dec_k_%d' % i, 'family_id': 'dec', 'intervention_tier': 'T1', 'metric': 0.60, 'outcome': 'NULL'} for i in range(4)]
@@ -612,7 +621,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
     def test_v311_seed_dedup_collapse_latency_and_charter_pass_hygiene(self):
         (self.root / 'logs').mkdir()
         Path('.lemvo-strategy-policy.json').write_text(
-            json.dumps({'noise_band': 0.02, 'idea_cadence_logical_runs': 4}), encoding='utf-8',
+            json.dumps({'noise_band': 0.02, 'idea_cadence_logical_runs': 4, 'idea_checkpoint_mode': 'gate'}), encoding='utf-8',
         )
         # 1. Four seeds of ONE T1 method must count as 1 logical attempt, NOT 4 T1 churn runs
         seed_rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.80, 'metrics': {'latency_ms': 40.0}, 'outcome': 'baseline'}]
@@ -763,7 +772,9 @@ class LemvoV31IdeationTests(unittest.TestCase):
             Path('CHARTER.md').write_text('# Charter\nPrimary metric: accuracy (maximize)\n', encoding='utf-8')
             Path('research-state.yaml').write_text('research_plan:\n  method_branch: dec\nprep:\n  next_min_probe: refine dec\n', encoding='utf-8')
             Path('inp.md').write_text('runtime tick', encoding='utf-8')
-            (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'idea_cadence_logical_runs': 4, 'noise_band': 0.02}), encoding='utf-8')
+            (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({
+                'idea_cadence_logical_runs': 4, 'noise_band': 0.02, 'idea_checkpoint_mode': 'gate',
+            }), encoding='utf-8')
             dec_rows = [{'exp_id': 'b0', 'family_id': 'dec', 'intervention_tier': 'T0', 'metric': 0.60, 'outcome': 'baseline'}]
             dec_rows += [{'exp_id': 'dec_%d' % i, 'family_id': 'dec', 'intervention_tier': 'T1', 'metric': 0.60, 'outcome': 'NULL'} for i in range(4)]
             (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in dec_rows) + '\n', encoding='utf-8')
@@ -842,7 +853,9 @@ class LemvoV31IdeationTests(unittest.TestCase):
         Path('CHARTER.md').write_text('# Charter\nPrimary metric: chair_i (minimize)\n', encoding='utf-8')
         Path('research-state.yaml').write_text('research_plan:\n  method_branch: smoke_loop\nprep:\n  next_min_probe: test next T2 tweak on 5-image smoke\n', encoding='utf-8')
         Path('inp.md').write_text('runtime tick', encoding='utf-8')
-        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({'direction': 'minimize', 'max_consecutive_smoke_failures': 4}), encoding='utf-8')
+        (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({
+            'direction': 'minimize', 'max_consecutive_smoke_failures': 4, 'idea_checkpoint_mode': 'gate',
+        }), encoding='utf-8')
 
         rows = [
             {'exp_id': 'base_dev', 'family_id': 'base_vts', 'intervention_tier': 'T0', 'split': 'dev500', 'metric': 0.12, 'outcome': 'baseline'},

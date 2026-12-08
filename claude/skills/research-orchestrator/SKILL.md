@@ -37,44 +37,39 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 双循环与抗增量策略架构（Lemvo v2）
+## 双循环与自主科研决策架构（Lemvo v3.3）
 
 ```
 BOOTSTRAP（轻量，一次）
   区分受托基线任务 vs 开放探索课题（详见 references/rq-gates.md）：
-  - 受托/基线复现：紧凑 Scope & Eval Contract 核对 → 直接进基线与代码验证（跳过 Gate 0/多 RQ 发散）
-  - 开放探索：literature-review 摸底（按实际可用检索工具）→ Gate 0/1 FINER 摸底（非否决门）
-  → 为当前比较确定证据与口径（可测指标沿用 eval_contract）。开放探索按问题选择首项工作与 .lemvo-portfolio.json 中的路线
+  - 受托/基线复现：紧凑 Scope & Eval Contract 核对 → 直接进基线与代码验证
+  - 开放探索：按需查阅文献与已有资产 → 确定首项可检验比较与评估口径（单路线无需强建双槽）
 
-INNER LOOP（快速、分层记录、防重）
+INNER LOOP（快速、证据归属、防重）
   前置检查：先核 RESEARCH STRATEGY LEDGER 与 check-dup（禁止重复 config_fingerprint）
-  选步执行：标注 intervention_tier (T0/T1/T2/T3)、family_id、model 与锁定 eval_contract → 运行 → 按对比口径测量
-  结果记账：每轮已结束训练/评测必须结构化写入 logs/experiments.jsonl + results.tsv（严禁只留 .lemvo-jobs-history.jsonl 不记台账）；小正信号按 r29 A7 留证，微缩试点/诊断/换指标不得清零平台期计数
-  成长期保护：新家族可继续发展；若 CHARTER.md 已有显存可容纳的 >=2B/4B/7B+ 目标模型，禁止长期滞留 <2B 代理模型或无限循环诊断实验
+  选步执行：标注 family_id、model 与 eval_contract → 运行 → 按匹配对比口径测量
+  结果与笔记：每轮已结束训练/评测写入 logs/experiments.jsonl + results.tsv；有效负结果、机制定位与同质降本均计为科研推进；仅在研究判断改变时更新 findings.md / research-log.md（不设固定字数、问答或填卡仪式）
 
-OUTER_MACRO_REVIEW（平台期提醒 / 四重自动升级门控 + 错例第一性原理驱动）
-  派发：平台期默认附带 PLATEAU ADVISORY；配置 gate、平台期自动升级，或触发 SANDBOX_GRADUATION_GATE / MODEL_SCALE_GRADUATION_GATE / DIAGNOSTIC_CHURN_GATE 时，自动派发 fresh macro_review。
-        用户消息与在途作业优先。待结算的回执先收取。计数与触发细则见 references/macro-strategy.md。
-  探索建议：从足以改变研究判断的观察出发，区分现象与原因，再选择深化、区分解释或转向。
-           保存旧结果及适用范围。问题改变时可换操作、比较对象和评估方法，无须重跑无关历史对照。
-              → DEEPEN（深挖有效新机制）/ BROADEN / PIVOT / 约束复审 / CONCLUDE
+OUTER DECISION & SUPERVISOR（默认 advisory 事实提示 + 事件驱动防空转 + 可选 gate）
+  派发：同一未决问题与同一批证据只作一次待执行裁决。默认由当前研究者看见新结果后当轮决策并继续/调整路线；计数、模型规模与里程碑矩阵仅作事实提示，不再强制打断研究、不跑默认三路锦标赛、不设 T3 强制配额或关键词/文献否决。仅当连续筹备/审计空转未回答原问题或阻塞重复出现时，唤醒事件驱动监督器介入。显式配置 macro_review_mode=gate / idea_checkpoint_mode=gate 时启用严格门控。
+  探索判断：围绕当前最决定结论的证据推进——证据清楚直接扩实验或成文，结果反常设对照区分解释，旧路线绕圈及时换动作。
 
 FINALIZE
-  论文成熟（贡献主张与证据相称，r29 A9）→ paper-production → to_human/ 进展报告 → 归档
+  论文成熟（贡献主张与证据相称）→ paper-production → to_human/ 进展报告 → 归档
 ```
 
-**策略机制规范（REQUIRED）**：完整协议见 [macro-strategy.md](references/macro-strategy.md)（`T0`–`T3` 分级、`noise_band` vs `breakthrough`、双槽组合与 `INCUBATING` 保护、Failure Taxonomy、配置防重、`research-strategy.py` CLI）。
+**策略机制规范（REQUIRED）**：完整协议见 [macro-strategy.md](references/macro-strategy.md)（同口径成绩榜、`noise_band` vs `breakthrough`、可选双槽 `.lemvo-portfolio.json`、Failure Taxonomy、配置防重、`research-strategy.py` CLI）。
 
 ## 工作区与状态契约
 
 ```
 {project}/
 ├── research-state.yaml            # 中央状态（project / research_plan / prep / budget / experiments / strategy）
-├── research-log.md                # 决策与 plan-change 时间线
-├── findings.md                    # 跨循环综合记忆（应能直接支撑论文 abstract）
+├── research-log.md                # 决策与 plan-change 时间线（判断变化时更新）
+├── findings.md                    # 跨循环综合记忆（研究判断变化时更新）
 ├── logs/experiments.jsonl         # 实验账本（含 family_id / intervention_tier / config / ci）
 ├── logs/failure-taxonomy.jsonl    # 错例根因分类账本
-├── .lemvo-portfolio.json          # exploit / explore 双槽组合与孵化期状态
+├── .lemvo-portfolio.json          # 可选：并行分支时使用 exploit / explore 双槽，单路线不强制
 ├── literature/  experiments/  src/  data/  to_human/  paper/
 ```
 
@@ -82,11 +77,11 @@ FINALIZE
 
 ## 约束治理与裁决规范
 
-**研究计划默认可修订**（细则见 [constraint-governance.md](references/constraint-governance.md)）：真正的安全边界与人类明确批准的资源上限（USD 金额上限仅当 `budget.cap_authorized: yes` 且 `cap_source` 可核查，r29-fix2）持续有效；代理自拟的默认配方、当前资产快照与旧开发阈值不得永久锁死探索。修订使 `research_plan.version +1` 并在 `research-log.md` 记一行七字段 `plan-change`。
+**研究计划默认可修订**（细则见 [constraint-governance.md](references/constraint-governance.md)）：真正的安全边界与人类明确批准的资源上限（USD 金额上限仅当 `budget.cap_authorized: yes` 且 `cap_source` 可核查）持续有效；代理自拟的默认配方、当前资产快照与旧开发阈值不得永久锁死探索。修订使 `research_plan.version +1` 并在 `research-log.md` 记一行七字段 `plan-change`。
 
-**裁决范围与双门制纪律**（完整细则、阴性标签表、近邻 `delta` 声明与计量公平细则见 [verdict-and-gates.md](references/verdict-and-gates.md) 与 [measurement-fairness.md](references/measurement-fairness.md)）：
-- 阴性/排除记录必须带具体标签（`IMPLEMENTATION_INVALID` / `MEASUREMENT_INCONCLUSIVE` / `EXPLORATORY_*` / `CONFIRMATION_NOT_ESTABLISHED` / `NOVELTY_OVERLAP` / `UNTESTED`）并严格限定在对应配方/条件；**禁止整族泛化禁令**，**论文确认门永不倒灌为探索准入门**。
-- **反无休止诊断与小模型滞留纪律**：每次独立诊断/探针/因子实验前必须写明它将改变哪项 `T2`/`T3` 方法决策；可修工程问题直接改码重测。`CHARTER.md` 有显存可容纳的 `>=2B`/`4B`/`7B+` 目标模型时，微缩/小模型仅作首轮打通验证，确认可用后须立即升级至目标规模与主基准评测契约。
+**裁决范围与按需核验纪律**（完整细则见 [verdict-and-gates.md](references/verdict-and-gates.md) 与 [measurement-fairness.md](references/measurement-fairness.md)）：
+- 阴性/排除记录必须带具体标签并严格限定在对应配方/条件；**禁止整族泛化禁令**；引用外部文献或已有实验支撑断言时，核实其真实来源与匹配条件。
+- 诊断/消融围绕待区分假说展开；确认机制或瓶颈后直接推进核心对照与目标条件实验。
 
 ## 进展报告与收尾标准
 

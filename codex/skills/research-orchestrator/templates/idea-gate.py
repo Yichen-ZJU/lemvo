@@ -217,16 +217,19 @@ def _check_minimum_viable_dose(dose, errors):
                 )
 
 
-def _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings):
+def _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings, strict_legacy=False):
     if decision not in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE', 'ENTER_PAPER_MATRIX'):
-        return
-    refs = obj.get('evidence_refs')
-    if not isinstance(refs, dict):
-        errors.append('evidence_refs object is required for %s' % decision)
         return
     ledger = _load_verified_ledger(root)
     if ledger['sha_mismatches']:
         errors.extend(ledger['sha_mismatches'])
+    refs = obj.get('evidence_refs')
+    if not isinstance(refs, dict):
+        if strict_legacy:
+            errors.append('evidence_refs object is required for %s' % decision)
+        else:
+            warnings.append('evidence_refs omitted for %s; relying on internal empirical anomaly/observation' % decision)
+        return
 
     entry_ids = [str(x).strip() for x in (refs.get('insightpro_entry_ids') or []) if str(x).strip()]
     paper_ids = [str(x).strip() for x in (refs.get('insightpro_paper_ids') or []) if str(x).strip()]
@@ -248,29 +251,39 @@ def _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, wa
                 )
             )
 
+    min_lit_chars = 40 if strict_legacy else 15
+    valid_lit = []
+    missing_lit = []
+    for lf in lit_files:
+        lp = (Path(root) / lf) if not Path(lf).is_absolute() else Path(lf)
+        try:
+            ltxt = lp.read_text(encoding='utf-8', errors='replace').strip() if lp.is_file() else ''
+        except OSError:
+            ltxt = ''
+        if len(ltxt) >= min_lit_chars:
+            valid_lit.append(lf)
+        else:
+            missing_lit.append(lf)
+    if missing_lit:
+        errors.append('Cited local literature_files missing or empty: %s' % ', '.join(missing_lit))
+
     if not entry_ids and not paper_ids:
-        valid_lit = []
-        for lf in lit_files:
-            lp = (Path(root) / lf) if not Path(lf).is_absolute() else Path(lf)
-            try:
-                ltxt = lp.read_text(encoding='utf-8', errors='replace').strip() if lp.is_file() else ''
-            except OSError:
-                ltxt = ''
-            if len(ltxt) >= 40:
-                valid_lit.append(lf)
         if valid_lit:
             if not (allow_offline_fallback or ledger['api_errors']):
                 warnings.append('Backed by local literature_files (%s) without InsightPro lookups' % ', '.join(valid_lit))
             else:
                 warnings.append('Using offline literature_files fallback (%s) because InsightPro API was unavailable' % ', '.join(valid_lit))
-        else:
-            errors.append(
-                'evidence_refs must cite >=1 verified InsightPro entry_id/paper_id or valid non-empty local literature_files (>=40 chars)'
-            )
+        elif not missing_lit:
+            if strict_legacy:
+                errors.append(
+                    'evidence_refs must cite >=1 verified InsightPro entry_id/paper_id or valid non-empty local literature_files (>=40 chars)'
+                )
+            else:
+                warnings.append('No external literature refs cited for %s; internal empirical evidence accepted' % decision)
 
 
 def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
-                         t1_locked=False, allow_offline_fallback=False):
+                         t1_locked=False, allow_offline_fallback=False, strict_legacy=False):
     root = Path(root)
     dp = Path(decision_path)
     errors = []
@@ -296,11 +309,13 @@ def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
     decision = str(obj.get('decision') or '').strip()
     if decision not in VALID_DECISIONS:
         errors.append('decision must be one of %s, got %r' % (VALID_DECISIONS, decision))
-    if not _nonempty_str(obj.get('summary'), 20):
-        errors.append('summary must be a non-empty explanation (>= 20 chars)')
+    min_summary_len = 20 if strict_legacy else 10
+    if not _nonempty_str(obj.get('summary'), min_summary_len):
+        errors.append('summary must be a non-empty explanation (>= %d chars)' % min_summary_len)
 
+    rubric_out = errors if strict_legacy else warnings
     if (mode == 'hard_pivot' or t1_locked) and decision == 'EXPLOIT_BOUNDED':
-        errors.append('EXPLOIT_BOUNDED is forbidden when mode=hard_pivot or T1 quota is locked')
+        rubric_out.append('EXPLOIT_BOUNDED is discouraged when mode=hard_pivot or T1 quota is locked')
 
     if mode == 'paper_matrix' or decision == 'ENTER_PAPER_MATRIX':
         if decision != 'ENTER_PAPER_MATRIX':
@@ -357,73 +372,75 @@ def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
             errors.append('ENTER_PAPER_MATRIX requires substantive paper/EVIDENCE_MATRIX.md (>= 120 chars with markdown headers/table)')
         elif win_runs and not any(w.lower() in em_body.lower() for w in win_runs):
             errors.append('paper/EVIDENCE_MATRIX.md must explicitly cite at least one winning_comparator_runs ID')
-        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings)
+        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings, strict_legacy=strict_legacy)
 
     elif decision in ('INCUBATE_T2_T3', 'PIVOT_ARCHITECTURE'):
         bd = obj.get('bottleneck_diagnosis')
         bottleneck_layer = ''
         stalled_layers = []
         if not isinstance(bd, dict):
-            errors.append('bottleneck_diagnosis object is required for %s' % decision)
+            rubric_out.append('bottleneck_diagnosis object omitted for %s' % decision)
         else:
             bottleneck_layer = str(bd.get('bottleneck_layer') or '').strip()
-            if bottleneck_layer not in VALID_LAYERS:
-                errors.append('bottleneck_diagnosis.bottleneck_layer must be one of %s' % (VALID_LAYERS,))
+            if bottleneck_layer and bottleneck_layer not in VALID_LAYERS:
+                rubric_out.append('bottleneck_diagnosis.bottleneck_layer outside standard layers %s' % (VALID_LAYERS,))
+            elif strict_legacy and bottleneck_layer not in VALID_LAYERS:
+                rubric_out.append('bottleneck_diagnosis.bottleneck_layer must be one of %s' % (VALID_LAYERS,))
             if not _nonempty_str(bd.get('evidence'), 12):
-                errors.append('bottleneck_diagnosis.evidence must summarize observed empirical failure evidence')
+                rubric_out.append('bottleneck_diagnosis.evidence should summarize observed empirical failure evidence')
             raw_stalled = bd.get('stalled_unaligned_layers') or []
             if isinstance(raw_stalled, list):
                 stalled_layers = [str(x).strip() for x in raw_stalled if str(x).strip()]
 
         cands = obj.get('candidates_evaluated')
         if not isinstance(cands, list) or len(cands) < 2:
-            errors.append('candidates_evaluated must compare >= 2 structurally distinct candidate ideas')
+            rubric_out.append('candidates_evaluated has < 2 distinct candidates')
         elif mode == 'hard_pivot':
             if not any(isinstance(c, dict) and str(c.get('intervention_tier') or '').upper() == 'T3' for c in cands):
-                errors.append('mode=hard_pivot requires >= 1 candidate in candidates_evaluated with intervention_tier=T3')
+                rubric_out.append('mode=hard_pivot typically compares a T3 candidate in candidates_evaluated')
 
         sel = obj.get('selected_candidate')
         if not isinstance(sel, dict):
-            errors.append('selected_candidate object is required')
+            rubric_out.append('selected_candidate object omitted')
         else:
             if not _nonempty_str(sel.get('family_id'), 2):
-                errors.append('selected_candidate.family_id is required')
+                rubric_out.append('selected_candidate.family_id is recommended')
             tier = str(sel.get('intervention_tier') or '').upper()
             if tier not in ('T2', 'T3'):
-                errors.append('selected_candidate.intervention_tier must be T2 or T3 (got %r)' % tier)
+                rubric_out.append('selected_candidate.intervention_tier is %r (not T2/T3)' % tier)
             if not _nonempty_str(sel.get('challenged_assumption'), 15):
-                errors.append('selected_candidate.challenged_assumption must be >= 15 chars')
-            if not _nonempty_str(sel.get('operator_diff'), 20):
-                errors.append('selected_candidate.operator_diff must be >= 20 chars')
+                rubric_out.append('selected_candidate.challenged_assumption < 15 chars')
+            if not _nonempty_str(sel.get('operator_diff'), 20 if strict_legacy else 8):
+                rubric_out.append('selected_candidate.operator_diff is short')
             ilayer = str(sel.get('intervention_layer') or '').strip()
-            if ilayer not in VALID_LAYERS:
-                errors.append('selected_candidate.intervention_layer must be one of %s' % (VALID_LAYERS,))
+            if strict_legacy and ilayer not in VALID_LAYERS:
+                rubric_out.append('selected_candidate.intervention_layer must be one of %s' % (VALID_LAYERS,))
             if ilayer and ilayer in stalled_layers:
-                errors.append(
-                    'Bottleneck-layer mismatch: selected_candidate.intervention_layer=%s repeats a stalled unaligned layer' % ilayer
+                rubric_out.append(
+                    'Bottleneck-layer mismatch: selected_candidate.intervention_layer=%s overlaps a previously stalled layer' % ilayer
                 )
             if not _nonempty_str(sel.get('falsifiable_prediction'), 15):
-                errors.append('selected_candidate.falsifiable_prediction must be >= 15 chars')
+                rubric_out.append('selected_candidate.falsifiable_prediction < 15 chars')
             if not _nonempty_str(sel.get('failure_conditions'), 15):
-                errors.append('selected_candidate.failure_conditions must be >= 15 chars')
-            _check_anti_reskinned_t1(sel, bottleneck_layer, errors)
+                rubric_out.append('selected_candidate.failure_conditions < 15 chars')
+            _check_anti_reskinned_t1(sel, bottleneck_layer, rubric_out)
 
             delta = sel.get('delta_vs_neighbor') if isinstance(sel.get('delta_vs_neighbor'), dict) else obj.get('delta_vs_neighbor')
             if not isinstance(delta, dict):
-                errors.append('delta_vs_neighbor object is required (constructive delta without novelty veto)')
+                rubric_out.append('delta_vs_neighbor omitted')
             else:
                 for dk in ('closest_prior_work', 'borrowed_mechanism', 'concrete_delta', 'prior_pitfall_avoided'):
                     if not _nonempty_str(delta.get(dk), 6):
-                        errors.append('delta_vs_neighbor.%s must be a concrete non-empty description' % dk)
+                        rubric_out.append('delta_vs_neighbor.%s is short/omitted' % dk)
 
             dose = sel.get('minimum_viable_dose') if isinstance(sel.get('minimum_viable_dose'), dict) else obj.get('minimum_viable_dose')
-            _check_minimum_viable_dose(dose, errors)
+            _check_minimum_viable_dose(dose, rubric_out)
 
-        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings)
+        _check_evidence_refs(obj, decision, root, allow_offline_fallback, errors, warnings, strict_legacy=strict_legacy)
 
     elif decision == 'CAUSAL_DIAGNOSE':
         if not _nonempty_str(obj.get('discriminating_prediction') or obj.get('falsifiable_prediction'), 15):
-            errors.append('CAUSAL_DIAGNOSE requires discriminating_prediction (>= 15 chars)')
+            rubric_out.append('CAUSAL_DIAGNOSE should state discriminating_prediction (>= 15 chars)')
 
     ok = len(errors) == 0
     return {
@@ -444,6 +461,7 @@ def main(argv=None):
     pv.add_argument('--mode', default='idea_checkpoint', choices=('idea_checkpoint', 'hard_pivot', 'paper_matrix'))
     pv.add_argument('--t1-locked', action='store_true')
     pv.add_argument('--allow-offline-fallback', action='store_true')
+    pv.add_argument('--strict-legacy', action='store_true')
     pv.add_argument('--json', action='store_true')
 
     args = parser.parse_args(argv)
@@ -456,6 +474,7 @@ def main(argv=None):
         mode=args.mode,
         t1_locked=bool(args.t1_locked),
         allow_offline_fallback=bool(args.allow_offline_fallback),
+        strict_legacy=bool(args.strict_legacy),
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

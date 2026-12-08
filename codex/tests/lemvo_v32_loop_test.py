@@ -22,6 +22,7 @@ STRATEGY_PATH = TPL_DIR / 'research-strategy.py'
 WORK_UNIT_PATH = TPL_DIR / 'work-unit.py'
 JOB_EVENTS_PATH = TPL_DIR / 'job-events.py'
 NATIVE_OWNER_PATH = TPL_DIR / 'native-event-owner.py'
+IDEA_GATE_PATH = TPL_DIR / 'idea-gate.py'
 
 
 def _load(path, name):
@@ -34,6 +35,7 @@ def _load(path, name):
 strategy = _load(STRATEGY_PATH, 'lemvo_v32_strategy_mod')
 work = _load(WORK_UNIT_PATH, 'lemvo_v32_work_mod')
 job_events = _load(JOB_EVENTS_PATH, 'lemvo_v32_job_events_mod')
+idea_gate = _load(IDEA_GATE_PATH, 'lemvo_v32_idea_gate_mod')
 
 
 class LemvoV32LoopTests(unittest.TestCase):
@@ -54,7 +56,10 @@ class LemvoV32LoopTests(unittest.TestCase):
             'LEMVO_MESSAGE_KIND', 'LEMVO_SUPERVISOR_MOCK_JSON', 'LEMVO_PI_MOCK_VERDICT_JSON',
             'LEMVO_PI_ARBITER_MODE',
             'LEMVO_MAX_TURNS_WITHOUT_DECISION_CHANGE', 'LEMVO_SUPERVISOR_MODE',
-            'LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS',
+            'LEMVO_SUPERVISOR_PERIODIC_WORK_TURNS', 'LEMVO_MACRO_REVIEW_MODE',
+            'LEMVO_IDEA_CHECKPOINT_MODE', 'LEMVO_IDEATION_TOURNAMENT',
+            'LEMVO_IDEATION_MOCK_TOURNAMENT_JSON', 'LEMVO_MACRO_REVIEW_AUTO_ESCALATE',
+            'LEMVO_IDEA_GATE_STRICT',
         ):
             self._saved_env[k] = os.environ.pop(k, None)
         os.environ['LEMVO_PI_ARBITER_MODE'] = 'off'
@@ -2054,6 +2059,264 @@ class LemvoV32LoopTests(unittest.TestCase):
         )
         self.assertIn('unattributed_or_stale_attempt_progress', ev_retry['blocked_reasons'])
         self.assertFalse(ev_retry['permitted'])
+
+    def test_v33_step2_open_gate_default_advisory_efficiency_single_decision_and_replay(self):
+        # 1) Open-research idea-gate allows 1-line --detach-pref-lm internal hypothesis without citations,
+        #    while still blocking forged InsightPro refs / missing cited files / fake paper_matrix runs.
+        dec_det = {
+            'decision': 'PIVOT_ARCHITECTURE',
+            'summary': 'Isolate preference-head gradient leakage via --detach-pref-lm control on matched split.',
+            'selected_candidate': {
+                'family_id': 'detach_pref_lm',
+                'intervention_tier': 'T1',
+                'operator_diff': 'Add --detach-pref-lm gradient detach flag on language-head logit branch.',
+            },
+        }
+        p_det = self.root / 'det.json'
+        p_det.write_text(json.dumps(dec_det), encoding='utf-8')
+        res_open = idea_gate.verify_idea_decision(p_det, root=self.root, mode='hard_pivot', t1_locked=True)
+        self.assertTrue(res_open['ok'], res_open['errors'])
+        self.assertTrue(len(res_open['warnings']) >= 1)
+
+        forged_ref = {
+            'decision': 'PIVOT_ARCHITECTURE',
+            'summary': 'Hypothesis claiming external support from nonexistent entry.',
+            'evidence_refs': {'insightpro_entry_ids': ['forged-entry-404']},
+        }
+        p_forg = self.root / 'forged.json'
+        p_forg.write_text(json.dumps(forged_ref), encoding='utf-8')
+        self.assertFalse(idea_gate.verify_idea_decision(p_forg, root=self.root)['ok'])
+
+        missing_lit = {
+            'decision': 'PIVOT_ARCHITECTURE',
+            'summary': 'Hypothesis citing a missing local markdown file.',
+            'evidence_refs': {'literature_files': ['literature/does_not_exist.md']},
+        }
+        p_mlit = self.root / 'missing_lit.json'
+        p_mlit.write_text(json.dumps(missing_lit), encoding='utf-8')
+        self.assertFalse(idea_gate.verify_idea_decision(p_mlit, root=self.root)['ok'])
+
+        # 2) Default unattended policy (advisory): NO 3-call tournament, NO PAPER_MATRIX_CHECKPOINT hijack on first win,
+        #    and NO diagnostic/small-model/toy hijack when distinct explanations are being eliminated;
+        #    meanwhile efficiency gain resets incremental_streak while leaderboard stays factual.
+        (self.root / 'CHARTER.md').write_text(
+            '# Counterfactual Research Charter\nModels: Qwen2.5-0.8B, Qwen2.5-7B\nHardware: 1x A100 80GB\nPrimary: acc (maximize)\n',
+            encoding='utf-8',
+        )
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Does --detach-pref-lm eliminate preference-head gradient bleed?\n'
+            'prep:\n  next_min_probe: Run matched --detach-pref-lm ablation against baseline D2\n',
+            encoding='utf-8',
+        )
+        exp_rows = [
+            {'exp_id': 'base_d2', 'family_id': 'd2', 'intervention_tier': 'T0', 'split': 'dev', 'metric': 0.72, 'outcome': 'baseline'},
+            {'exp_id': 'win_d2', 'family_id': 'd2', 'intervention_tier': 'T2', 'split': 'dev', 'metric': 0.85, 'charter_target_met': True, 'outcome': 'CHARTER_TARGET_MET'},
+            {'exp_id': 'eff_d2', 'family_id': 'd2', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.85, 'outcome': 'KEEP latency -40%'},
+            {'exp_id': 'null_d2', 'family_id': 'd2_null', 'intervention_tier': 'T2', 'split': 'dev', 'metric': 0.71, 'outcome': 'NULL hypothesis_0 eliminated'},
+        ]
+        for i in range(1, 7):
+            exp_rows.append({
+                'exp_id': 'diag_q_%d' % i, 'family_id': 'diag_%d' % i,
+                'move': 'diagnose', 'intervention_tier': 'T2', 'model': 'Qwen2.5-0.8B',
+                'split': 'smoke_24', 'config': {'n_eval': 24, 'max_steps': 8},
+                'metric': 0.70, 'outcome': 'NULL hypothesis_%d eliminated' % i,
+            })
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
+        snap = strategy.analyze(self.root)
+        self.assertEqual(snap['strategy_version'], '3.3.0')
+        self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
+        self.assertEqual(snap['pi_arbiter_mode'], 'off')
+        self.assertFalse(snap['ideation_tournament_enabled'])
+        self.assertTrue(snap['paper_matrix_detected'])
+        self.assertFalse(snap['paper_matrix_armed'])
+        self.assertGreater(len(snap['informative_scientific_signals']['efficiency_gains']), 0)
+        self.assertGreater(len(snap['informative_scientific_signals']['conditioned_negatives']), 0)
+
+        # Verify efficiency win alone resets incremental_streak cleanly without collapsing leaderboard
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join([
+            json.dumps({'exp_id': 'b0', 'family_id': 'fam', 'intervention_tier': 'T0', 'split': 'dev', 'metric': 0.80, 'outcome': 'baseline'}),
+            json.dumps({'exp_id': 'v1', 'family_id': 'fam', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'outcome': 'NULL'}),
+            json.dumps({'exp_id': 'v2', 'family_id': 'fam', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'outcome': 'NULL'}),
+            json.dumps({'exp_id': 'eff3', 'family_id': 'fam', 'intervention_tier': 'T2', 'split': 'dev', 'metric': 0.80, 'outcome': 'KEEP latency -35%'}),
+        ]) + '\n', encoding='utf-8')
+        snap_eff = strategy.analyze(self.root)
+        self.assertEqual(snap_eff['incremental_streak'], 0)
+        self.assertAlmostEqual(snap_eff['anchor_best'], 0.80)
+
+        # Restore diagnostic + CHARTER_TARGET_MET scenario and prepare() in default advisory mode
+        (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
+        cli_calls = []
+        orig_cli = work._invoke_readonly_cli
+        work._invoke_readonly_cli = lambda *a, **kw: (cli_calls.append(a), (None, {}))[1]
+        try:
+            td_adv = self.root / 'turns/t_v33_adv'
+            plan_adv = work.prepare(td_adv, self.input, td_adv / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        finally:
+            work._invoke_readonly_cli = orig_cli
+        self.assertEqual(cli_calls, [])
+        self.assertFalse(plan_adv['ideation_checkpoint_triggered'])
+        self.assertFalse(plan_adv['paper_matrix_triggered'])
+        self.assertFalse(plan_adv['diagnostic_churn_triggered'])
+        self.assertFalse(plan_adv['model_scale_graduation_triggered'])
+        self.assertFalse(plan_adv['sandbox_graduation_triggered'])
+        self.assertFalse(plan_adv['ideation_tournament_invoked'])
+        self.assertFalse(plan_adv['pi_arbiter_invoked'])
+        prompt_adv = (td_adv / 'prompt.md').read_text(encoding='utf-8')
+        self.assertNotIn('PAPER_MATRIX_CHECKPOINT', prompt_adv)
+        self.assertIn('only when your research judgment changes', prompt_adv)
+        self.assertIn('optional for single-route projects', prompt_adv)
+
+        # 3) Single-decision arbitration & unified handoff:
+        #    When non-supervisor active blueprint precedes new receipts / new next_task,
+        #    it folds into previously_suggested_next_task.prior_blueprint without conflicting command block;
+        #    when supervisor fires alongside mock PI/gate, supervisor runs ONCE and suppresses PI & ideation.
+        bp_old = work._blueprint_payload('t_old_bp', 'PIVOT_ARCHITECTURE', dec_det, smod=strategy)
+        work.atomic(work.ACTIVE_BLUEPRINT, bp_old)
+        (self.root / '.lemvo-receipts').mkdir(exist_ok=True)
+        (self.root / '.lemvo-receipts/r_new.json').write_text(
+            json.dumps({'run_id': 'job1', 'status': 'succeeded', 'consumed': False}), encoding='utf-8',
+        )
+        td_u = self.root / 'turns/t_v33_unified'
+        plan_u = work.prepare(td_u, self.input, td_u / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+        self.assertEqual(plan_u['blueprint_dispatched_turn_id'], 't_old_bp')
+        prompt_u = (td_u / 'prompt.md').read_text(encoding='utf-8')
+        self.assertNotIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', prompt_u)
+        pkt_u = json.loads(prompt_u.splitlines()[1])
+        self.assertNotEqual(pkt_u['previously_suggested_next_task']['suggestion'], bp_old['derived_next_task'])
+        self.assertEqual(pkt_u['previously_suggested_next_task']['prior_blueprint']['turn_id'], 't_old_bp')
+
+        # Supervisor + mock PI + opt-in gate simultaneous trigger -> only supervisor decides (single decision)
+        case_sd = Path(tempfile.mkdtemp(prefix='lemvo-v33-sd-'))
+        prev_sd_cwd = os.getcwd()
+        os.chdir(str(case_sd))
+        try:
+            for d in ('turns', 'logs'):
+                (case_sd / d).mkdir()
+            (case_sd / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (case_sd / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (case_sd / '.autoloop-session-id').write_text('sid-sd', encoding='utf-8')
+            (case_sd / 'input.md').write_text('Continue research.\n', encoding='utf-8')
+            (case_sd / '.lemvo-strategy-policy.json').write_text(
+                json.dumps({'idea_checkpoint_mode': 'gate', 'macro_review_mode': 'gate', 'pi_arbiter_mode': 'on_demand'}),
+                encoding='utf-8',
+            )
+            os.environ.pop('LEMVO_PI_ARBITER_MODE', None)
+            os.environ['LEMVO_PI_MOCK_VERDICT_JSON'] = json.dumps({
+                'decision': 'DORMANT_AND_PIVOT', 'target_prediction_id': 'p1', 'approved_next_action': 'PI override', 'rationale': 'r',
+            })
+            (case_sd / 'research-state.yaml').write_text(
+                'project:\n  objective: Shared host test\nresearch_plan:\n  constraints:\n'
+                '    - id: audit_gate\n      kind: confirmation_lock\n      statement: Awaiting manual correspondence verification before training\n      authority: agent_proposed\n      status: active\n'
+                'prep:\n  ready_blocker: Awaiting manual correspondence verification before training\n',
+                encoding='utf-8',
+            )
+            for j in range(1, 4):
+                td_j = case_sd / 'turns' / ('t_sd_%d' % j)
+                work.prepare(td_j, Path('input.md'), td_j / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+                (case_sd / ('audit_%d.py' % j)).write_text('# audit %d\n' % j, encoding='utf-8')
+                work.atomic(td_j / 'progress.json', {'progress': True, 'changes': [{'path': 'audit_%d.py' % j}]})
+                work.atomic(td_j / 'result.json', {'status': 'succeeded', 'engine_rc': 0})
+                work.atomic(td_j / 'work-result.json', {
+                    'status': 'partial', 'summary': 'Audit %d' % j,
+                    'artifact_refs': ['audit_%d.py' % j], 'metrics': [],
+                    'limitations': ['Awaiting manual correspondence verification before training'],
+                })
+                work.settle(td_j, 0, '.autoloop-session-id')
+            os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+                'action': 'REVISE_AGENT_CONSTRAINT', 'target_constraint_id': 'audit_gate',
+                'next_action': 'Proceed directly with --detach-pref-lm comparison', 'rationale': 'Clear self-lock',
+            })
+            td_sd = case_sd / 'turns/t_single_dec'
+            plan_sd = work.prepare(td_sd, Path('input.md'), td_sd / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertEqual(plan_sd['supervisor_action'], 'REVISE_AGENT_CONSTRAINT')
+            self.assertFalse(plan_sd['pi_arbiter_invoked'])
+            self.assertFalse(plan_sd['ideation_checkpoint_triggered'])
+            self.assertFalse(plan_sd['macro_review_triggered'])
+        finally:
+            os.chdir(prev_sd_cwd)
+            shutil.rmtree(str(case_sd), ignore_errors=True)
+            os.environ['LEMVO_PI_ARBITER_MODE'] = 'off'
+            os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+            os.environ.pop('LEMVO_PI_MOCK_VERDICT_JSON', None)
+
+        # 4) Masked progressive Counterfactual Research Ideas replay:
+        #    Stage A (clear evidence) -> unattended advances to matched comparison/scaling
+        #    Stage B (anomalous regression + gradient coupling) -> unattended pivots to --detach-pref-lm
+        #    Stage C (circular prep without answering question) -> supervisor reassigns cleanly with 0 human prompts
+        case_cf = Path(tempfile.mkdtemp(prefix='lemvo-v33-cf-'))
+        prev_cwd = os.getcwd()
+        os.chdir(str(case_cf))
+        try:
+            for d in ('turns', 'logs'):
+                (case_cf / d).mkdir()
+            (case_cf / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (case_cf / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (case_cf / '.autoloop-session-id').write_text('sid-cf', encoding='utf-8')
+            (case_cf / 'input.md').write_text('Continue unattended research.\n', encoding='utf-8')
+            (case_cf / 'CHARTER.md').write_text('# Counterfactual Delta-Transport\nPrimary: acc (maximize)\n', encoding='utf-8')
+            (case_cf / 'research-state.yaml').write_text(
+                'project:\n  objective: Verify whether D2 + --detach-pref-lm eliminates preference-head bleed on held-out split\n'
+                'prep:\n  next_min_probe: Run initial internal split comparison for D2\n',
+                encoding='utf-8',
+            )
+            # Stage A: researcher sees strong internal result -> asks next turn to test external generalization without halting
+            td_a = case_cf / 'turns/t_cf_a'
+            plan_a = work.prepare(td_a, Path('input.md'), td_a / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(plan_a['ideation_checkpoint_triggered'])
+            (case_cf / 'logs/experiments.jsonl').write_text(json.dumps({
+                'exp_id': 'd2_internal', 'family_id': 'd2', 'intervention_tier': 'T2',
+                'split': 'internal', 'metric': 0.88, 'outcome': 'KEEP strong internal signal',
+            }) + '\n', encoding='utf-8')
+            work.atomic(td_a / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+            work.atomic(td_a / 'work-result.json', {
+                'status': 'completed', 'summary': 'Strong internal D2 gain; test held-out generalization next.',
+                'artifact_refs': [], 'metrics': [{'acc_internal': 0.88}],
+                'next_task': {'kind': 'experiment', 'objective': 'Evaluate D2 on external held-out dev split', 'expected_evidence': 'held-out D2 accuracy'},
+            })
+            work.settle(td_a, 0, '.autoloop-session-id')
+            td_b = case_cf / 'turns/t_cf_b'
+            plan_b = work.prepare(td_b, Path('input.md'), td_b / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            pkt_b = json.loads((td_b / 'prompt.md').read_text(encoding='utf-8').splitlines()[1])
+            self.assertIn('external held-out', pkt_b['previously_suggested_next_task']['suggestion'].lower())
+            # Stage B: held-out shows bleed anomaly -> unattended pivots to --detach-pref-lm isolating gradient
+            with (case_cf / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps({
+                    'exp_id': 'd2_heldout', 'family_id': 'd2', 'intervention_tier': 'T2',
+                    'split': 'heldout', 'metric': 0.51, 'outcome': 'EXPLORATORY_HELD_OUT_BLEED',
+                }) + '\n')
+            work.atomic(td_b / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+            work.atomic(td_b / 'work-result.json', {
+                'status': 'completed', 'summary': 'Observed bleed on held-out; isolate with --detach-pref-lm next.',
+                'artifact_refs': [], 'metrics': [{'acc_heldout': 0.51}],
+                'next_task': {'kind': 'experiment', 'objective': 'Run --detach-pref-lm ablation vs D2 on held-out', 'expected_evidence': 'paired detach vs coupled held-out accuracy'},
+            })
+            work.settle(td_b, 0, '.autoloop-session-id')
+            self.assertEqual(work.load(work.COMMITMENT_STATE)['open_question_commitment']['status'], 'answered')
+            # Stage C: circular audit churn without running --detach-pref-lm -> supervisor intervenes cleanly with 0 human prompts
+            os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+                'action': 'REASSIGN_ACTION',
+                'next_action': 'Execute --detach-pref-lm comparison on held-out immediately.',
+                'expected_deliverable': 'paired detach vs coupled held-out score',
+            })
+            last_p = None
+            for k in range(1, 6):
+                td_k = case_cf / 'turns' / ('t_cf_loop_%d' % k)
+                last_p = work.prepare(td_k, Path('input.md'), td_k / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+                pdir = case_cf / 'audit'
+                pdir.mkdir(exist_ok=True)
+                (pdir / 'note.py').write_text('x = %d\n' % k, encoding='utf-8')
+                work.atomic(td_k / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+                work.atomic(td_k / 'work-result.json', {
+                    'status': 'completed', 'summary': 'Still auditing scripts; no detach run yet.',
+                    'artifact_refs': ['audit/note.py'], 'metrics': [{'tests_passed': 10 + k}],
+                    'next_task': {'kind': 'experiment', 'objective': 'Run --detach-pref-lm ablation vs D2 on held-out', 'expected_evidence': 'paired detach vs coupled held-out score'},
+                })
+                work.settle(td_k, 0, '.autoloop-session-id')
+            self.assertEqual(last_p['supervisor_action'], 'REASSIGN_ACTION')
+            self.assertEqual(work.load(work.COMMITMENT_STATE)['open_question_commitment']['status'], 'open')
+        finally:
+            os.chdir(prev_cwd)
+            shutil.rmtree(str(case_cf), ignore_errors=True)
 
 
 if __name__ == '__main__':

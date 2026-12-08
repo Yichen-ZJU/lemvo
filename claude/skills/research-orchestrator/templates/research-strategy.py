@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-VERSION = '3.2.2'
+VERSION = '3.3.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -62,7 +62,7 @@ DEFAULT_POLICY = {
     'incubation_budget': 3,
     'family_saturation_runs': 4,
     'shared_hypothesis_budget': 4,
-    'pi_arbiter_mode': 'on_demand',
+    'pi_arbiter_mode': 'off',
     'max_consecutive_toy_runs': 6,
     'max_consecutive_diagnostic_runs': 8,
     'max_small_model_runs': 5,
@@ -73,7 +73,8 @@ DEFAULT_POLICY = {
     'noise_band': None,
     'direction': 'maximize',
     'idea_cadence_logical_runs': 4,
-    'idea_checkpoint_mode': 'auto',
+    'idea_checkpoint_mode': 'advisory',
+    'ideation_tournament_enabled': False,
     't1_window_size': 4,
     't1_lock_min_count': 3,
     'tension_anomaly_enabled': True,
@@ -506,7 +507,7 @@ def _state_strategy_hints(root):
                 icm = _normalize_ic_mode(v)
                 if icm:
                     hints['idea_checkpoint_mode'] = icm
-            elif k in ('tension_anomaly_enabled', 'paper_matrix_enabled') and in_strategy:
+            elif k in ('tension_anomaly_enabled', 'paper_matrix_enabled', 'ideation_tournament_enabled') and in_strategy:
                 try:
                     hints[k] = _parse_bool(v)
                 except ValueError:
@@ -565,7 +566,7 @@ def load_policy(root=Path('.')):
         sv_mode = _normalize_supervisor_mode(file_pol.get('supervisor_mode'))
         if sv_mode:
             pol['supervisor_mode'] = sv_mode
-        for bool_k in ('allow_synthetic_campaign', 'allow_small_model_campaign', 'tension_anomaly_enabled', 'paper_matrix_enabled'):
+        for bool_k in ('allow_synthetic_campaign', 'allow_small_model_campaign', 'tension_anomaly_enabled', 'paper_matrix_enabled', 'ideation_tournament_enabled'):
             if isinstance(file_pol.get(bool_k), bool):
                 pol[bool_k] = file_pol[bool_k]
         tmb = _to_float(file_pol.get('target_min_model_b'))
@@ -682,6 +683,12 @@ def load_policy(root=Path('.')):
             nsp = int(env_svp.strip())
             if nsp >= 0:
                 pol['supervisor_periodic_work_turns'] = nsp
+        except ValueError:
+            pass
+    env_tourn = os.environ.get('LEMVO_IDEATION_TOURNAMENT')
+    if env_tourn is not None and env_tourn.strip() != '':
+        try:
+            pol['ideation_tournament_enabled'] = _parse_bool(env_tourn)
         except ValueError:
             pass
     pol['_explicit_direction'] = explicit_direction
@@ -4106,6 +4113,11 @@ def analyze(root=Path('.')):
     logged_result_stems = set()
     tension_anomalies = []
     dose_mismatch_warnings = []
+    informative_scientific_signals = {
+        'efficiency_gains': [],
+        'conditioned_negatives': [],
+        'mechanism_isolations': [],
+    }
     if 'last_idea_checkpoint_exp_count' in state:
         last_ic_exp_count = int(state.get('last_idea_checkpoint_exp_count') or 0)
     elif str(state.get('macro_review_mode') or '').lower() == 'gate':
@@ -4455,6 +4467,12 @@ def analyze(root=Path('.')):
                 finfo['cost_notes'].append('%s: +%d extra_forwards' % (exp_id, charter_cost['extra_forwards']))
             if charter_cost['efficiency_desc']:
                 finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
+            has_efficiency_win = bool(
+                charter_cost['efficiency_desc']
+                and not diag_rec
+                and fid_cls == 'real_or_standard'
+                and not _is_rejected_or_invalid_baseline(rec)
+            )
             if charter_cost['charter_pass']:
                 finfo['charter_target_met'] = True
                 if exp_id not in finfo['verified_pass_runs']:
@@ -4489,6 +4507,15 @@ def analyze(root=Path('.')):
             )
             if t_anom and not diag_rec and not _is_rejected_or_invalid_baseline(rec):
                 tension_anomalies.append(t_anom)
+            if t_anom and t_anom.get('kind') == 'primary_collapse':
+                has_efficiency_win = False
+            if has_efficiency_win:
+                informative_scientific_signals['efficiency_gains'].append('%s(%s)' % (exp_id, charter_cost['efficiency_desc']))
+            if fid_cls == 'real_or_standard' and not _is_rejected_or_invalid_baseline(rec):
+                if _has_null_verdict(rec) and not diag_rec:
+                    informative_scientific_signals['conditioned_negatives'].append('%s(%s=%.4g)' % (exp_id, m_key, metric))
+                if tier in ('T2', 'T3') and ('ablat' in exp_id.lower() or 'detach' in exp_id.lower() or 'isolat' in exp_id.lower() or diag_rec):
+                    informative_scientific_signals['mechanism_isolations'].append(exp_id)
             if ep_scope not in scope_endpoint_baselines and merged_endpoints and not _is_rejected_or_invalid_baseline(rec):
                 scope_endpoint_baselines[ep_scope] = dict(merged_endpoints)
 
@@ -4585,10 +4612,11 @@ def analyze(root=Path('.')):
                 elif not (tier == 'T0' and ('baseline' in exp_id.lower() or exp_id == 'base') and completed_experiments <= 2):
                     if _is_rejected_or_invalid_baseline(rec) or (len(anchors_by_scope) > 1 and (fid_cls == 'toy_or_micro' or diag_rec)):
                         incremental_streak += 1
-            elif bt:
-                finfo['breakthroughs'] += 1
+            elif bt or has_efficiency_win:
+                if bt:
+                    finfo['breakthroughs'] += 1
+                    anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
                 incremental_streak = 0
-                anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
             else:
                 if tier in ('T2', 'T3'):
                     slot = explore_families.get(fam)
@@ -4941,16 +4969,10 @@ def analyze(root=Path('.')):
 
     exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems, logged_entries=records)
 
-    # v3.1 Proactive Ideation, T1-Quota, Tension Anomaly, and Paper-Matrix signals
-    effective_ic_mode = str(pol.get('idea_checkpoint_mode') or 'auto').lower()
+    # v3.1/v3.3 Proactive Ideation, T1-Quota, Tension Anomaly, and Paper-Matrix signals (advisory by default)
+    effective_ic_mode = str(pol.get('idea_checkpoint_mode') or 'advisory').lower()
     if effective_ic_mode == 'auto':
-        if (
-            (pol.get('_explicit_macro_review_mode') and pol.get('macro_review_mode') == 'advisory')
-            or int(pol.get('macro_review_threshold') or 0) == 0
-        ):
-            effective_ic_mode = 'advisory'
-        else:
-            effective_ic_mode = 'gate'
+        effective_ic_mode = 'advisory'
     explore_incubating = any(
         isinstance(sd, dict) and sd.get('incubation_protected')
         for sn, sd in ((enriched_portfolio.get('slots') or {}).items())
@@ -4993,26 +5015,26 @@ def analyze(root=Path('.')):
     tension_digest = hashlib.sha256(
         json.dumps([a['exp_id'] for a in tension_anomalies], sort_keys=True).encode('utf-8')
     ).hexdigest()[:16] if tension_anomalies else ''
-    tension_anomaly_armed = bool(
+    tension_anomaly_detected = bool(
         pol['enabled']
         and pol.get('tension_anomaly_enabled', True)
         and tension_anomalies
         and tension_digest != str(state.get('last_tension_anomaly_digest') or '')
-        and effective_ic_mode != 'off'
     )
+    tension_anomaly_armed = bool(tension_anomaly_detected and effective_ic_mode == 'gate')
 
     has_paper_matrix = _has_valid_paper_matrix_artifact(root, verified_pass_runs)
     pm_digest = hashlib.sha256(
         json.dumps(sorted(verified_pass_runs)).encode('utf-8')
     ).hexdigest()[:16] if verified_pass_runs else ''
-    paper_matrix_armed = bool(
+    paper_matrix_detected = bool(
         pol['enabled']
         and pol.get('paper_matrix_enabled', True)
         and verified_pass_runs
         and not has_paper_matrix
         and pm_digest != str(state.get('last_paper_matrix_pass_digest') or '')
-        and effective_ic_mode != 'off'
     )
+    paper_matrix_armed = bool(paper_matrix_detected and effective_ic_mode == 'gate')
 
     pending_rej = state.get('pending_idea_gate_rejection')
     idea_gate_rejection_armed = bool(
@@ -5128,7 +5150,7 @@ def analyze(root=Path('.')):
         'macro_review_threshold': thr,
         'macro_review_mode': pol['macro_review_mode'],
         'shared_hypothesis_budget': shared_budget,
-        'pi_arbiter_mode': pol.get('pi_arbiter_mode', 'on_demand'),
+        'pi_arbiter_mode': pol.get('pi_arbiter_mode', 'off'),
         'noise_band_used': noise_band,
         'direction': primary_scope_key[3] if (not pol.get('_explicit_direction') and primary_scope_key) else direction,
         'primary_metric': primary_scope_key[2] if primary_scope_key else pol.get('primary_metric'),
@@ -5188,6 +5210,7 @@ def analyze(root=Path('.')):
         'unstarted_queue_items': exec_audit['unstarted_queue_items'],
         'executable_options': exec_audit['executable_options'],
         'effective_idea_checkpoint_mode': effective_ic_mode,
+        'ideation_tournament_enabled': bool(pol.get('ideation_tournament_enabled', False)),
         'last_idea_checkpoint_exp_count': last_ic_exp_count,
         'idea_cadence_threshold': ic_cadence_thr,
         'non_t0_logical_since_checkpoint': non_t0_logical_cnt,
@@ -5207,10 +5230,15 @@ def analyze(root=Path('.')):
         'smoke_churn_armed': smoke_churn_armed,
         'tension_anomalies': tension_anomalies[-8:],
         'tension_anomaly_digest': tension_digest,
+        'tension_anomaly_detected': tension_anomaly_detected,
         'tension_anomaly_armed': tension_anomaly_armed,
         'dose_mismatch_warnings': dose_mismatch_warnings[-6:],
+        'informative_scientific_signals': {
+            k: v[-6:] for k, v in informative_scientific_signals.items()
+        },
         'has_paper_matrix_artifact': has_paper_matrix,
         'paper_matrix_pass_digest': pm_digest,
+        'paper_matrix_detected': paper_matrix_detected,
         'paper_matrix_armed': paper_matrix_armed,
         'pending_idea_gate_rejection': pending_rej if idea_gate_rejection_armed else None,
         'idea_gate_rejection_armed': idea_gate_rejection_armed,
@@ -5403,8 +5431,18 @@ def render_ledger_text(snapshot, max_lines=32):
             snapshot.get('t1_window_count', 0), snapshot.get('t1_window_size', 4),
             'ARMED' if snapshot.get('t1_quota_gate_armed') else snapshot.get('effective_idea_checkpoint_mode', 'auto'),
         ))
-    if snapshot.get('paper_matrix_armed'):
-        lines.append('- PAPER MATRIX READY: verified_pass_runs=%s — transition from single-benchmark sweeps to cross-model/benchmark paper matrix' % ','.join((snapshot.get('verified_pass_runs') or [])[:4]))
+    if snapshot.get('paper_matrix_armed') or snapshot.get('paper_matrix_detected'):
+        lines.append('- PAPER MATRIX SIGNAL (%s): verified_pass_runs=%s (evidence matrix not yet drafted; researcher chooses timing)' % (
+            'ARMED' if snapshot.get('paper_matrix_armed') else 'advisory',
+            ','.join((snapshot.get('verified_pass_runs') or [])[:4]),
+        ))
+    iss = snapshot.get('informative_scientific_signals') or {}
+    if any(iss.get(k) for k in ('efficiency_gains', 'conditioned_negatives', 'mechanism_isolations')):
+        lines.append('- Non-leaderboard scientific progress: eff=%s | cond_neg=%s | isol=%s' % (
+            ','.join((iss.get('efficiency_gains') or [])[-2:]) or '0',
+            ','.join((iss.get('conditioned_negatives') or [])[-2:]) or '0',
+            ','.join((iss.get('mechanism_isolations') or [])[-2:]) or '0',
+        ))
     if int(snapshot.get('consecutive_smoke_failures') or 0) >= 2 or snapshot.get('smoke_churn_detected'):
         lines.append('- Smoke churn audit: consecutive_smoke_failures=%d/%d families=%d | smoke_churn_armed=%s | recent=%s' % (
             snapshot.get('consecutive_smoke_failures', 0),
