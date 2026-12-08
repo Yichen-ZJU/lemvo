@@ -1674,13 +1674,17 @@ class LemvoV32LoopTests(unittest.TestCase):
                     child_p.terminate()
                     child_p.wait(timeout=3)
 
-            # All 3 gates pass -> guarded auto-stop terminates ONLY the verified retry child process
+            # Opt-in 3-gate guarded auto-stop terminates ONLY the verified live child when LEMVO_INTERIM_AUTO_STOP=1 and provenance is present
             fut_p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.environ['LEMVO_INTERIM_AUTO_STOP'] = '1'
             try:
                 f_ident = no.identity(fut_p.pid)
                 j_auth = {
                     'run_id': 'j_fut', 'name': 'j_fut', 'pid': fut_p.pid, 'pid_start': f_ident['start'], 'started_epoch': time.time() - 10,
-                    'stop_policy': {'authorized': True, 'metric': 'pope_acc', 'direction': 'higher', 'comparator_value': 86.0, 'margin': 2.0, 'min_units': 100, 'split': 'dev_pope'},
+                    'stop_policy': {
+                        'authorized': True, 'authorization_source': 'charter:v323-test',
+                        'metric': 'pope_acc', 'direction': 'higher', 'comparator_value': 86.0, 'margin': 2.0, 'min_units': 100, 'split': 'dev_pope',
+                    },
                 }
                 row_fut = {
                     'run_id': 'j_fut', 'name': 'j_fut', 'status': 'running', 'producer_alive': True,
@@ -1696,9 +1700,228 @@ class LemvoV32LoopTests(unittest.TestCase):
                 self.assertEqual(len(stop_receipts), 1)
                 self.assertEqual(json.loads(stop_receipts[0].read_text(encoding='utf-8'))['status'], 'stopped_futile')
             finally:
+                os.environ.pop('LEMVO_INTERIM_AUTO_STOP', None)
                 if fut_p.poll() is None:
                     fut_p.terminate()
                     fut_p.wait(timeout=3)
+
+    def test_v324_unanswered_commitment_fork_handoff_and_strict_interim_stop(self):
+        # 1) 8-turn audit-churn replay: audit-only edits with unit_tests_passed inflation trigger unanswered_commitment_review,
+        # supervisor dispatches the A/B comparison, and a NEGATIVE empirical outcome answers & clears scientific stall.
+        (self.root / 'CHARTER.md').write_text('Compare mechanism A vs B on held-out dev split.\n', encoding='utf-8')
+        (self.root / 'research-state.yaml').write_text(
+            'project:\n  objective: Compare A vs B on dev split\n'
+            'research_plan:\n  stage: exploration\n  branch_question: Does A outperform B on dev split?\n'
+            'prep:\n  next_min_probe: Run matched A vs B comparison on dev split\n',
+            encoding='utf-8',
+        )
+        for i in range(1, 5):
+            (self.root / 'audit').mkdir(exist_ok=True)
+            (self.root / 'audit/probe.py').write_text('# audit pass %d\n' % i, encoding='utf-8')
+            self._run_turn_with_result(
+                't_aud_%d' % i,
+                work_status='completed',
+                changed_files=['audit/probe.py'],
+                metrics={'unit_tests_passed': 12 + i * 2},
+                next_obj='Audit pass %d before running A/B comparison' % i,
+            )
+        com4 = work.load(work.COMMITMENT_STATE)
+        self.assertEqual(com4['turns_without_scientific_evidence'], 4)
+        self.assertEqual(com4['audit_or_prep_only_streak'], 4)
+        self.assertEqual(com4['open_question_commitment']['status'], 'open')
+
+        os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+            'action': 'REASSIGN_ACTION',
+            'next_action': 'Execute matched A vs B dev comparison now',
+            'expected_deliverable': 'Comparative dev accuracy for A and B',
+            'rationale': '4 consecutive audit passes with zero scientific evidence against open A/B commitment.',
+        })
+        try:
+            td5 = self.root / 'turns/t_aud_5'
+            plan5 = work.prepare(td5, self.input, td5 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+        finally:
+            os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+        self.assertTrue(plan5['supervisor_invoked'])
+        self.assertEqual(plan5['supervisor_action'], 'REASSIGN_ACTION')
+        # Turn 5 runs the comparison and logs a NEGATIVE outcome (DISCARD)
+        with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'exp_id': 'cmp_ab_neg', 'family_id': 'branch_a', 'intervention_tier': 'T2',
+                'split': 'dev', 'metric': 0.41, 'outcome': 'DISCARD', 'status': 'completed',
+            }) + '\n')
+        (td5 / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+        work.report(td5, 'completed', 'A underperformed B on matched dev (0.41); negative answers commitment.', metrics_file=None)
+        work.settle(td5, 0, '.autoloop-session-id')
+        com5 = work.load(work.COMMITMENT_STATE)
+        self.assertEqual(com5['turns_without_scientific_evidence'], 0)
+        self.assertEqual(com5['audit_or_prep_only_streak'], 0)
+        self.assertEqual(com5['open_question_commitment']['status'], 'answered')
+        self.assertEqual(com5['open_question_commitment']['answer_outcome'], 'negative_or_inconclusive')
+
+        # 2) Legitimate 8-turn multi-file implementation replay: ZERO false supervisor interruptions across all 8 turns
+        sub_eng = Path(tempfile.mkdtemp(prefix='lemvo-v324-eng-'))
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(str(sub_eng))
+            (sub_eng / 'turns').mkdir()
+            (sub_eng / 'logs').mkdir()
+            (sub_eng / 'src').mkdir()
+            (sub_eng / 'configs').mkdir()
+            (sub_eng / 'scripts').mkdir()
+            (sub_eng / 'CHARTER.md').write_text('Implement multi-stage architecture and test on benchmark.\n', encoding='utf-8')
+            (sub_eng / 'research-state.yaml').write_text(
+                'project:\n  objective: Implement new routing architecture\nresearch_plan:\n  stage: exploration\nprep:\n  next_min_probe: Implement components 1..8 and evaluate\n',
+                encoding='utf-8',
+            )
+            inp_e = sub_eng / 'inp.md'
+            inp_e.write_text('Continue engineering step.', encoding='utf-8')
+            impl_files = [
+                'src/encoder.py', 'src/router.py', 'src/loss.py', 'src/trainer.py',
+                'src/dataloader.py', 'src/metrics.py', 'configs/exp_b.yaml', 'scripts/run_ab.py',
+            ]
+            for idx, relp in enumerate(impl_files, 1):
+                td_e = sub_eng / ('turns/t_eng_%d' % idx)
+                pl_e = work.prepare(td_e, inp_e, td_e / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+                self.assertFalse(pl_e['supervisor_invoked'], 'False supervisor interruption at engineering turn %d' % idx)
+                (sub_eng / relp).write_text('# step %d\n' % idx, encoding='utf-8')
+                (td_e / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+                work.report(td_e, 'partial', 'Implemented %s' % relp, next_objective='Implement next module %d' % (idx + 1), artifacts=[relp])
+                work.settle(td_e, 0, '.autoloop-session-id')
+            com_e = work.load(work.COMMITMENT_STATE)
+            self.assertEqual(com_e['turns_without_decision_change'], 0)
+            self.assertEqual(com_e['audit_or_prep_only_streak'], 0)
+            self.assertEqual(len(com_e['distinct_impl_files_since_sci']), 8)
+
+            # 3) Explicit due_work_turns + CONTINUE_ENGINEERING verdict preserves engineering objective & opens continuation window without SUPREME gate
+            work.atomic(work.COMMITMENT_STATE, dict(com_e, open_question_commitment={
+                'question': 'Finish trainer integration and eval', 'expected_evidence': 'benchmark acc',
+                'due_work_turns': 3, 'opened_turn_id': 't_eng_1', 'status': 'open', 'answer_outcome': None,
+            }))
+            os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps({
+                'action': 'CONTINUE_ENGINEERING', 'next_check_after_turns': 4,
+                'next_action': 'Finish evaluation harness integration',
+                'expected_deliverable': 'Comparable benchmark script output',
+                'rationale': 'Active multi-file implementation making genuine progress.',
+            })
+            try:
+                td_ce = sub_eng / 'turns/t_eng_ce'
+                pl_ce = work.prepare(td_ce, inp_e, td_ce / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            finally:
+                os.environ.pop('LEMVO_SUPERVISOR_MOCK_JSON', None)
+            self.assertEqual(pl_ce['supervisor_action'], 'CONTINUE_ENGINEERING')
+            self.assertFalse(work.SUPERVISOR_GATE.exists())
+            (td_ce / 'result.json').write_text(json.dumps({'status': 'succeeded', 'engine_rc': 0}), encoding='utf-8')
+            (sub_eng / 'src/eval_ab.py').write_text('# eval hook\n', encoding='utf-8')
+            work.report(td_ce, 'partial', 'Added eval hook', artifacts=['src/eval_ab.py'])
+            work.settle(td_ce, 0, '.autoloop-session-id')
+            td_next = sub_eng / 'turns/t_eng_next'
+            pl_next = work.prepare(td_next, inp_e, td_next / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+            self.assertFalse(pl_next['supervisor_invoked'])
+
+            # 4) FORK_CLEAN_BRANCH: completed row with metric=0.93 and no comparator verdict -> unadjudicated_observations ONLY, never conditioned_negatives;
+            # and child first prepare() advances handoff_status to active_first_turn_dispatched
+            (sub_eng / 'logs/experiments.jsonl').write_text(
+                '\n'.join([
+                    json.dumps({'exp_id': 'obs_093', 'family_id': 'm1', 'intervention_tier': 'T2', 'split': 'dev', 'metric': 0.93, 'status': 'completed'}),
+                    json.dumps({'exp_id': 'real_neg', 'family_id': 'm0', 'intervention_tier': 'T2', 'split': 'dev', 'metric': 0.50, 'outcome': 'DISCARD'}),
+                ]) + '\n',
+                encoding='utf-8',
+            )
+            child_dir = Path(tempfile.mkdtemp(prefix='lemvo-v324-child-'))
+            shutil.rmtree(str(child_dir))
+            try:
+                prov4 = work.create_clean_branch_workspace(
+                    sub_eng, target_dir=child_dir, branch_name='orth-v324',
+                    reason='Start orthogonal question', branch_question='Evaluate orthogonal idea Z',
+                    smod=strategy,
+                )
+                self.assertEqual([r['exp_id'] for r in prov4['unadjudicated_observations']], ['obs_093'])
+                self.assertEqual([r['exp_id'] for r in prov4['conditioned_negatives']], ['real_neg'])
+                self.assertEqual(prov4['handoff_status'], 'created_awaiting_first_turn')
+                parent_hh = work.load(sub_eng / work.BRANCH_HANDOFF)
+                self.assertEqual(parent_hh['handoff_status'], 'created_awaiting_first_turn')
+                self.assertIn('effect not yet judged without comparator', (child_dir / 'BRANCH_HANDOFF.md').read_text(encoding='utf-8'))
+
+                os.chdir(str(child_dir))
+                child_inp = child_dir / 'child_inp.md'
+                child_inp.write_text('Begin child branch work.', encoding='utf-8')
+                td_ch = child_dir / 'turns/t_child_1'
+                pl_ch = work.prepare(td_ch, child_inp, td_ch / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+                self.assertTrue(any(f.get('path') == 'BRANCH_HANDOFF.md' for f in pl_ch['files']))
+                prov_after = work.load(child_dir / work.BRANCH_PROVENANCE)
+                parent_hh_after = work.load(sub_eng / work.BRANCH_HANDOFF)
+                self.assertEqual(prov_after['handoff_status'], 'active_first_turn_dispatched')
+                self.assertEqual(prov_after['first_turn_id'], 't_child_1')
+                self.assertEqual(parent_hh_after['handoff_status'], 'active_first_turn_dispatched')
+                self.assertEqual(parent_hh_after['first_turn_id'], 't_child_1')
+            finally:
+                os.chdir(orig_cwd)
+                shutil.rmtree(str(child_dir), ignore_errors=True)
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(str(sub_eng), ignore_errors=True)
+
+        # 5) Strict interim stop: missing split/condition blocks auto-stop & emits warning; default off even when matched unless opt-in env=1
+        j_miss = {
+            'run_id': 'j_miss', 'status': 'running', 'pid': os.getpid(),
+            'stop_policy': {
+                'authorized': True, 'authorization_source': 'charter:turn1',
+                'metric': 'pope_acc', 'direction': 'higher', 'comparator_value': 86.0,
+                'margin': 2.0, 'min_units': 100, 'split': 'dev', 'condition': 'matched_compute',
+            },
+        }
+        row_miss = {'run_id': 'j_miss', 'status': 'running', 'producer_alive': True, 'progress': {'completed_units': 500, 'metrics': {'pope_acc': 80.0}}}
+        ev_miss = job_events.evaluate_authorized_interim_stop(
+            j_miss, row_miss, attempt={'alive': True, 'bound': True, 'pid': os.getpid(), 'pid_start': 'x'}, root=self.root, execute=False,
+        )
+        self.assertTrue(ev_miss['triggered'])
+        self.assertFalse(ev_miss['permitted'])
+        self.assertIn('missing_comparator_split_or_condition', ev_miss['blocked_reasons'])
+
+        # Missing authorization provenance also stays advisory-only
+        j_noprov = {
+            'run_id': 'j_np', 'status': 'running', 'pid': os.getpid(),
+            'stop_policy': {'authorized': True, 'metric': 'pope_acc', 'direction': 'higher', 'comparator_value': 86.0, 'margin': 2.0, 'min_units': 100, 'split': 'dev'},
+        }
+        row_ok_id = {'run_id': 'j_np', 'status': 'running', 'producer_alive': True, 'progress': {'completed_units': 500, 'split': 'dev', 'metrics': {'pope_acc': 80.0}}}
+        ev_noprov = job_events.evaluate_authorized_interim_stop(
+            j_noprov, row_ok_id, attempt={'alive': True, 'bound': True, 'pid': os.getpid(), 'pid_start': 'x'}, root=self.root, execute=False,
+        )
+        self.assertTrue(ev_noprov['triggered'])
+        self.assertFalse(ev_noprov['permitted'])
+        self.assertIn('unverifiable_stop_authorization', ev_noprov['blocked_reasons'])
+
+        if os.name != 'nt':
+            no = _load(NATIVE_OWNER_PATH, 'lemvo_v324_no')
+            adv_p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                os.environ.pop('LEMVO_INTERIM_AUTO_STOP', None)
+                a_ident = no.identity(adv_p.pid)
+                j_def = {
+                    'run_id': 'j_def_off', 'name': 'j_def_off', 'pid': adv_p.pid, 'pid_start': a_ident['start'], 'started_epoch': time.time() - 10,
+                    'stop_policy': {
+                        'authorized': True, 'authorization_source': 'charter:turn1',
+                        'metric': 'pope_acc', 'direction': 'higher', 'comparator_value': 86.0,
+                        'margin': 2.0, 'min_units': 100, 'split': 'dev', 'condition': 'matched_compute',
+                    },
+                }
+                row_def = {
+                    'run_id': 'j_def_off', 'name': 'j_def_off', 'status': 'running', 'producer_alive': True,
+                    'pid': adv_p.pid, 'pid_start': a_ident['start'],
+                    'progress': {'completed_units': 500, 'split': 'dev', 'condition': 'matched_compute', 'metrics': {'pope_acc': 80.0}},
+                }
+                rec_d2 = self.root / '.lemvo-receipts-v324'
+                em2 = job_events.publish_telemetry_advisories([j_def], [row_def], rec_d2, self.root)
+                self.assertEqual(em2, 1)
+                self.assertIsNone(adv_p.poll())
+                advisories = list(rec_d2.glob('job-advisory-*.json'))
+                self.assertEqual(len(advisories), 1)
+                self.assertEqual(json.loads(advisories[0].read_text(encoding='utf-8'))['advisory_kind'], 'interim_checkpoint_warning')
+                self.assertEqual(len(list(rec_d2.glob('job-authorized-stop-*.json'))), 0)
+            finally:
+                if adv_p.poll() is None:
+                    adv_p.terminate()
+                    adv_p.wait(timeout=3)
 
 
 if __name__ == '__main__':

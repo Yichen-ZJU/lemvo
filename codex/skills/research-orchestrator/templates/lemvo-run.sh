@@ -550,16 +550,90 @@ if [ "$CMD" = "purge" ]; then
 fi
 
 # ── fork-branch（在原章程下新开洁净分支工作区；旧工作区不动以继续接收旧作业回执）──
+launch_fork_branch_child() {
+  local pdir="$1" fdir="$2" eng="$3" fmode="$4" maxt="$5" wait_first="${6:-0}"
+  [ -d "$fdir" ] || return 1
+  nohup bash "$SELF" start "$fdir" --engine "$eng" --mode "$fmode" --max-turns "$maxt" >> "$fdir/.lemvo-run.log" 2>&1 &
+  local cpid=$!
+  python3 - "$pdir/.lemvo-branch-handoff.json" "$fdir/.lemvo-branch-provenance.json" "$cpid" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+cpid = int(sys.argv[3])
+for fp in sys.argv[1:3]:
+    p = pathlib.Path(fp)
+    if not p.is_file():
+        continue
+    try:
+        d = json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    if not isinstance(d, dict):
+        continue
+    d['child_controller_pid'] = cpid
+    if d.get('handoff_status') == 'created_awaiting_first_turn':
+        d['handoff_status'] = 'controller_launched'
+    tmp = p.with_name(p.name + '.tmp')
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    tmp.replace(p)
+PY
+  if [ "$wait_first" = "1" ]; then
+    local _w=0
+    while [ "$_w" -lt 25 ]; do
+      if ls "$fdir"/turns/*/work-unit.json >/dev/null 2>&1; then break; fi
+      if grep -q '"active_first_turn_dispatched"' "$fdir/.lemvo-branch-provenance.json" 2>/dev/null; then break; fi
+      sleep .2
+      _w=$((_w + 1))
+    done
+  fi
+  echo "$cpid"
+}
+
 if [ "$CMD" = "fork-branch" ]; then
-  TARGET_DIR="${3:-}"
-  BRANCH_NAME="${4:-}"
   WU_SCRIPT="$HERE/work-unit.py"
   [ -f "$WU_SCRIPT" ] || { echo "Missing work-unit.py"; exit 64; }
+  shift 2
+  TARGET_DIR=""; BRANCH_NAME=""; FB_REASON=""; FB_QUESTION=""
+  FB_START=0; FB_ENG=""; FB_MODE=""; FB_MAX=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --start) FB_START=1; shift;;
+      --target) TARGET_DIR="${2:-}"; shift 2;;
+      --name) BRANCH_NAME="${2:-}"; shift 2;;
+      --reason) FB_REASON="${2:-}"; shift 2;;
+      --question) FB_QUESTION="${2:-}"; shift 2;;
+      --engine) FB_ENG="${2:-}"; shift 2;;
+      --mode) FB_MODE="${2:-}"; shift 2;;
+      --max-turns) FB_MAX="${2:-}"; shift 2;;
+      --*) echo "Unknown fork-branch option: $1"; exit 64;;
+      *)
+        if [ -z "$TARGET_DIR" ]; then TARGET_DIR="$1"
+        elif [ -z "$BRANCH_NAME" ]; then BRANCH_NAME="$1"
+        fi
+        shift;;
+    esac
+  done
   ARGS=(fork-branch "$PROJ")
   [ -n "$TARGET_DIR" ] && ARGS+=(--target "$TARGET_DIR")
   [ -n "$BRANCH_NAME" ] && ARGS+=(--name "$BRANCH_NAME")
-  python3 "$WU_SCRIPT" "${ARGS[@]}"
-  exit $?
+  [ -n "$FB_REASON" ] && ARGS+=(--reason "$FB_REASON")
+  [ -n "$FB_QUESTION" ] && ARGS+=(--question "$FB_QUESTION")
+  WORK_OUT=$(python3 "$WU_SCRIPT" "${ARGS[@]}") || exit $?
+  printf '%s\n' "$WORK_OUT"
+  FORK_DIR=$(printf '%s\n' "$WORK_OUT" | sed -n 's/^BRANCH_WORKSPACE=//p' | head -n 1)
+  if [ "$FB_START" -eq 1 ] && [ -n "$FORK_DIR" ] && [ -d "$FORK_DIR" ]; then
+    [ -n "$FB_ENG" ] || { [ -f "$PROJ/.lemvo-engine" ] && FB_ENG=$(cat "$PROJ/.lemvo-engine" 2>/dev/null) || true; }
+    [ -n "$FB_ENG" ] || FB_ENG=codex
+    [ -n "$FB_MODE" ] || { [ -f "$PROJ/.lemvo-mode" ] && FB_MODE=$(cat "$PROJ/.lemvo-mode" 2>/dev/null) || true; }
+    [ -n "$FB_MODE" ] || FB_MODE=unattended
+    [ -n "$FB_MAX" ] || FB_MAX="$MAX_TURNS_DEFAULT"
+    CPID=$(launch_fork_branch_child "$PROJ" "$FORK_DIR" "$FB_ENG" "$FB_MODE" "$FB_MAX" 1)
+    echo "CHILD_CONTROLLER_PID=$CPID"
+    HSTAT=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("handoff_status","controller_launched"))' "$FORK_DIR/.lemvo-branch-provenance.json" 2>/dev/null || echo "controller_launched")
+    echo "HANDOFF_STATUS=$HSTAT"
+  else
+    echo "HANDOFF_STATUS=created_awaiting_first_turn"
+    [ -n "$FORK_DIR" ] && echo "NEXT_START_CMD=bash $SELF start $FORK_DIR"
+  fi
+  exit 0
 fi
 
 # ── advance（owner 活跃=提交请求；无 owner=锁下与主循环同一步骤）──
@@ -835,6 +909,27 @@ while :; do
        [ "$FAILS" -ge "$ENGINE_FAIL_MAX" ] && { set_status "BLOCKED|engine-fails"; log "引擎连续失败 $FAILS——退出"; exit $rc; }
        log "引擎轮失败 rc=$rc（$FAILS/$ENGINE_FAIL_MAX）——退避重试"; sleep 60; TURN=$((TURN - 1)); continue;;
   esac
+  if [ "$rc" -eq 0 ] && [ -f .lemvo-branch-handoff.json ] && [ "$(mode_now)" = "unattended" ] && [ "${LEMVO_AUTO_START_FORK:-1}" != "0" ]; then
+    _FORK_WS=$(python3 - .lemvo-branch-handoff.json <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    d = {}
+if isinstance(d, dict) and d.get('handoff_status') == 'created_awaiting_first_turn' and d.get('workspace'):
+    print(d['workspace'])
+PY
+    )
+    if [ -n "${_FORK_WS:-}" ] && [ -d "$_FORK_WS" ]; then
+      _FCPID=$(launch_fork_branch_child "$PROJ" "$_FORK_WS" "$(engine_now)" "$(mode_now)" "$MAX_TURNS_DEFAULT" 0)
+      log "洁净新分支已移交并拉起子控制器: $_FORK_WS (pid=$_FCPID)"
+      _PJST=$(jobs_reconcile_once 2>/dev/null || echo NONE)
+      if [ ! -f "$JOBS" ] || [ "$_PJST" = "NONE" ] || [ "$_PJST" = "DONE" ]; then
+        set_status "WAITING_USER|handed-off-to-branch"
+        sleep "$POLL"; TURN=$((TURN - 1)); continue
+      fi
+    fi
+  fi
   # 登记文件保留为历史（pending-receipt-* 不删——C4：回执与恢复凭据）
   sleep "$TURN_GAP_SEC"
 done

@@ -63,6 +63,7 @@ ACTIVE_BLUEPRINT = Path('.lemvo-active-blueprint.json')
 COMMITMENT_STATE = Path('.lemvo-commitment-state.json')
 COMMITMENT_LOCK = Path('.lemvo-commitment.lock')
 BRANCH_PROVENANCE = Path('.lemvo-branch-provenance.json')
+BRANCH_HANDOFF = Path('.lemvo-branch-handoff.json')
 SUPERVISOR_STATE = Path('.lemvo-supervisor-state.json')
 SUPERVISOR_LOG = Path('.lemvo-supervisor-decisions.jsonl')
 SUPERVISOR_GATE = Path('.lemvo-supervisor-gate.json')
@@ -72,7 +73,7 @@ DEFAULT_POLICY = {'mode': 'auto', 'max_session_turns': 12,
                   'cache_ttl_sec': 1500}
 VALID_STATUS = ('completed', 'partial', 'waiting', 'failed', 'unknown')
 VALID_PI_DECISIONS = ('ALLOW_BOUNDED_PROBE', 'DORMANT_AND_PIVOT', 'WAIT_INFLIGHT', 'REQUEST_USER_DECISION')
-VALID_SUPERVISOR_ACTIONS = ('CONTINUE_WAIT', 'REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT', 'REQUEST_AUTHORIZATION', 'FORK_CLEAN_BRANCH')
+VALID_SUPERVISOR_ACTIONS = ('CONTINUE_WAIT', 'CONTINUE_ENGINEERING', 'REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT', 'REQUEST_AUTHORIZATION', 'FORK_CLEAN_BRANCH')
 ACTIVE_BLUEPRINT_OPEN_STATUSES = ('pending_execution', 'implementing', 'running_job', 'blocked_waiting')
 MISSING = object()
 _NON_SCIENTIFIC_METRIC_RE = re.compile(
@@ -1911,6 +1912,26 @@ def _is_runtime_internal_artifact(path_str):
     return False
 
 
+_AUDIT_PREP_SEG_RE = re.compile(
+    r'(?:^|[/_.-])(?:audit|probe|check|verify|verif|lint|test|tests|pytest|unittest|'
+    r'prep|preprocess|clean|sanitiz|inspect|report|notes|doc|docs)(?:$|[/_.-])',
+    re.I,
+)
+_NON_CODE_EXTS = frozenset(('.md', '.txt', '.rst', '.log', '.csv', '.tsv'))
+
+
+def _is_audit_or_prep_artifact(path_str):
+    """Return True for audit/unit-test/prep/prose files rather than substantive model or eval implementation code."""
+    p = str(path_str or '').strip().replace('\\', '/')
+    if not p:
+        return True
+    low = p.lower()
+    for ext in _NON_CODE_EXTS:
+        if low.endswith(ext):
+            return True
+    return bool(_AUDIT_PREP_SEG_RE.search(low))
+
+
 def _non_runtime_artifacts(result, progress):
     out = []
     seen = set()
@@ -2010,11 +2031,12 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         except (ValueError, TypeError):
             rem_val = ''
 
-    # Summarize reusable baselines and conditioned positive/negative empirical results
+    # Summarize reusable baselines and conditioned empirical/unadjudicated results
     exps = smod.load_experiments(src) if (smod is not None and hasattr(smod, 'load_experiments')) else []
     baselines = []
     positives = []
     negatives = []
+    unadjudicated = []
     for rec in exps:
         if not isinstance(rec, dict):
             continue
@@ -2024,16 +2046,18 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         model = str(rec.get('model') or '')
         split = str(rec.get('split') or rec.get('eval_contract') or '')
         met = rec.get('metric') if rec.get('metric') is not None else rec.get('metrics')
-        outc = str(rec.get('outcome') or rec.get('status') or '').strip()
+        outc = str(rec.get('outcome') or rec.get('verdict') or rec.get('status') or '').strip()
         cond = 'model=%s split=%s tier=%s family=%s' % (model or '?', split or '?', tier, fam)
         row_info = {'exp_id': eid, 'family_id': fam, 'tier': tier, 'model': model, 'split': split, 'metric': met, 'outcome': outc, 'condition': cond}
         out_low = outc.lower()
         if tier.upper() == 'T0' or 'baseline' in fam.lower() or 'baseline' in out_low:
             baselines.append(row_info)
-        elif any(tok in out_low for tok in ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv')):
+        elif any(tok in out_low for tok in ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv', 'accept', 'promot', 'better', 'beat')):
             positives.append(row_info)
-        else:
+        elif any(tok in out_low for tok in ('reject', 'discard', 'fail', 'negative', 'regress', 'worse', 'drop', 'prune', 'saturat', 'abort', 'oom', 'crash', 'timeout', 'inferior', 'no_gain', 'non_sig', 'lost', 'lose')):
             negatives.append(row_info)
+        else:
+            unadjudicated.append(row_info)
 
     # Copy ONLY protected standing instructions (.lemvo-instructions.json) if present
     src_inst = src / '.lemvo-instructions.json'
@@ -2133,13 +2157,17 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
     handoff_lines.extend(['', '## Conditioned Negative Results (%d; scoped to listed conditions ONLY, not permanent method bans)' % len(negatives)])
     for r in negatives[-10:]:
         handoff_lines.append('- `%s` (%s): outcome=%s metric=%s' % (r['exp_id'], r['condition'], r['outcome'], r['metric']))
+    handoff_lines.extend(['', '## Measured Observations (Unadjudicated / No Comparator Verdict) (%d; measured only, effect not yet judged without comparator)' % len(unadjudicated)])
+    for r in unadjudicated[-12:]:
+        handoff_lines.append('- `%s` (%s): outcome=%s metric=%s (measured; effect not yet adjudicated without matched comparator)' % (r['exp_id'], r['condition'], r['outcome'] or 'measured', r['metric']))
     handoff_lines.append('')
     atomic(dst / 'BRANCH_HANDOFF.md', '\n'.join(handoff_lines))
 
+    created_ts = now()
     prov = {
         'schema': 'lemvo-branch-provenance',
         'schema_version': VERSION,
-        'created_utc': now(),
+        'created_utc': created_ts,
         'parent_workspace': str(src),
         'workspace': str(dst),
         'branch_name': raw_slug,
@@ -2150,8 +2178,25 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         'reusable_baselines': baselines[-8:],
         'conditioned_positives': positives[-10:],
         'conditioned_negatives': negatives[-12:],
+        'unadjudicated_observations': unadjudicated[-12:],
+        'handoff_status': 'created_awaiting_first_turn',
+        'child_controller_pid': None,
+        'first_turn_id': None,
     }
     atomic(dst / BRANCH_PROVENANCE, prov)
+    atomic(src / BRANCH_HANDOFF, {
+        'schema': 'lemvo-branch-handoff',
+        'schema_version': VERSION,
+        'created_utc': created_ts,
+        'parent_workspace': str(src),
+        'workspace': str(dst),
+        'branch_name': raw_slug,
+        'branch_question': q_str,
+        'reason': reason,
+        'handoff_status': 'created_awaiting_first_turn',
+        'child_controller_pid': None,
+        'first_turn_id': None,
+    })
     return prov
 
 
@@ -2192,6 +2237,14 @@ def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
         if rid not in bound_runs:
             bound_runs.append(rid)
 
+    raw_due_init = first(fields, ['research_plan.due_work_turns', 'prep.due_work_turns'])
+    due_init = None
+    try:
+        if raw_due_init is not None and str(raw_due_init).strip() and int(raw_due_init) > 0:
+            due_init = int(raw_due_init)
+    except (ValueError, TypeError):
+        due_init = None
+
     if not cur:
         bf = None
         if smod is not None and hasattr(smod, 'backfill_commitment_from_turns'):
@@ -2201,14 +2254,23 @@ def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
                 bf = None
         bf = bf if isinstance(bf, dict) else {}
         eff_blk = active_blk or bf.get('blocking_constraint')
+        init_aq = str(bf.get('active_question') or first(fields, ['prep.next_min_probe', 'next_action', 'research_plan.next_constructive_experiment'], '') or '')[:240]
         return {
             'schema': 'lemvo-commitment-state',
             'schema_version': VERSION,
             'state_version': 0,
             'stall_version': int(bf.get('turns_without_decision_change') or 0),
             'goal': _read_project_goal(fields),
-            'active_question': str(bf.get('active_question') or first(fields, ['prep.next_min_probe', 'next_action', 'research_plan.next_constructive_experiment'], '') or '')[:240],
+            'active_question': init_aq,
             'branch_question': str(first(fields, ['research_plan.branch_question', 'research_plan.question', 'project.question'], '') or bf.get('active_question') or _read_project_goal(fields))[:240],
+            'open_question_commitment': {
+                'question': init_aq or _read_project_goal(fields),
+                'expected_evidence': str(first(fields, ['research_plan.expected_evidence', 'prep.expected_evidence'], '') or '')[:240],
+                'due_work_turns': due_init,
+                'opened_turn_id': None,
+                'status': 'open',
+                'answer_outcome': None,
+            },
             'last_evidence_change': str(bf.get('last_evidence_change') or ''),
             'last_scientific_evidence': str(bf.get('last_scientific_evidence') or bf.get('last_evidence_change') or ''),
             'last_engineering_progress': str(bf.get('last_engineering_progress') or ''),
@@ -2222,6 +2284,11 @@ def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
             'seen_metrics_sigs': list(bf.get('seen_metrics_sigs') or []),
             'turns_without_decision_change': int(bf.get('turns_without_decision_change') or 0),
             'turns_without_scientific_evidence': int(bf.get('turns_without_scientific_evidence') or bf.get('turns_without_decision_change') or 0),
+            'audit_or_prep_only_streak': int(bf.get('audit_or_prep_only_streak') or 0),
+            'same_single_file_streak': int(bf.get('same_single_file_streak') or 0),
+            'last_single_artifact_path': str(bf.get('last_single_artifact_path') or ''),
+            'distinct_impl_files_since_sci': list(bf.get('distinct_impl_files_since_sci') or []),
+            'engineering_continuation_until_sci_turns': int(bf.get('engineering_continuation_until_sci_turns') or 0),
             'repeated_action_streak': int(bf.get('repeated_action_streak') or 0),
             'work_turns_total': int(bf.get('work_turns_total') or 0),
             'bound_run_ids': bound_runs,
@@ -2231,6 +2298,11 @@ def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
             'persisted': False,
         }
     cur = dict(cur)
+    if due_init is not None:
+        oqc_c = dict(cur.get('open_question_commitment') or {}) if isinstance(cur.get('open_question_commitment'), dict) else {}
+        if oqc_c.get('due_work_turns') is None and str(oqc_c.get('status') or 'open') == 'open':
+            oqc_c['due_work_turns'] = due_init
+            cur['open_question_commitment'] = oqc_c
     if active_blk:
         cur['blocking_constraint'] = active_blk
     elif isinstance(strategy, dict):
@@ -2292,7 +2364,7 @@ def _apply_supervisor_revision_to_constraints(target_blk):
     return revised
 
 
-def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False):
+def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None
@@ -2322,6 +2394,45 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
     last_sv_wt = int(sv_state.get('last_work_turns_total') or 0)
     periodic_due = bool(period_n > 0 and work_total > 0 and (work_total - last_sv_wt) >= period_n)
 
+    if has_live_job is None:
+        has_live_job = bool(jobs) or _has_active_job(_raw_jobs_list())
+    try:
+        audit_thr = max(2, int(os.environ.get('LEMVO_SCI_STALL_AUDIT_TURNS') or 4))
+    except (ValueError, TypeError):
+        audit_thr = 4
+    try:
+        single_thr = max(3, int(os.environ.get('LEMVO_SCI_STALL_SINGLE_FILE_TURNS') or 6))
+    except (ValueError, TypeError):
+        single_thr = 6
+    try:
+        impl_thr = max(6, int(os.environ.get('LEMVO_SCI_STALL_IMPL_TURNS') or 10))
+    except (ValueError, TypeError):
+        impl_thr = 10
+    turns_no_sci = int((commitment or {}).get('turns_without_scientific_evidence') or 0)
+    audit_streak = int((commitment or {}).get('audit_or_prep_only_streak') or 0)
+    single_streak = int((commitment or {}).get('same_single_file_streak') or 0)
+    cont_until = int((commitment or {}).get('engineering_continuation_until_sci_turns') or 0)
+    oqc = (commitment or {}).get('open_question_commitment') if isinstance((commitment or {}).get('open_question_commitment'), dict) else {}
+    try:
+        explicit_due = int((oqc or {}).get('due_work_turns') or 0)
+    except (ValueError, TypeError):
+        explicit_due = 0
+    has_open_q = bool(str((oqc or {}).get('status') or 'open') == 'open' and (
+        (oqc or {}).get('question') or (commitment or {}).get('active_question') or (commitment or {}).get('goal')
+    ))
+    unanswered_commitment_due = bool(
+        not has_live_job
+        and not pending_receipts
+        and has_open_q
+        and turns_no_sci > cont_until
+        and (
+            (audit_streak >= audit_thr and turns_no_sci >= audit_thr)
+            or (single_streak >= single_thr and turns_no_sci >= single_thr)
+            or (explicit_due > 0 and turns_no_sci >= explicit_due)
+            or (turns_no_sci >= impl_thr)
+        )
+    )
+
     triggers = []
     if non_compliant:
         triggers.append('directive_non_compliance_escalation')
@@ -2329,6 +2440,8 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         triggers.append('repeated_unresolved_blocker')
     if eta_receipts:
         triggers.append('severe_eta_deviation')
+    if unanswered_commitment_due:
+        triggers.append('unanswered_commitment_review')
     if periodic_due and not triggers:
         triggers.append('periodic_safety_check')
     if not triggers:
@@ -2352,6 +2465,8 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         'blocker_fp': blk_fp,
         'eta_keys': eta_keys,
         'evidence_digest': ev_dig,
+        'sci_stall_turns': turns_no_sci if unanswered_commitment_due else 0,
+        'audit_prep_streak': audit_streak if unanswered_commitment_due else 0,
         'non_compliant_dir_id': active_dir.get('decision_id') if non_compliant else '',
         'periodic_bucket': (work_total // period_n) if (periodic_due and triggers == ['periodic_safety_check']) else 0,
     }
@@ -2429,12 +2544,14 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             'Rules:\n'
             '1. Never kill or disrupt a healthy running GPU/training job without severe ETA deviation or broken contract evidence; if only periodic check with healthy progress, pick CONTINUE_WAIT.\n'
             '2. Never weaken or override constraints with authority in (user_explicit, safety_inherent, approved_envelope) or kind in (safety_boundary, approved_resource_cap). If such a constraint genuinely blocks progress, choose REQUEST_AUTHORIZATION.\n'
-            '3. If the blocker is agent_proposed/inferred (e.g., self-imposed human review or infinite metadata re-audit) during exploration, choose REVISE_AGENT_CONSTRAINT or REASSIGN_ACTION with an immediately executable next step.\n'
-            '4. If this branch reached a dead end in its problem formulation within the original charter and needs a fresh clean session/directory preserving the charter, spent budget, baselines, and conditioned empirical results while keeping old jobs in the parent workspace, choose FORK_CLEAN_BRANCH.\n'
-            '5. Reply STRICT JSON ONLY:\n'
-            '{"action":"CONTINUE_WAIT|REASSIGN_ACTION|REVISE_AGENT_CONSTRAINT|REQUEST_AUTHORIZATION|FORK_CLEAN_BRANCH",'
+            '3. If the open decision-bearing comparison or commitment remains unanswered past due turns while recent turns only audited/prepped without running it: choose REASSIGN_ACTION to dispatch the comparison directly (a negative empirical outcome also fulfills the commitment) or unblock its concrete dependency.\n'
+            '4. If a genuine multi-file implementation prerequisite is actively progressing toward the comparison, choose CONTINUE_ENGINEERING with next_check_after_turns (e.g. 4) and expected_deliverable.\n'
+            '5. If the blocker is agent_proposed/inferred during exploration, choose REVISE_AGENT_CONSTRAINT or REASSIGN_ACTION with an immediately executable next step.\n'
+            '6. If this branch reached a dead end in its problem formulation within the original charter and needs a fresh clean session/directory preserving the charter, spent budget, baselines, conditioned results, and unadjudicated measurements while keeping old jobs in the parent workspace, choose FORK_CLEAN_BRANCH.\n'
+            '7. Reply STRICT JSON ONLY:\n'
+            '{"action":"CONTINUE_WAIT|CONTINUE_ENGINEERING|REASSIGN_ACTION|REVISE_AGENT_CONSTRAINT|REQUEST_AUTHORIZATION|FORK_CLEAN_BRANCH",'
             '"target_constraint_id":"...","next_action":"<single concrete executable step>","expected_deliverable":"...",'
-            '"wake_on":"...","authorization_gap":"...","branch_name":"...","rationale":"..."}\n\n'
+            '"next_check_after_turns":4,"wake_on":"...","authorization_gap":"...","branch_name":"...","rationale":"..."}\n\n'
             'SUPERVISOR_PACKET_JSON:\n' + json.dumps(packet, ensure_ascii=False, indent=2)
         )
         atomic(td / 'supervisor-prompt.md', prompt_txt)
@@ -2586,6 +2703,12 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             sv_state['clean_branch_forks'] = int(sv_state.get('clean_branch_forks') or 0) + 1
             if not verdict.get('next_action'):
                 verdict['next_action'] = 'Continue research in clean branch workspace %s while keeping parent jobs undisturbed.' % fork_info['workspace']
+            cur_hh = load(BRANCH_HANDOFF, None)
+            if isinstance(cur_hh, dict):
+                cur_hh = dict(cur_hh)
+                cur_hh['decision_id'] = dec_id
+                cur_hh['parent_turn_id'] = td.name
+                atomic(BRANCH_HANDOFF, cur_hh)
 
         seen_events[ev_fp] = dict(verdict)
         if blk_fp:
@@ -2618,9 +2741,17 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         cur_disk['state_version'] = new_sv
         cur_disk['last_exp_count'] = cur_exp_snap_cnt
         cur_disk['last_job_hist_count'] = cur_jh_snap_cnt
-        if verdict.get('next_action'):
+        if verdict.get('next_action') and verdict['action'] != 'CONTINUE_ENGINEERING':
             cur_disk['next_action'] = str(verdict['next_action'])[:360]
             cur_disk['action_fingerprint'] = _blocker_fp_text(smod, cur_disk['next_action'])
+        if verdict['action'] == 'CONTINUE_ENGINEERING':
+            try:
+                grant_n = max(1, min(12, int(verdict.get('next_check_after_turns') or 4)))
+            except (ValueError, TypeError):
+                grant_n = 4
+            cur_disk['engineering_continuation_until_sci_turns'] = turns_no_sci + grant_n
+            verdict['next_check_after_turns'] = grant_n
+            verdict['continuation_until_sci_turns'] = cur_disk['engineering_continuation_until_sci_turns']
         if verdict.get('action') == 'REVISE_AGENT_CONSTRAINT' and isinstance(rev_target, dict) and not rev_target.get('protected'):
             revised_rec = _apply_supervisor_revision_to_constraints(rev_target)
             cur_disk['blocking_constraint'] = revised_rec
@@ -2636,7 +2767,7 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             'expected_next_action': str(verdict.get('next_action') or '')[:360],
             'expected_deliverable': str(verdict.get('expected_deliverable') or '')[:240],
             'target_blocker_fp': rev_fp or blk_fp,
-            'compliance_status': 'pending',
+            'compliance_status': 'continuation_granted' if verdict['action'] == 'CONTINUE_ENGINEERING' else 'pending',
             'recorded_utc': now(),
         }
         cur_disk['updated_utc'] = now()
@@ -2771,7 +2902,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
 
     supervisor_verdict = _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
-        pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter,
+        pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
     )
     supervisor_override_active = False
     if supervisor_verdict is not None:
@@ -2783,7 +2914,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         commitment = _load_or_init_commitment(fields, strategy, last, raw_jobs, smod)
         if not fixed_protocol_task and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
             sv_act = supervisor_verdict.get('action')
-            if sv_act in ('REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT') and supervisor_verdict.get('next_action'):
+            if sv_act == 'CONTINUE_ENGINEERING':
+                if SUPERVISOR_GATE.is_file():
+                    try:
+                        SUPERVISOR_GATE.unlink()
+                    except OSError:
+                        pass
+            elif sv_act in ('REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT') and supervisor_verdict.get('next_action'):
                 objective = 'SUPERVISOR_DIRECTIVE (%s): %s' % (
                     sv_act, str(supervisor_verdict['next_action'])[:600],
                 )
@@ -3041,7 +3178,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     else:
         candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                            'research-log.md', 'prompt.txt']
-        for extra_name in ('current_protocol.md', '.lemvo-portfolio.json', '.lemvo-active-blueprint.json', 'logs/experiments.jsonl', 'results.tsv'):
+        for extra_name in ('BRANCH_HANDOFF.md', 'current_protocol.md', '.lemvo-portfolio.json', '.lemvo-active-blueprint.json', 'logs/experiments.jsonl', 'results.tsv'):
             if extra_name not in candidate_files and Path(extra_name).is_file():
                 candidate_files.append(extra_name)
     lit_dir = Path('literature')
@@ -3104,12 +3241,16 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         task['open_commitment'] = {
             'state_version': int(commitment.get('state_version') or 0),
             'goal': commitment.get('goal') or '',
+            'branch_question': commitment.get('branch_question') or '',
             'active_question': commitment.get('active_question') or '',
+            'open_question_commitment': commitment.get('open_question_commitment'),
             'last_evidence_change': commitment.get('last_evidence_change') or '',
             'missing_answer': commitment.get('missing_answer') or '',
             'blocking_constraint': commitment.get('blocking_constraint'),
             'next_action': commitment.get('next_action') or '',
             'turns_without_decision_change': int(commitment.get('turns_without_decision_change') or 0),
+            'turns_without_scientific_evidence': int(commitment.get('turns_without_scientific_evidence') or 0),
+            'audit_or_prep_only_streak': int(commitment.get('audit_or_prep_only_streak') or 0),
             'bound_run_ids': commitment.get('bound_run_ids') or [],
         }
     if isinstance(supervisor_verdict, dict):
@@ -3321,8 +3462,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'revisable_in_exploration': bool(blk_c.get('revisable_in_exploration')),
             } if blk_c else None,
             'next_action': commitment.get('next_action') or '',
+            'open_question_commitment': commitment.get('open_question_commitment'),
             'turns_without_decision_change': int(commitment.get('turns_without_decision_change') or 0),
             'turns_without_scientific_evidence': int(commitment.get('turns_without_scientific_evidence') or 0),
+            'audit_or_prep_only_streak': int(commitment.get('audit_or_prep_only_streak') or 0),
             'bound_run_ids': commitment.get('bound_run_ids') or [],
         }
         c_lines = ['OPEN RESEARCH COMMITMENT & CONSTRAINT CONTEXT:\n' + json.dumps(c_summary, ensure_ascii=False, indent=2)]
@@ -3656,6 +3799,31 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     atomic(td/'work-unit.json', task)
     atomic(td/'context-plan.json', plan)
     atomic(target, '\n\n'.join(parts))
+    if BRANCH_PROVENANCE.is_file():
+        prov_cur = load(BRANCH_PROVENANCE, None)
+        if isinstance(prov_cur, dict) and prov_cur.get('handoff_status') != 'active_first_turn_dispatched':
+            ft_utc = now()
+            prov_upd = dict(prov_cur)
+            prov_upd['handoff_status'] = 'active_first_turn_dispatched'
+            prov_upd['first_turn_id'] = td.name
+            prov_upd['first_turn_objective'] = str(objective or '')[:360]
+            prov_upd['first_turn_utc'] = ft_utc
+            atomic(BRANCH_PROVENANCE, prov_upd)
+            p_ws = str(prov_cur.get('parent_workspace') or '').strip()
+            if p_ws:
+                p_hh = Path(p_ws) / BRANCH_HANDOFF.name
+                if p_hh.is_file():
+                    try:
+                        hh_cur = load(p_hh, None)
+                        if isinstance(hh_cur, dict) and (not hh_cur.get('workspace') or Path(hh_cur['workspace']).resolve() == Path('.').resolve()):
+                            hh_upd = dict(hh_cur)
+                            hh_upd['handoff_status'] = 'active_first_turn_dispatched'
+                            hh_upd['first_turn_id'] = td.name
+                            hh_upd['first_turn_objective'] = str(objective or '')[:360]
+                            hh_upd['first_turn_utc'] = ft_utc
+                            atomic(p_hh, hh_upd)
+                    except Exception:
+                        pass
     return plan
 
 
@@ -3700,7 +3868,7 @@ def clean_result(obj, td, rc):
          'limitations': obj.get('limitations', [])}
     nxt = obj.get('next_task')
     if isinstance(nxt, dict) and nxt.get('objective'):
-        r['next_task'] = {k: nxt[k] for k in ('kind', 'objective', 'method_branch') if k in nxt}
+        r['next_task'] = {k: nxt[k] for k in ('kind', 'objective', 'method_branch', 'expected_evidence', 'due_work_turns') if k in nxt}
     for opt_k in ('intervention_tier', 'family_id'):
         if obj.get(opt_k):
             r[opt_k] = obj[opt_k]
@@ -4222,10 +4390,91 @@ def _update_commitment_state(td, plan, result, runtime, smod):
 
         if scientific_evidence_changed:
             turns_no_sci = 0
+            audit_streak = 0
+            single_streak = 0
+            single_path = ''
+            distinct_impl = []
+            cont_until = 0
             last_sci_ev = '%s: %s' % (td.name, (sum_txt or proposed_next or 'scientific evidence updated')[:180])
         else:
             last_sci_ev = str(prev.get('last_scientific_evidence') or prev.get('last_evidence_change') or '')
             turns_no_sci = (prev_no_sci + 1) if is_work_turn else prev_no_sci
+            prev_audit_streak = int(prev.get('audit_or_prep_only_streak') or 0)
+            prev_single_streak = int(prev.get('same_single_file_streak') or 0)
+            prev_single_path = str(prev.get('last_single_artifact_path') or '')
+            cont_until = int(prev.get('engineering_continuation_until_sci_turns') or 0)
+            impl_files_now = [ap for ap in non_rt_artifacts if not _is_audit_or_prep_artifact(ap)]
+            prev_distinct = [str(x) for x in (prev.get('distinct_impl_files_since_sci') or ()) if x]
+            for ap in impl_files_now:
+                if ap not in prev_distinct:
+                    prev_distinct.append(ap)
+            distinct_impl = prev_distinct[-24:]
+            if is_work_turn:
+                if impl_files_now:
+                    audit_streak = 0
+                else:
+                    audit_streak = prev_audit_streak + 1
+                if len(non_rt_artifacts) == 1:
+                    single_path = non_rt_artifacts[0]
+                    single_streak = (prev_single_streak + 1) if single_path == prev_single_path else 1
+                else:
+                    single_path = ''
+                    single_streak = 0
+            else:
+                audit_streak = prev_audit_streak
+                single_streak = prev_single_streak
+                single_path = prev_single_path
+
+        prev_oqc = prev.get('open_question_commitment') if isinstance(prev.get('open_question_commitment'), dict) else {}
+        prev_oqc_q = str(prev_oqc.get('question') or '').strip()
+        exp_ev_val = str(
+            nxt_d.get('expected_evidence')
+            or first(fields, ['research_plan.expected_evidence', 'prep.expected_evidence'])
+            or prev_oqc.get('expected_evidence')
+            or ''
+        ).strip()[:240]
+        raw_due_val = nxt_d.get('due_work_turns') if nxt_d.get('due_work_turns') is not None else first(fields, ['research_plan.due_work_turns', 'prep.due_work_turns'])
+        due_val = None
+        try:
+            if raw_due_val is not None and str(raw_due_val).strip() and int(raw_due_val) > 0:
+                due_val = int(raw_due_val)
+        except (ValueError, TypeError):
+            due_val = None
+        if scientific_evidence_changed:
+            sig_low = ('%s %s' % (last_exp_sig or '', last_sci_ev or '')).lower()
+            if new_outcome_evidence and any(tok in sig_low for tok in ('discard', 'reject', 'negative', 'worse', 'no_gain', 'non_sig', 'inconclusive', 'null')):
+                ans_outcome = 'negative_or_inconclusive'
+            elif new_outcome_evidence and any(tok in sig_low for tok in ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv', 'accept', 'better')):
+                ans_outcome = 'positive'
+            else:
+                ans_outcome = 'observed'
+            oqc_doc = {
+                'question': prev_oqc_q or active_question or branch_question,
+                'expected_evidence': exp_ev_val,
+                'due_work_turns': None,
+                'opened_turn_id': prev_oqc.get('opened_turn_id') or td.name,
+                'answered_turn_id': td.name,
+                'status': 'answered',
+                'answer_outcome': ans_outcome,
+            }
+        else:
+            if due_val is None and str(prev_oqc.get('status') or 'open') == 'open':
+                due_val = prev_oqc.get('due_work_turns')
+            cur_q = (
+                active_question or branch_question
+                if str(prev_oqc.get('status') or 'open') == 'answered'
+                else (prev_oqc_q or active_question or branch_question)
+            )
+            opened_tid = td.name if str(prev_oqc.get('status') or 'open') == 'answered' else (prev_oqc.get('opened_turn_id') or td.name)
+            oqc_doc = {
+                'question': cur_q[:240],
+                'expected_evidence': exp_ev_val,
+                'due_work_turns': due_val,
+                'opened_turn_id': opened_tid,
+                'answered_turn_id': None,
+                'status': 'open',
+                'answer_outcome': None,
+            }
 
         if engineering_progress:
             last_eng_prog = '%s: %s' % (td.name, ','.join(non_rt_artifacts[:4])[:180])
@@ -4321,6 +4570,7 @@ def _update_commitment_state(td, plan, result, runtime, smod):
             'goal': _read_project_goal(fields),
             'branch_question': branch_question,
             'active_question': active_question,
+            'open_question_commitment': oqc_doc,
             'last_evidence_change': last_ev_change,
             'last_scientific_evidence': last_sci_ev,
             'last_engineering_progress': last_eng_prog,
@@ -4336,6 +4586,11 @@ def _update_commitment_state(td, plan, result, runtime, smod):
             'seen_metrics_sigs': next_seen_ms,
             'turns_without_decision_change': turns_no_dec,
             'turns_without_scientific_evidence': turns_no_sci,
+            'audit_or_prep_only_streak': audit_streak,
+            'same_single_file_streak': single_streak,
+            'last_single_artifact_path': single_path,
+            'distinct_impl_files_since_sci': distinct_impl,
+            'engineering_continuation_until_sci_turns': cont_until,
             'repeated_action_streak': act_streak,
             'work_turns_total': int(prev.get('work_turns_total') or 0) + (1 if is_work_turn else 0),
             'last_exp_count': exp_cnt,

@@ -1595,9 +1595,16 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
     if comp_val is not None:
         out['comparator_value'] = comp_val
 
-    # Gate 1: explicit launch-time authorization & required unit threshold
+    # Gate 1: explicit launch-time authorization provenance & required unit threshold
+    auth_prov = str(
+        policy.get('authorization_source')
+        or policy.get('authorized_by')
+        or policy.get('launch_turn_id')
+        or ''
+    ).strip()
     auth_ok = bool(
         policy.get('authorized') is True
+        and auth_prov
         and metric_name
         and direction in ('higher', 'lower')
         and min_u is not None and math.isfinite(min_u) and min_u > 0.0
@@ -1605,25 +1612,31 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
     )
     if policy.get('authorized') is not True:
         out['blocked_reasons'].append('stop_not_authorized_at_launch')
+    elif not auth_prov:
+        out['blocked_reasons'].append('unverifiable_stop_authorization')
     if not metric_name or direction not in ('higher', 'lower') or min_u is None or min_u <= 0.0 or margin is None or margin < 0.0:
         out['blocked_reasons'].append('incomplete_stop_policy_parameters')
 
-    # Gate 2: interpretable matched checkpoint comparator
+    # Gate 2: interpretable matched checkpoint comparator (missing split/condition stays advisory-only)
     pol_split = str(policy.get('split') or '').strip().lower()
     cur_split = str(prog.get('split') or job.get('split') or '').strip().lower()
     pol_cond = str(policy.get('condition') or '').strip().lower()
     cur_cond = str(prog.get('condition') or job.get('condition') or '').strip().lower()
-    split_match = (not pol_split or not cur_split or pol_split == cur_split)
-    cond_match = (not pol_cond or not cur_cond or pol_cond == cur_cond)
-    if not split_match or not cond_match:
+    split_missing = bool(pol_split and not cur_split)
+    cond_missing = bool(pol_cond and not cur_cond)
+    split_match = (not pol_split) or (bool(cur_split) and pol_split == cur_split)
+    cond_match = (not pol_cond) or (bool(cur_cond) and pol_cond == cur_cond)
+    if split_missing or cond_missing:
+        out['blocked_reasons'].append('missing_comparator_split_or_condition')
+    elif not split_match or not cond_match:
         out['blocked_reasons'].append('comparator_split_or_condition_mismatch')
-    comp_ok = bool(
+    numeric_ok = bool(
         metric_name
         and direction in ('higher', 'lower')
         and obs_val is not None and math.isfinite(obs_val)
         and comp_val is not None and math.isfinite(comp_val)
-        and split_match and cond_match
     )
+    comp_ok = bool(numeric_ok and split_match and cond_match)
     if obs_val is None or comp_val is None:
         out['blocked_reasons'].append('missing_interpretable_checkpoint_or_comparator')
 
@@ -1631,7 +1644,7 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
         min_u is not None and done_u is not None and done_u >= min_u
     )
     breached = False
-    if comp_ok and threshold_reached:
+    if numeric_ok and threshold_reached:
         if direction == 'higher':
             delta = comp_val - obs_val
             out['delta'] = round(obs_val - comp_val, 6)
@@ -1726,9 +1739,14 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
             att_cur = active_attempt(job)
             istop = evaluate_authorized_interim_stop(job, row, attempt=att_cur, root=root, execute=False)
             if istop.get('triggered'):
-                kind_s = 'authorized_futile_stop_executed' if istop.get('permitted') else 'interim_checkpoint_warning'
+                allow_auto_stop = str(os.environ.get('LEMVO_INTERIM_AUTO_STOP', '0')).strip().lower() in ('1', 'true', 'yes', 'on')
+                do_stop = bool(istop.get('permitted') and allow_auto_stop)
+                kind_s = 'authorized_futile_stop_executed' if do_stop else 'interim_checkpoint_warning'
                 sig_src = ('%s:%s:%s' % (scope_id, ak, kind_s)) if ak else ('%s:%s' % (scope_id, kind_s))
                 sig = hashlib.sha256(sig_src.encode('utf-8')).hexdigest()[:16]
+                b_reasons = list(istop.get('blocked_reasons') or [])
+                if istop.get('permitted') and not allow_auto_stop and 'auto_stop_disabled_by_default' not in b_reasons:
+                    b_reasons.append('auto_stop_disabled_by_default')
                 cand_obj = {
                     'scope_id': scope_id,
                     'advisory_kind': kind_s,
@@ -1737,12 +1755,12 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
                     'job_telemetry': [dict(run_id=row.get('run_id') or row.get('name'), **prog)],
                     'alternatives': {
                         'stop_evaluation': istop,
-                        'auto_stop_permitted': bool(istop.get('permitted')),
+                        'auto_stop_permitted': do_stop,
                         'auto_stopped': False,
-                        'blocked_reasons': list(istop.get('blocked_reasons') or []),
+                        'blocked_reasons': b_reasons,
                     },
                 }
-                if istop.get('permitted'):
+                if do_stop:
                     cand_obj['_stop_exec'] = (job, row, att_cur)
                 candidates.append(cand_obj)
 
