@@ -835,6 +835,46 @@ while :; do
     fi
   fi
 
+  # Persistent branch handoff guard: once dispatch ownership moved to a launched clean-branch child,
+  # the parent harvests remaining parent job receipts only and stops launching competing work turns.
+  if [ -f .lemvo-branch-handoff.json ] && [ -z "${LEMVO_RESOURCE_WAKE:-}" ]; then
+    _HANDED_WS=$(python3 - .lemvo-branch-handoff.json "$RECEIPTS" <<'PY' 2>/dev/null || true
+import glob, json, os, sys
+try:
+    d = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    d = {}
+rcpt_dir = sys.argv[2] if len(sys.argv) > 2 else '.lemvo-receipts'
+has_unconsumed = False
+if os.path.isdir(rcpt_dir):
+    for rp in glob.glob(os.path.join(rcpt_dir, '*.json')):
+        try:
+            rdoc = json.load(open(rp, encoding='utf-8'))
+            if isinstance(rdoc, dict) and not rdoc.get('consumed'):
+                has_unconsumed = True
+                break
+        except Exception:
+            pass
+if (
+    isinstance(d, dict)
+    and d.get('workspace')
+    and str(d.get('dispatch_owner') or 'child') == 'child'
+    and str(d.get('handoff_status') or '') in ('controller_launched', 'active_first_turn_dispatched')
+    and not has_unconsumed
+):
+    print(d['workspace'])
+PY
+    )
+    if [ -n "${_HANDED_WS:-}" ]; then
+      _PARENT_GUIDANCE=$(python3 "$RUNTIME_CONTRACT" has-guidance 2>/dev/null || echo no)
+      if [ "$_PARENT_GUIDANCE" != yes ]; then
+        set_status "HANDED_OFF|${_HANDED_WS}"
+        log "后续派发已移交新分支 (${_HANDED_WS})，原分支无待收作业/回执——父控制器安全退出"
+        exit 0
+      fi
+    fi
+  fi
+
   # The worker has exited. Ordinary CPU code owns its wait until a real event.
   # Do this BEFORE the legacy timed resource reassessment so a 900-second
   # timer cannot reopen an unchanged, explicitly idle work unit.
@@ -924,9 +964,10 @@ PY
       _FCPID=$(launch_fork_branch_child "$PROJ" "$_FORK_WS" "$(engine_now)" "$(mode_now)" "$MAX_TURNS_DEFAULT" 0)
       log "洁净新分支已移交并拉起子控制器: $_FORK_WS (pid=$_FCPID)"
       _PJST=$(jobs_reconcile_once 2>/dev/null || echo NONE)
-      if [ ! -f "$JOBS" ] || [ "$_PJST" = "NONE" ] || [ "$_PJST" = "DONE" ]; then
-        set_status "WAITING_USER|handed-off-to-branch"
-        sleep "$POLL"; TURN=$((TURN - 1)); continue
+      if [ ! -f "$JOBS" ] || [ "$_PJST" = "NONE" ]; then
+        set_status "HANDED_OFF|${_FORK_WS}"
+        log "新分支已接手派发且原分支无在途作业——父控制器完成移交并退出"
+        exit 0
       fi
     fi
   fi

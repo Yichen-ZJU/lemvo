@@ -846,10 +846,24 @@ def extract_milestones(job, attempt, root, all_jobs=None):
             ordered_ids.append(mid)
         by_id[mid] = item
 
-    def _parse_doc(doc, src_dir):
+    def _parse_doc(doc, src_dir, src_mtime=None):
         if isinstance(doc, dict):
             if not _container_matches_job(doc, job, attempt):
                 return
+            doc_aid = None
+            for ak_i in ('attempt_id', 'resume_attempt_id', 'attempt'):
+                av_i = doc.get(ak_i)
+                if av_i is not None and str(av_i).strip() != '':
+                    doc_aid = str(av_i).strip()
+                    break
+            doc_pstart = doc.get('pid_start') if doc.get('pid_start') is not None else doc.get('resume_pid_start')
+            if attempt.get('resumed') and doc_aid is None and doc_pstart is None:
+                att_started = _to_float_opt(attempt.get('started_epoch'))
+                if att_started is not None and src_mtime is not None and src_mtime < att_started - 1.0:
+                    return
+                prog_meta['unattributed_resumed_progress'] = True
+            elif doc_aid is not None:
+                prog_meta['attempt_id'] = doc_aid
             comp = doc.get('completed_results')
             valid_comp_count = 0
             if isinstance(comp, list):
@@ -915,7 +929,11 @@ def extract_milestones(job, attempt, root, all_jobs=None):
     for sp in prog_paths:
         doc, _ = _load_bounded_json(sp)
         if doc is not None:
-            _parse_doc(doc, sp.parent)
+            try:
+                sp_mtime = sp.stat().st_mtime
+            except OSError:
+                sp_mtime = None
+            _parse_doc(doc, sp.parent, src_mtime=sp_mtime)
 
     max_stream_bytes = 67108864
     for mp in ms_paths:
@@ -1344,6 +1362,10 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_
         out['condition'] = ms_meta.get('condition')
     elif isinstance(job, dict) and job.get('condition') is not None:
         out['condition'] = job.get('condition')
+    if ms_meta.get('attempt_id') is not None:
+        out['attempt_id'] = ms_meta.get('attempt_id')
+    if ms_meta.get('unattributed_resumed_progress'):
+        out['unattributed_resumed_progress'] = True
     return out
 
 
@@ -1596,15 +1618,20 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
         out['comparator_value'] = comp_val
 
     # Gate 1: explicit launch-time authorization provenance & required unit threshold
+    _placeholder_sources = frozenset((
+        'unknown', 'none', 'null', 'nil', 'n/a', 'na', 'tbd', 'todo',
+        'placeholder', 'unspecified', 'auto', 'default', '?', '-',
+    ))
     auth_prov = str(
         policy.get('authorization_source')
         or policy.get('authorized_by')
         or policy.get('launch_turn_id')
         or ''
     ).strip()
+    auth_prov_valid = bool(auth_prov and auth_prov.lower() not in _placeholder_sources)
     auth_ok = bool(
         policy.get('authorized') is True
-        and auth_prov
+        and auth_prov_valid
         and metric_name
         and direction in ('higher', 'lower')
         and min_u is not None and math.isfinite(min_u) and min_u > 0.0
@@ -1612,7 +1639,7 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
     )
     if policy.get('authorized') is not True:
         out['blocked_reasons'].append('stop_not_authorized_at_launch')
-    elif not auth_prov:
+    elif not auth_prov_valid:
         out['blocked_reasons'].append('unverifiable_stop_authorization')
     if not metric_name or direction not in ('higher', 'lower') or min_u is None or min_u <= 0.0 or margin is None or margin < 0.0:
         out['blocked_reasons'].append('incomplete_stop_policy_parameters')
@@ -1659,6 +1686,17 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
     # Gate 3: verified live current attempt PID + start identity (never signal stale/old PIDs)
     if attempt is None:
         attempt = active_attempt(job)
+    att_bound_ok = True
+    if isinstance(attempt, dict) and attempt.get('resumed'):
+        prog_aid = prog.get('attempt_id') if isinstance(prog, dict) else None
+        att_aid = attempt.get('attempt_id')
+        if isinstance(prog, dict) and prog.get('unattributed_resumed_progress'):
+            att_bound_ok = False
+        elif att_aid is not None and str(att_aid).strip() != '':
+            if prog_aid is None or str(prog_aid).strip() != str(att_aid).strip():
+                att_bound_ok = False
+        if not att_bound_ok:
+            out['blocked_reasons'].append('unattributed_or_stale_attempt_progress')
     pid_raw = attempt.get('pid') if isinstance(attempt, dict) else None
     pstart = attempt.get('pid_start') if isinstance(attempt, dict) else None
     try:
@@ -1682,7 +1720,7 @@ def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=
     if not ident_live:
         out['blocked_reasons'].append('unverified_or_non_live_current_attempt_pid')
 
-    out['permitted'] = bool(auth_ok and comp_ok and threshold_reached and ident_live)
+    out['permitted'] = bool(auth_ok and comp_ok and threshold_reached and ident_live and att_bound_ok)
     if out['permitted'] and out['triggered'] and execute:
         # Final atomic re-check right before SIGTERM
         recheck = _lc.proc_identity(pid_i)

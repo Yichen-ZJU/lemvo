@@ -1923,6 +1923,138 @@ class LemvoV32LoopTests(unittest.TestCase):
                     adv_p.terminate()
                     adv_p.wait(timeout=3)
 
+    def test_v33_step1_attribution_dedup_fork_buckets_and_interim_retry_guards(self):
+        question = 'Does mechanism A outperform B on dev dataset M?'
+        reassign = {
+            'action': 'REASSIGN_ACTION',
+            'next_action': 'Run matched A versus B on dev M.',
+            'expected_deliverable': 'paired test on M',
+        }
+
+        def _run_case(kind):
+            case_dir = Path(tempfile.mkdtemp(prefix='lemvo-v33-s1-'))
+            prev_cwd = os.getcwd()
+            os.chdir(str(case_dir))
+            try:
+                (case_dir / 'turns').mkdir()
+                (case_dir / 'logs').mkdir()
+                (case_dir / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (case_dir / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+                (case_dir / '.autoloop-session-id').write_text('sid-s1', encoding='utf-8')
+                (case_dir / 'input.md').write_text('Continue.\n', encoding='utf-8')
+                (case_dir / 'research-state.yaml').write_text(
+                    'project:\n  objective: Derive and evaluate a new theorem.\n', encoding='utf-8',
+                )
+                os.environ['LEMVO_SUPERVISOR_MOCK_JSON'] = json.dumps(reassign)
+                out_rows = []
+                max_i = 8 if kind == 'unfulfilled' else 5
+                for i in range(1, max_i + 1):
+                    td = case_dir / 'turns' / ('t%02d' % i)
+                    work.prepare(td, Path('input.md'), td / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
+                    v = work.load(td / 'supervisor-verdict.json', {}) or {}
+                    metrics = [{'tests_passed': 10 + i * 2}]
+                    art = Path('audit/check.py')
+                    art.parent.mkdir(exist_ok=True)
+                    art.write_text('def v%d(): return %d\n' % (i, i), encoding='utf-8')
+                    summary = 'Prepared validation helper for M'
+                    if i == 5:
+                        if kind == 'queued':
+                            work.atomic('.lemvo-jobs.json', [{'run_id': 'train-A', 'family_id': 'branch_a', 'status': 'queued'}])
+                            summary = 'Queued A training. No predictions or evaluation exist.'
+                        elif kind == 'metric':
+                            metrics = [{'cache_lookup_latency_ms': 12}]
+                            summary = 'Measured cache lookup latency in a different data pipeline. No A/B predictions on M.'
+                        elif kind in ('negative', 'unrelated-negative', 'unrelated-positive'):
+                            rel = (kind == 'negative')
+                            pos = (kind == 'unrelated-positive')
+                            row = {
+                                'exp_id': 'ab_on_M' if rel else 'index_compression_on_Z',
+                                'family_id': 'branch_a' if rel else 'text-index',
+                                'split': 'dev' if rel else 'benchmark_z',
+                                'metric': 0.40,
+                                'outcome': 'KEEP' if pos else 'DISCARD',
+                                'status': 'completed',
+                            }
+                            with Path('logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+                                fh.write(json.dumps(row) + '\n')
+                            summary = 'A underperformed B on dev M.' if rel else (
+                                'Independent index-compression benchmark on Z: %s. No predictions on M.' % ('positive' if pos else 'negative')
+                            )
+                    work.atomic(td / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+                    work.atomic(td / 'work-result.json', {
+                        'status': 'completed',
+                        'summary': summary,
+                        'metrics': metrics,
+                        'artifact_refs': ['audit/check.py'],
+                        'next_task': {'kind': 'experiment', 'objective': question, 'expected_evidence': 'Matched A/B scores on M'},
+                    })
+                    work.settle(td, 0, '.autoloop-session-id')
+                    c = work.load(work.COMMITMENT_STATE, {})
+                    out_rows.append((i, v.get('action'), v.get('reused_cached'), c['turns_without_scientific_evidence'], c['open_question_commitment']))
+                return out_rows
+            finally:
+                os.chdir(prev_cwd)
+                shutil.rmtree(str(case_dir), ignore_errors=True)
+
+        # Queued job, unrelated metric, and unrelated benchmark Z runs must NOT close open question on M
+        for non_ans in ('queued', 'metric', 'unrelated-negative', 'unrelated-positive'):
+            r5 = _run_case(non_ans)[-1]
+            self.assertEqual(r5[4]['status'], 'open', non_ans)
+            self.assertIsNone(r5[4]['answer_outcome'], non_ans)
+        # Matched negative A/B result on dev M answers the open question and resets science lag
+        neg5 = _run_case('negative')[-1]
+        self.assertEqual(neg5[3], 0)
+        self.assertEqual(neg5[4]['status'], 'answered')
+        self.assertEqual(neg5[4]['answer_outcome'], 'negative_or_inconclusive')
+        # Unfulfilled directive across turns 5..8 reuses cached decision instead of generating 4 duplicate decisions
+        unf = [r for r in _run_case('unfulfilled') if r[0] >= 5]
+        self.assertEqual([r[2] for r in unf], [False, True, True, True])
+
+        # Fork-branch outcome classification separates negated phrases, mixed trade-offs, runtime faults, and unadjudicated measurements
+        fork_src = self.root / 'fork_src'
+        (fork_src / 'logs').mkdir(parents=True, exist_ok=True)
+        (fork_src / 'CHARTER.md').write_text('# Fork Check\nGoal: classify outcomes\n', encoding='utf-8')
+        f_rows = [
+            {'exp_id': 'e_noimp', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.5, 'outcome': 'no improvement'},
+            {'exp_id': 'e_mix', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.6, 'outcome': 'EXPLORATORY_NUMERICAL_PASS_QUALITY_FAIL'},
+            {'exp_id': 'e_keep', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.7, 'outcome': 'KEEP'},
+            {'exp_id': 'e_oom', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': None, 'outcome': 'OOM'},
+            {'exp_id': 'e_comp', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.93, 'status': 'completed'},
+        ]
+        (fork_src / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in f_rows) + '\n', encoding='utf-8')
+        prov = work.create_clean_branch_workspace(fork_src, branch_name='clean')
+        self.assertEqual([x['exp_id'] for x in prov['conditioned_positives']], ['e_keep'])
+        self.assertEqual([x['exp_id'] for x in prov['conditioned_negatives']], ['e_noimp'])
+        self.assertEqual([x['exp_id'] for x in prov['mixed_or_tradeoff_observations']], ['e_mix'])
+        self.assertEqual([x['exp_id'] for x in prov['implementation_or_runtime_failures']], ['e_oom'])
+        self.assertEqual([x['exp_id'] for x in prov['unadjudicated_observations']], ['e_comp'])
+        self.assertEqual(prov['dispatch_owner'], 'child')
+
+        # Interim stop rejects placeholder authorization_source='unknown' and stale unattributed retry progress
+        pol_unk = {
+            'authorized': True, 'authorization_source': 'unknown',
+            'metric': 'acc', 'direction': 'higher', 'min_units': 50, 'comparator_value': 0.9,
+            'margin': 0.02, 'split': 'dev', 'condition': 'equal-compute',
+        }
+        ev_unk = job_events.evaluate_authorized_interim_stop(
+            {'run_id': 't1', 'stop_policy': pol_unk},
+            {'progress': {'completed_units': 100, 'split': 'dev', 'condition': 'equal-compute', 'metrics': {'acc': 0.8}}},
+            attempt={'pid': 0, 'pid_start': '1', 'alive': False, 'bound': True},
+            execute=False,
+        )
+        self.assertIn('unverifiable_stop_authorization', ev_unk['blocked_reasons'])
+        self.assertFalse(ev_unk['permitted'])
+
+        pol_ok = dict(pol_unk, authorization_source='launch-req-1')
+        ev_retry = job_events.evaluate_authorized_interim_stop(
+            {'run_id': 't1', 'attempt_id': 'A', 'resume_attempt_id': 'B', 'stop_policy': pol_ok},
+            {'progress': {'completed_units': 100, 'split': 'dev', 'condition': 'equal-compute', 'metrics': {'acc': 0.8}}},
+            attempt={'pid': 0, 'pid_start': '2', 'attempt_id': 'B', 'resumed': True, 'alive': False, 'bound': True},
+            execute=False,
+        )
+        self.assertIn('unattributed_or_stale_attempt_progress', ev_retry['blocked_reasons'])
+        self.assertFalse(ev_retry['permitted'])
+
 
 if __name__ == '__main__':
     unittest.main()
