@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-VERSION = '3.3.0'
+VERSION = '3.3.1'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -1891,54 +1891,101 @@ def _extract_charter_and_cost(record):
 
     eff_pct = None
     eff_desc = None
-    for src in (met_d, res_d, record):
-        if not isinstance(src, dict):
-            continue
-        g_s = _to_float(src.get('global_mean_seconds'))
-        s_s = _to_float(src.get('selective_mean_seconds'))
-        if g_s and s_s and g_s > 0 and s_s < g_s:
-            pct = (g_s - s_s) / g_s * 100.0
-            if pct >= 15.0:
-                eff_pct = round(pct, 1)
-                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_s, s_s, eff_pct)
+    rec_ret = record.get('retracted') is True or (isinstance(record.get('retracted'), str) and record.get('retracted').strip().lower() in ('true', '1', 'yes'))
+    rec_st_low = str(record.get('status') or '').strip().lower()
+    skip_eff = bool(
+        rec_ret
+        or rec_st_low in _LIFECYCLE_PENDING_STATES
+        or rec_st_low in _NON_COMPLETED_STATES
+        or rec_st_low in ('retracted', 'invalidated', 'superseded', 'planned', 'unstarted', 'draft')
+    )
+    unmeasured_eff_re = re.compile(
+        r'\b(?:no\s+(?:timing|latency|speed(?:up)?)\s+(?:run|measurement|eval|test)|'
+        r'not\s+yet\s+(?:timed|measured|benchmarked)|unmeasured|pending\s+timing|no\s+efficiency\s+gain)\b|'
+        r'尚未测速|未测速|待测速',
+        re.I,
+    )
+    planned_eff_re = re.compile(
+        r'\b(?:next\s+target|target(?:ed|ing)?|goal|plan(?:ned|ning)?|expect(?:ed|ing)?|'
+        r'projected|estimated|proposed|would|should|aim(?:s|ing)?)\b|目标|计划|预计',
+        re.I,
+    )
+    unit_to_sec = {
+        'us': 1e-6, 'usec': 1e-6, u'\u03bcs': 1e-6, u'\u00b5s': 1e-6,
+        'ms': 1e-3, 'msec': 1e-3,
+        's': 1.0, 'sec': 1.0, 'secs': 1.0, 'second': 1.0, 'seconds': 1.0,
+        'min': 60.0, 'mins': 60.0, 'minute': 60.0, 'minutes': 60.0,
+    }
+    structured_pairs = (
+        ('global_mean_seconds', 'selective_mean_seconds', 's'),
+        ('baseline_seconds', 'candidate_seconds', 's'),
+        ('baseline_latency_s', 'latency_s', 's'),
+        ('baseline_p99_ms', 'p99_ms', 'ms'),
+        ('baseline_latency_ms', 'latency_ms', 'ms'),
+        ('baseline_latency', 'latency', ''),
+    )
+    if not skip_eff:
+        for src in (met_d, res_d, record):
+            if not isinstance(src, dict):
+                continue
+            for b_key, c_key, unit_sfx in structured_pairs:
+                b_v = _to_float(src.get(b_key))
+                c_v = _to_float(src.get(c_key))
+                if b_v and c_v and b_v > 0 and c_v < b_v:
+                    pct = (b_v - c_v) / b_v * 100.0
+                    if pct >= 15.0:
+                        eff_pct = round(pct, 1)
+                        eff_desc = 'latency %.3g%s->%.3g%s (-%.1f%%)' % (b_v, unit_sfx, c_v, unit_sfx, eff_pct)
+                        break
+            if eff_pct is not None:
                 break
-        b_l = _to_float(src.get('baseline_latency') or src.get('baseline_seconds') or src.get('baseline_p99_ms'))
-        c_l = _to_float(src.get('latency') or src.get('candidate_seconds') or src.get('p99_ms'))
-        if b_l and c_l and b_l > 0 and c_l < b_l:
-            pct = (b_l - c_l) / b_l * 100.0
-            if pct >= 15.0:
-                eff_pct = round(pct, 1)
-                eff_desc = 'latency %.3g->%.3g (-%.1f%%)' % (b_l, c_l, eff_pct)
-                break
-        red = _to_float(src.get('latency_reduction_pct') or src.get('cost_reduction_pct'))
-        if red is not None and red >= 15.0:
-            eff_pct = round(red, 1)
-            eff_desc = 'cost/latency -%.1f%%' % eff_pct
-            break
-    if eff_pct is None and txt:
-        mt1 = re.search(r'global\s+(\d+(?:\.\d+)?)\s*s\b.*?\bselective\s+(\d+(?:\.\d+)?)\s*s\b', txt, re.I)
-        mt2 = re.search(r'selective\s+(\d+(?:\.\d+)?)\s*s\b.*?\bglobal\s+(\d+(?:\.\d+)?)\s*s\b', txt, re.I)
-        mt3 = re.search(r'(\d+(?:\.\d+)?)\s*(?:s|ms)\s*(?:->|to|down\s+to)\s*(\d+(?:\.\d+)?)\s*(?:s|ms)', txt, re.I)
-        if mt1:
-            g_v, s_v = float(mt1.group(1)), float(mt1.group(2))
-            if g_v > 0 and s_v < g_v and (g_v - s_v) / g_v >= 0.15:
-                eff_pct = round((g_v - s_v) / g_v * 100.0, 1)
-                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_v, s_v, eff_pct)
-        elif mt2:
-            s_v, g_v = float(mt2.group(1)), float(mt2.group(2))
-            if g_v > 0 and s_v < g_v and (g_v - s_v) / g_v >= 0.15:
-                eff_pct = round((g_v - s_v) / g_v * 100.0, 1)
-                eff_desc = 'latency %.3fs->%.3fs (-%.1f%%)' % (g_v, s_v, eff_pct)
-        elif mt3:
-            b_v, c_v = float(mt3.group(1)), float(mt3.group(2))
-            if b_v > 0 and c_v < b_v and (b_v - c_v) / b_v >= 0.15:
-                eff_pct = round((b_v - c_v) / b_v * 100.0, 1)
-                eff_desc = 'latency %.3g->%.3g (-%.1f%%)' % (b_v, c_v, eff_pct)
-        else:
-            mp = re.search(r'(?:latency|p99|runtime|time|cost)[^.\n]{0,30}-(\d+(?:\.\d+)?)%', txt, re.I)
-            if mp and float(mp.group(1)) >= 15.0:
-                eff_pct = round(float(mp.group(1)), 1)
-                eff_desc = 'latency/cost -%.1f%%' % eff_pct
+            if not unmeasured_eff_re.search(txt):
+                red = _to_float(src.get('latency_reduction_pct') or src.get('cost_reduction_pct'))
+                if red is not None and red >= 15.0:
+                    eff_pct = round(red, 1)
+                    eff_desc = 'cost/latency -%.1f%%' % eff_pct
+                    break
+    if not skip_eff and eff_pct is None and txt and not unmeasured_eff_re.search(txt):
+        u_pat = '(us|usec|ms|msec|seconds?|secs?|sec|mins?|minutes?|s|\u03bcs|\u00b5s)'
+        for sent in re.split(r'(?<!\d)\.(?!\d)|[;\n!?]+', txt):
+            sc = sent.strip()
+            if not sc or planned_eff_re.search(sc) or unmeasured_eff_re.search(sc):
+                continue
+            mt1 = re.search(r'global\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b.*?\bselective\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
+            mt2 = re.search(r'selective\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b.*?\bglobal\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
+            mt3 = re.search(r'(\d+(?:\.\d+)?)\s*' + u_pat + r'\s*(?:->|to|down\s+to)\s*(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
+            if mt1:
+                g_num, g_u, s_num, s_u = float(mt1.group(1)), mt1.group(2), float(mt1.group(3)), mt1.group(4)
+                g_sec = g_num * unit_to_sec.get(g_u.lower(), 1.0)
+                s_sec = s_num * unit_to_sec.get(s_u.lower(), 1.0)
+                if g_sec > 0 and s_sec < g_sec and (g_sec - s_sec) / g_sec >= 0.15:
+                    eff_pct = round((g_sec - s_sec) / g_sec * 100.0, 1)
+                    eff_desc = 'latency %.3g%s->%.3g%s (-%.1f%%)' % (g_num, g_u, s_num, s_u, eff_pct)
+                    break
+            elif mt2:
+                s_num, s_u, g_num, g_u = float(mt2.group(1)), mt2.group(2), float(mt2.group(3)), mt2.group(4)
+                g_sec = g_num * unit_to_sec.get(g_u.lower(), 1.0)
+                s_sec = s_num * unit_to_sec.get(s_u.lower(), 1.0)
+                if g_sec > 0 and s_sec < g_sec and (g_sec - s_sec) / g_sec >= 0.15:
+                    eff_pct = round((g_sec - s_sec) / g_sec * 100.0, 1)
+                    eff_desc = 'latency %.3g%s->%.3g%s (-%.1f%%)' % (g_num, g_u, s_num, s_u, eff_pct)
+                    break
+            elif mt3:
+                b_num, b_u, c_num, c_u = float(mt3.group(1)), mt3.group(2), float(mt3.group(3)), mt3.group(4)
+                b_sec = b_num * unit_to_sec.get(b_u.lower(), 1.0)
+                c_sec = c_num * unit_to_sec.get(c_u.lower(), 1.0)
+                if b_sec > 0 and c_sec < b_sec and (b_sec - c_sec) / b_sec >= 0.15:
+                    eff_pct = round((b_sec - c_sec) / b_sec * 100.0, 1)
+                    eff_desc = 'latency %.3g%s->%.3g%s (-%.1f%%)' % (b_num, b_u, c_num, c_u, eff_pct)
+                    break
+            else:
+                mp = re.search(r'(?:latency|p99|runtime|time|cost)[^.\n]{0,30}-(\d+(?:\.\d+)?)%', sc, re.I)
+                if mp and float(mp.group(1)) >= 15.0:
+                    prefix_mp = sc[max(0, mp.start() - 48):mp.start()]
+                    if not _FUTURE_GOAL_PREFIX_RE.search(prefix_mp):
+                        eff_pct = round(float(mp.group(1)), 1)
+                        eff_desc = 'latency/cost -%.1f%%' % eff_pct
+                        break
 
     return {
         'charter_pass': charter_pass,

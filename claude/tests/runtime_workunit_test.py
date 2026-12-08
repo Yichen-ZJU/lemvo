@@ -885,6 +885,7 @@ class WorkUnits(unittest.TestCase):
 
 
     def test_v308_partial_dag_handoff_and_on_demand_pi_arbiter(self):
+        Path('.lemvo-strategy-policy.json').write_text(json.dumps({'pi_arbiter_mode': 'on_demand'}), encoding='utf-8')
         Path('research-state.yaml').write_text(
             'project:\n  objective: Improve selective contrast quality and speed\n'
             'research_plan:\n  stage: experiment\n  method_branch: paired-sentence-evidence\n'

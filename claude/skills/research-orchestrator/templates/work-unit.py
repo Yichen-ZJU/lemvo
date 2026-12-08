@@ -1284,12 +1284,28 @@ def _blueprint_payload(td_name, decision, norm, smod=None, state_version=1):
     if not task_txt:
         return None
     sel = norm.get('selected_candidate') if isinstance(norm.get('selected_candidate'), dict) else {}
+    if smod is None:
+        smod = _load_strategy_module()
     exp_cnt = 0
     if smod is not None and hasattr(smod, 'load_experiments'):
         try:
             exp_cnt = len(smod.load_experiments(Path('.')))
         except Exception:
             exp_cnt = 0
+    else:
+        exp_path = Path('logs/experiments.jsonl')
+        if exp_path.is_file():
+            try:
+                for line in exp_path.read_text(encoding='utf-8', errors='replace').splitlines():
+                    ls = line.strip()
+                    if ls.startswith('{'):
+                        try:
+                            if isinstance(json.loads(ls), dict):
+                                exp_cnt += 1
+                        except ValueError:
+                            pass
+            except OSError:
+                exp_cnt = 0
     return {
         'schema': 'lemvo-active-blueprint',
         'schema_version': VERSION,
@@ -1416,13 +1432,30 @@ def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_p
     if not is_sup_bp and has_pending_receipts:
         return bp, False
 
+    new_exps_since_bp = False
+    if not is_sup_bp and smod is not None and hasattr(smod, 'load_experiments'):
+        try:
+            cur_exps = smod.load_experiments(Path('.'))
+            base_exps = int(bp.get('exp_count_at_creation') or 0)
+            if any(_row_is_valid_completed(r) for r in cur_exps[base_exps:]):
+                new_exps_since_bp = True
+        except Exception:
+            pass
+
     worker_explicit = bool(
         origin and (
             origin == 'previous-work-result.next_task'
             or origin.startswith('runtime-event+previous-work-result.next_task')
         )
     )
-    if worker_explicit:
+    yaml_or_worker_explicit = bool(
+        origin and (
+            origin in ('previous-work-result.next_task', 'research-state.yaml')
+            or origin.startswith('runtime-event+previous-work-result.next_task')
+            or origin.startswith('runtime-event+research-state.yaml')
+        )
+    )
+    if yaml_or_worker_explicit:
         obj_low = str(objective or '').lower()
         fam_low = str(bp.get('family_id') or '').strip().lower()
         dec = str(bp.get('decision') or '')
@@ -1431,24 +1464,8 @@ def _active_blueprint_for_dispatch(last, origin, objective, raw_jobs=None, has_p
             or (dec == 'ENTER_PAPER_MATRIX' and ('matrix' in obj_low or 'evidence_matrix' in obj_low or 'parent' in obj_low))
             or (dec == 'CAUSAL_DIAGNOSE' and ('diagnos' in obj_low or 'causal' in obj_low or 'discriminat' in obj_low))
         )
-        new_exps_since_bp = False
-        if not is_sup_bp and not matches_bp and smod is not None and hasattr(smod, 'load_experiments'):
-            try:
-                cur_exps = smod.load_experiments(Path('.'))
-                cur_done = [
-                    r for r in cur_exps
-                    if isinstance(r, dict) and str(r.get('status') or r.get('outcome') or '').strip().lower() not in (
-                        'pending', 'running', 'queued', 'dispatched', 'in_progress', 'planned',
-                        'unstarted', 'draft', 'crash', 'timeout', 'failed', 'error', 'blocked', 'no-op',
-                    )
-                ]
-                base_exps = int(bp.get('exp_count_at_creation') or 0)
-                if len(cur_done) > base_exps:
-                    new_exps_since_bp = True
-            except Exception:
-                pass
-        # Honor worker next_task when targeting same blueprint OR after new experiment evidence arrived
-        if matches_bp or new_exps_since_bp:
+        # Honor worker next_task or updated research-state.yaml next probe when targeting same blueprint OR after new experiment evidence arrived
+        if (worker_explicit and matches_bp) or (not is_sup_bp and new_exps_since_bp):
             return bp, False
     return bp, True
 
@@ -1997,13 +2014,15 @@ _UNRESOLVED_BLOCKER_RE = re.compile(
 )
 _MISSING_TARGET_EVIDENCE_RE = re.compile(
     r'(?:\bno\s+(?:[a-z0-9/_-]+\s+){0,4}(?:predictions?|evaluations?|scores?|comparison|results?)\b'
-    r'|\bnot\s+yet\s+(?:evaluated|scored|compared|measured|tested)\b'
+    r'|\bnot\s+yet\s+(?:evaluated|scored|compared|measured|tested|run)\b'
+    r'|\b(?:runs?|running|will\s+run|scheduled)\s+(?:tomorrow|later|next)\b'
     r'|\bdifferent\s+data\s+pipeline\b)',
     re.I,
 )
 _NEGATED_OUTCOME_POS_RE = re.compile(
-    r'\b(?:no|not|zero|without|never|lack(?:s|ing)?|fail(?:ed|s)?\s+to)\s+'
-    r'(?:improv\w*|gain\w*|pass\w*|win\w*|better|benefit\w*|beat\w*|exceed\w*)\b',
+    r'\b(?:did\s+not|does\s+not|do\s+not|cannot|can\'t|won\'t|no|not|zero|without|never|'
+    r'lack(?:s|ing)?|fail(?:ed|s|ing)?\s+to)\s+'
+    r'(?:outperform\w*|improv\w*|gain\w*|pass\w*|win\w*|better|benefit\w*|beat\w*|exceed\w*|surpass\w*)\b',
     re.I,
 )
 _RUNTIME_IMPL_FAIL_RE = re.compile(
@@ -2011,13 +2030,19 @@ _RUNTIME_IMPL_FAIL_RE = re.compile(
     r'\beng[-_ ]?failure\b|\bimplementation[-_ ]?invalid\b|\bmetric[-_ ]?error\b|\btraceback\b)',
     re.I,
 )
+_RETRACTED_OR_BAD_STATUS = frozenset((
+    'retracted', 'invalidated', 'superseded', 'running', 'pending', 'queued',
+    'dispatched', 'in_progress', 'loading', 'training', 'planned', 'unstarted',
+    'draft', 'failed', 'crash', 'timeout', 'oom', 'error', 'metric_error',
+    'metric-error', 'eng_failure', 'blocked', 'no-op', 'evaluation_pending',
+))
 _ANCHOR_STOPWORDS = frozenset((
     'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'have', 'has', 'been',
     'will', 'would', 'should', 'could', 'does', 'did', 'are', 'was', 'were', 'can', 'may',
-    'mechanism', 'mechanisms', 'outperform', 'outperforms', 'dataset', 'datasets', 'matched',
-    'score', 'scores', 'paired', 'test', 'tests', 'testing', 'run', 'runs', 'running',
-    'versus', 'vs', 'compare', 'comparison', 'comparisons', 'evaluate', 'evaluated',
-    'evaluation', 'experiment', 'experiments', 'derive', 'prove', 'new', 'theorem',
+    'mechanism', 'mechanisms', 'outperform', 'outperforms', 'outperformed', 'dataset', 'datasets', 'matched',
+    'score', 'scores', 'scored', 'paired', 'test', 'tests', 'testing', 'run', 'runs', 'running',
+    'versus', 'vs', 'compare', 'comparison', 'comparisons', 'evaluate', 'evaluated', 'both',
+    'evaluation', 'experiment', 'experiments', 'derive', 'prove', 'new', 'theorem', 'yet',
     'model', 'models', 'method', 'methods', 'whether', 'improve', 'improves', 'improved',
     'over', 'under', 'using', 'based', 'check', 'verify', 'verified', 'measure', 'measured',
     'compute', 'working', 'implement', 'implemented', 'component', 'next', 'step', 'action',
@@ -2025,9 +2050,20 @@ _ANCHOR_STOPWORDS = frozenset((
     'direct', 'comparator', 'current', 'anchor', 'prediction', 'predictions', 'failure',
     'criteria', 'see', 'json', 'lemvo', 'active', 'accuracy', 'metric', 'metrics', 'value',
     'result', 'results', 'benchmark', 'benchmarks', 'split', 'splits', 'performance',
+    'candidate', 'candidates', 'tomorrow', 'later', 'collected', 'independent', 'set',
     'on', 'in', 'to', 'of', 'by', 'at', 'as', 'or', 'an', 'is', 'be', 'do', 'no', 'not',
 ))
-_GENERIC_SPLIT_TOKENS = frozenset(('dev', 'val', 'valid', 'validation', 'test', 'train', 'eval', 'default'))
+_GENERIC_SPLIT_TOKENS = frozenset((
+    'dev', 'val', 'valid', 'validation', 'test', 'heldout', 'held_out', 'holdout',
+    'train', 'training', 'eval', 'default',
+))
+_COMPARATIVE_Q_RE = re.compile(
+    r'(?:\boutperform\w*|\bunderperform\w*|\bbetter\s+than\b|\bworse\s+than\b|\bversus\b|\bvs\.?\b|'
+    r'\bmatched\s+[A-Za-z0-9_-]{1,16}\s*/\s*[A-Za-z0-9_-]{1,16}\b|'
+    r'\bpaired\s+[A-Za-z0-9_-]{1,16}\s*/\s*[A-Za-z0-9_-]{1,16}\b|'
+    r'\b[A-Za-z0-9]{1,8}\s*/\s*[A-Za-z0-9]{1,8}\s+(?:scores?|comparison|accuracy|ablation)\b)',
+    re.I,
+)
 
 
 def _strip_negated_clauses(txt):
@@ -2040,10 +2076,50 @@ def _strip_negated_clauses(txt):
         c = cl.strip()
         if not c:
             continue
-        if re.search(r'\b(?:no|not\s+yet|without|zero)\s+(?:[a-z0-9/_-]+\s+){0,4}(?:predictions?|evaluations?|scores?|comparison|results?)\b', c, re.I):
+        if re.search(
+            r'\b(?:no|not\s+yet|without|zero)\s+(?:[a-z0-9/_-]+\s+){0,4}(?:predictions?|evaluations?|scores?|comparison|results?)\b|'
+            r'\b(?:runs?|running|will\s+run|scheduled)\s+(?:tomorrow|later|next)\b',
+            c, re.I,
+        ):
             continue
         kept.append(c)
     return ' '.join(kept)
+
+
+def _canonical_split(tok):
+    t = str(tok or '').strip().lower()
+    if not t:
+        return ''
+    if t in ('dev', 'val', 'valid', 'validation'):
+        return 'dev'
+    if t in ('test', 'heldout', 'held_out', 'holdout', 'held-out'):
+        return 'test'
+    if t in ('train', 'training'):
+        return 'train'
+    if t in ('eval', 'default', 'matched'):
+        return ''
+    return t
+
+
+def _extract_row_splits(rec, anchor_splits=None):
+    out = set()
+    for raw in (rec.get('split'), rec.get('eval_contract')):
+        if not raw:
+            continue
+        s = re.sub(r'\b(?:held|hold)[-_ ]out\b', 'heldout', str(raw).strip().lower())
+        cs = _canonical_split(s)
+        if cs:
+            out.add(cs)
+        for sub in re.findall(r'[a-z0-9_]+', s):
+            if sub in _GENERIC_SPLIT_TOKENS or sub in ('training', 'heldout', 'held_out', 'holdout'):
+                cs2 = _canonical_split(sub)
+                if cs2:
+                    out.add(cs2)
+    for sp in (anchor_splits or ()):
+        cs3 = _canonical_split(sp)
+        if cs3:
+            out.add(cs3)
+    return out
 
 
 def _extract_target_anchors(*texts):
@@ -2053,8 +2129,13 @@ def _extract_target_anchors(*texts):
         s = str(raw or '').strip()
         if not s:
             continue
-        # Capture slash-paired labels such as A/B -> a, b, ab
+        # Capture paired labels such as A/B or A vs B or A outperform B -> t1, t2, t1+t2
         for m in re.finditer(r'\b([A-Za-z0-9]{1,12})\s*/\s*([A-Za-z0-9]{1,12})\b', s):
+            t1, t2 = m.group(1).lower(), m.group(2).lower()
+            for t in (t1, t2, t1 + t2):
+                if t not in _ANCHOR_STOPWORDS:
+                    entity_anchors.add(t)
+        for m in re.finditer(r'\b([A-Za-z0-9]{1,12})\s+(?:vs\.?|versus|outperforms?|outperformed|underperforms?|underperformed)\s+([A-Za-z0-9]{1,12})\b', s, re.I):
             t1, t2 = m.group(1).lower(), m.group(2).lower()
             for t in (t1, t2, t1 + t2):
                 if t not in _ANCHOR_STOPWORDS:
@@ -2064,7 +2145,8 @@ def _extract_target_anchors(*texts):
             ul = m.group(1).lower()
             if ul not in ('i',):
                 entity_anchors.add(ul)
-        for tok in re.findall(r'[a-z0-9_]{2,}', s.lower()):
+        s_tok = re.sub(r'\b(?:held|hold)[-_ ]out\b', 'heldout', s.lower())
+        for tok in re.findall(r'[a-z0-9_]{2,}', s_tok):
             if tok in _ANCHOR_STOPWORDS:
                 continue
             if tok in _GENERIC_SPLIT_TOKENS:
@@ -2073,86 +2155,270 @@ def _extract_target_anchors(*texts):
                 entity_anchors.add(tok)
             if '_' in tok:
                 for sub in tok.split('_'):
-                    if len(sub) >= 2 and sub not in _ANCHOR_STOPWORDS and sub not in _GENERIC_SPLIT_TOKENS:
-                        entity_anchors.add(sub)
+                    if len(sub) >= 2 and sub not in _ANCHOR_STOPWORDS:
+                        if sub in _GENERIC_SPLIT_TOKENS:
+                            split_anchors.add(sub)
+                        else:
+                            entity_anchors.add(sub)
     return entity_anchors, split_anchors
+
+
+def _is_truthy_flag(val):
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ('true', '1', 'yes')
+    return False
+
+
+def _row_is_valid_completed(rec):
+    if not isinstance(rec, dict):
+        return False
+    if _is_truthy_flag(rec.get('retracted')):
+        return False
+    for k in ('status', 'outcome', 'verdict'):
+        v = str(rec.get(k) or '').strip().lower()
+        if not v:
+            continue
+        if v in _RETRACTED_OR_BAD_STATUS:
+            return False
+        if k == 'status' and any(tok in v for tok in ('retracted', 'invalidated', 'superseded', 'failed', 'crash', 'timeout', 'running', 'pending', 'queued')):
+            return False
+    return True
+
+
+def _is_comparative_question(target_texts):
+    blob = ' '.join(str(x or '') for x in (target_texts or ()) if x)
+    return bool(_COMPARATIVE_Q_RE.search(blob))
+
+
+def _row_has_comparison_pair(rec, all_new_exps=None, target_splits=None):
+    if rec.get('comparator') or rec.get('baseline') or rec.get('baseline_exp_id'):
+        return True
+    if rec.get('baseline_metric') is not None or rec.get('comparator_metric') is not None or rec.get('delta') is not None:
+        return True
+    if rec.get('ci_low') is not None or rec.get('ci_high') is not None or rec.get('paired_ci'):
+        return True
+    met_d = rec.get('metrics')
+    if isinstance(met_d, dict) and len([v for v in met_d.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]) >= 2:
+        return True
+    # Paired run identifier such as ab_on_M or cmp_ab_neg vs single-arm candidate_A_on_M
+    id_toks = set()
+    for k in ('exp_id', 'run_id', 'name'):
+        val = str(rec.get(k) or '').strip().lower()
+        if val:
+            id_toks.update(re.findall(r'[a-z0-9]+', val))
+    if 'ab' in id_toks or ('a' in id_toks and 'b' in id_toks):
+        return True
+    # Multiple valid completed rows on the same target split covering distinct runs/arms
+    if all_new_exps and len(all_new_exps) >= 2:
+        compat_arms = set()
+        for r2 in all_new_exps:
+            if not _row_is_valid_completed(r2):
+                continue
+            sp2 = _extract_row_splits(r2)
+            if target_splits and sp2 and not (target_splits & sp2):
+                continue
+            arm = str(r2.get('exp_id') or r2.get('run_id') or r2.get('family_id') or '').strip().lower()
+            if arm:
+                compat_arms.add(arm)
+        if len(compat_arms) >= 2:
+            return True
+    return False
+
+
+def _disclaimer_blocks_target(blob, ent_anchors, target_splits):
+    s = str(blob or '').strip()
+    if not s:
+        return False
+    for cl in re.split(r'[.!?;]+', s):
+        c = cl.strip()
+        if not c or not _MISSING_TARGET_EVIDENCE_RE.search(c):
+            continue
+        cl_ent, cl_sp = _extract_target_anchors(c)
+        cl_canon_sp = set(x for x in (_canonical_split(sp) for sp in cl_sp) if x)
+        if cl_ent:
+            if ent_anchors and (cl_ent & ent_anchors):
+                return True
+            if not ent_anchors:
+                return True
+        else:
+            if not cl_canon_sp or not target_splits or (cl_canon_sp & target_splits):
+                return True
+    return False
+
+
+def _score_row_for_target(rec, target_texts, cur_branch, bound_low, ent_anchors, target_splits, is_comp, all_new_exps, require_strict=False):
+    if not _row_is_valid_completed(rec):
+        return 0
+    rfam = str(rec.get('family_id') or rec.get('branch') or '').strip().lower()
+    cur_b = str(cur_branch or '').strip().lower()
+    has_conflicting_family = bool(cur_b and rfam and rfam != cur_b)
+    has_matching_family = bool(cur_b and rfam and rfam == cur_b)
+    met_keys = ' '.join(str(k) for k in (rec.get('metrics') or {}).keys()) if isinstance(rec.get('metrics'), dict) else ''
+    e1, s1 = _extract_target_anchors(
+        rec.get('exp_id'), rec.get('run_id'), rec.get('name'),
+        rfam, rec.get('split'), rec.get('eval_contract'),
+        rec.get('comparator'), rec.get('baseline'),
+        rec.get('metric_name'), met_keys,
+        _strip_negated_clauses(rec.get('detail') or rec.get('summary') or ''),
+    )
+    row_splits = _extract_row_splits(rec, s1)
+    if target_splits and row_splits and not (target_splits & row_splits):
+        return 0
+    if is_comp and not _row_has_comparison_pair(rec, all_new_exps, target_splits):
+        return 0
+    bound_hit = False
+    for rk in ('exp_id', 'run_id', 'name'):
+        rv = str(rec.get(rk) or '').strip().lower()
+        if rv and rv in (bound_low or ()):
+            bound_hit = True
+            break
+    if bound_hit:
+        return 100
+    ov = (ent_anchors & e1) if ent_anchors else set()
+    if ent_anchors and not ov:
+        if require_strict or has_conflicting_family:
+            return 0
+        if target_splits and not (target_splits & row_splits):
+            return 0
+        return 0
+    if has_conflicting_family and not has_matching_family and not ov:
+        return 0
+    sc = 10 * len(ov)
+    if target_splits and (target_splits & row_splits):
+        sc += 5
+    if rec.get('comparator') or rec.get('baseline') or rec.get('baseline_metric') is not None:
+        sc += 3
+    if has_matching_family:
+        sc += 2
+    if rec.get('metric') is not None or isinstance(rec.get('metrics'), dict):
+        sc += 1
+    return max(sc, 1 if not ent_anchors else sc)
+
+
+def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, total_new_count=None, direction='maximize', noise_band=None):
+    """Order-invariant numeric-first outcome adjudication across attributed rows."""
+    row_verdicts = []
+    neg_toks = (
+        'discard', 'reject', 'negative', 'worse', 'no_gain', 'non_sig',
+        'inconclusive', 'null', 'underperform', 'inferior', 'regress', 'no improvement',
+    )
+    pos_toks = ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv', 'accept', 'better', 'outperform')
+    for rec in (attr_rows or ()):
+        if not isinstance(rec, dict):
+            continue
+        row_txt = ' '.join(
+            str(rec.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary') if rec.get(k)
+        ).strip().lower()
+        row_has_neg = bool(_NEGATED_OUTCOME_POS_RE.search(row_txt) or any(tok in row_txt for tok in neg_toks))
+        cleaned_row = _NEGATED_OUTCOME_POS_RE.sub(' ', row_txt)
+        row_has_pos = any(tok in cleaned_row for tok in pos_toks)
+        r_dir = str(rec.get('direction') or direction or 'maximize').strip().lower()
+        m_val = _to_float_or_none(rec.get('metric'))
+        b_val = _to_float_or_none(rec.get('baseline_metric') if rec.get('baseline_metric') is not None else rec.get('comparator_metric'))
+        d_val = _to_float_or_none(rec.get('delta'))
+        if d_val is None and m_val is not None and b_val is not None:
+            d_val = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
+        if d_val is not None:
+            if d_val <= 0.0:
+                row_verdicts.append('negative_or_inconclusive')
+            elif noise_band is not None and noise_band > 0 and d_val <= noise_band and not rec.get('significant'):
+                row_verdicts.append('negative_or_inconclusive')
+            elif row_has_neg:
+                row_verdicts.append('negative_or_inconclusive')
+            else:
+                row_verdicts.append('positive')
+        elif row_has_neg:
+            row_verdicts.append('negative_or_inconclusive')
+        elif row_has_pos:
+            row_verdicts.append('positive')
+        else:
+            row_verdicts.append('observed')
+
+    # Summary text applies directly ONLY when there are no conflicting unattributed rows (or when no rows exist)
+    sum_low = str(sum_txt or '').strip().lower()
+    if sum_low and (not attr_rows or total_new_count is None or total_new_count <= len(attr_rows)):
+        sum_neg = bool(_NEGATED_OUTCOME_POS_RE.search(sum_low) or any(tok in sum_low for tok in neg_toks))
+        cleaned_sum = _NEGATED_OUTCOME_POS_RE.sub(' ', _strip_negated_clauses(sum_txt).lower())
+        sum_pos = any(tok in cleaned_sum for tok in pos_toks)
+        if sum_neg:
+            if not row_verdicts:
+                row_verdicts.append('negative_or_inconclusive')
+            else:
+                row_verdicts = ['negative_or_inconclusive' if v == 'positive' else v for v in row_verdicts]
+        elif sum_pos and not row_verdicts:
+            row_verdicts.append('positive')
+    elif sum_low and attr_rows and _NEGATED_OUTCOME_POS_RE.search(sum_low):
+        row_verdicts = ['negative_or_inconclusive' if v == 'positive' else v for v in row_verdicts]
+
+    if not row_verdicts:
+        return 'observed'
+    if 'negative_or_inconclusive' in row_verdicts:
+        return 'negative_or_inconclusive'
+    if all(v == 'positive' for v in row_verdicts):
+        return 'positive'
+    if 'positive' in row_verdicts:
+        return 'negative_or_inconclusive'
+    return 'observed'
+
+
+def _to_float_or_none(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        return float(str(val).strip())
+    except (ValueError, TypeError):
+        return None
 
 
 def _evidence_answers_target(target_texts, cur_branch, prev_bound, new_exps, empirical_metrics, summary_txt, lim_txt='', require_strict=False):
     """Return True only when completed empirical evidence actually addresses the target question/comparison."""
     blob = (str(summary_txt or '') + ' ' + str(lim_txt or '')).strip()
-    has_disclaimer = bool(_MISSING_TARGET_EVIDENCE_RE.search(blob))
     bound_low = set(str(x).strip().lower() for x in (prev_bound or ()) if str(x).strip())
+    ent_anchors, raw_splits = _extract_target_anchors(*(list(target_texts or ()) + [cur_branch]))
+    target_splits = set(x for x in (_canonical_split(sp) for sp in raw_splits) if x)
 
-    # 1) Direct completion of a bound run_id answers the target unless explicitly disclaimed as unscored
-    for rec in (new_exps or ()):
-        if not isinstance(rec, dict):
-            continue
-        for rk in ('exp_id', 'run_id', 'name'):
-            rv = str(rec.get(rk) or '').strip().lower()
-            if rv and rv in bound_low and not has_disclaimer:
-                return True
-
-    if has_disclaimer:
+    if _disclaimer_blocks_target(blob, ent_anchors, target_splits):
         return False
     if not new_exps and not empirical_metrics:
         return False
 
-    ent_anchors, split_anchors = _extract_target_anchors(*(list(target_texts or ()) + [cur_branch]))
-    if not ent_anchors and not split_anchors:
-        return True
-
-    pos_summary = _strip_negated_clauses(summary_txt)
-    ev_ent = set()
-    ev_splits = set()
-    has_conflicting_family = False
-    has_matching_family = False
-    cur_b = str(cur_branch or '').strip().lower()
-
+    is_comp = _is_comparative_question(target_texts)
     if new_exps:
         for rec in new_exps:
-            if not isinstance(rec, dict):
-                continue
-            rfam = str(rec.get('family_id') or rec.get('branch') or '').strip().lower()
-            if cur_b and rfam:
-                if rfam == cur_b:
-                    has_matching_family = True
-                else:
-                    has_conflicting_family = True
-            e1, s1 = _extract_target_anchors(
-                rec.get('exp_id'), rec.get('run_id'), rec.get('name'),
-                rfam, rec.get('split'), rec.get('eval_contract'),
-                rec.get('metric_name'),
-                ' '.join(str(k) for k in (rec.get('metrics') or {}).keys()) if isinstance(rec.get('metrics'), dict) else '',
-                _strip_negated_clauses(rec.get('detail') or rec.get('summary') or ''),
-                pos_summary,
-            )
-            ev_ent |= e1
-            ev_splits |= s1
-    else:
-        metric_blobs = []
-        if isinstance(empirical_metrics, dict):
-            metric_blobs.append(' '.join(str(k) + ' ' + str(v) for k, v in empirical_metrics.items()))
-        elif isinstance(empirical_metrics, list):
-            for elem in empirical_metrics:
-                if isinstance(elem, dict):
-                    metric_blobs.append(' '.join(str(k) + ' ' + str(v) for k, v in elem.items()))
-                else:
-                    metric_blobs.append(str(elem))
-        e1, s1 = _extract_target_anchors(' '.join(metric_blobs), pos_summary)
-        ev_ent |= e1
-        ev_splits |= s1
+            if _score_row_for_target(
+                rec, target_texts, cur_branch, bound_low,
+                ent_anchors, target_splits, is_comp, new_exps,
+                require_strict=require_strict,
+            ) > 0:
+                return True
+        return False
 
-    if has_conflicting_family and not has_matching_family and not (ent_anchors & ev_ent):
+    pos_summary = _strip_negated_clauses(summary_txt)
+    metric_blobs = []
+    if isinstance(empirical_metrics, dict):
+        metric_blobs.append(' '.join(str(k) + ' ' + str(v) for k, v in empirical_metrics.items()))
+    elif isinstance(empirical_metrics, list):
+        for elem in empirical_metrics:
+            if isinstance(elem, dict):
+                metric_blobs.append(' '.join(str(k) + ' ' + str(v) for k, v in elem.items()))
+            else:
+                metric_blobs.append(str(elem))
+    e1, s1 = _extract_target_anchors(' '.join(metric_blobs), pos_summary)
+    ev_splits = set(x for x in (_canonical_split(sp) for sp in s1) if x)
+    if target_splits and ev_splits and not (target_splits & ev_splits):
         return False
     if ent_anchors:
-        if ent_anchors & ev_ent:
+        if ent_anchors & e1:
             return True
-        if not require_strict and not has_conflicting_family and (bool(new_exps) or bool(empirical_metrics)) and (not split_anchors or (split_anchors & ev_splits)):
+        if not require_strict and bool(empirical_metrics) and (not target_splits or (target_splits & ev_splits)):
             return True
         return False
-    if split_anchors:
-        return bool(split_anchors & ev_splits) or not require_strict
+    if target_splits:
+        return bool(target_splits & ev_splits) or not require_strict
     return True
 
 
@@ -2236,6 +2502,15 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
 
     # Summarize reusable baselines, conditioned results, mixed trade-offs, runtime failures, and unadjudicated measurements
     exps = smod.load_experiments(src) if (smod is not None and hasattr(smod, 'load_experiments')) else []
+    retracted_ids = set()
+    for rec in exps:
+        if not isinstance(rec, dict):
+            continue
+        rec_st = str(rec.get('status') or rec.get('outcome') or '').strip().lower()
+        if _is_truthy_flag(rec.get('retracted')) or rec_st in ('retracted', 'invalidated', 'superseded'):
+            rid = str(rec.get('exp_id') or rec.get('run_id') or '').strip().lower()
+            if rid:
+                retracted_ids.add(rid)
     baselines = []
     positives = []
     negatives = []
@@ -2253,6 +2528,7 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         comp = str(rec.get('comparator') or rec.get('baseline') or '')
         met = rec.get('metric') if rec.get('metric') is not None else rec.get('metrics')
         outc = str(rec.get('outcome') or rec.get('verdict') or rec.get('status') or '').strip()
+        raw_st = str(rec.get('status') or '').strip().lower()
         cond = 'model=%s split=%s tier=%s family=%s' % (model or '?', split or '?', tier, fam)
         if comp:
             cond += ' comparator=%s' % comp
@@ -2260,12 +2536,32 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
             'exp_id': eid, 'family_id': fam, 'tier': tier, 'model': model,
             'split': split, 'comparator': comp, 'metric': met, 'outcome': outc, 'condition': cond,
         }
-        out_low = outc.lower()
-        if tier.upper() == 'T0' or 'baseline' in fam.lower() or 'baseline' in out_low:
-            baselines.append(row_info)
+        is_ret = bool(
+            _is_truthy_flag(rec.get('retracted'))
+            or raw_st in ('retracted', 'invalidated', 'superseded')
+            or eid.strip().lower() in retracted_ids
+        )
+        if is_ret:
+            row_info['retracted'] = True
             continue
-        if _RUNTIME_IMPL_FAIL_RE.search(out_low):
+        out_low = outc.lower()
+        is_rt_fail = bool(
+            _RUNTIME_IMPL_FAIL_RE.search(out_low)
+            or raw_st in ('failed', 'crash', 'timeout', 'oom', 'error', 'metric_error', 'metric-error', 'eng_failure')
+        )
+        if is_rt_fail:
             runtime_failures.append(row_info)
+            continue
+        has_metric_val = (met is not None) and (not isinstance(met, dict) or bool(met))
+        is_pending_row = raw_st in (
+            'running', 'pending', 'queued', 'dispatched', 'in_progress',
+            'loading', 'training', 'planned', 'unstarted', 'draft', 'blocked', 'no-op',
+        )
+        if tier.upper() == 'T0' or 'baseline' in fam.lower() or 'baseline' in out_low:
+            if has_metric_val and not is_pending_row:
+                baselines.append(row_info)
+            else:
+                unadjudicated.append(row_info)
             continue
         has_negated_pos = bool(_NEGATED_OUTCOME_POS_RE.search(out_low))
         cleaned_for_pos = _NEGATED_OUTCOME_POS_RE.sub(' ', out_low)
@@ -2560,12 +2856,15 @@ def _completed_experiments_snapshot(smod):
     non_done_exp_states = (
         'pending', 'running', 'queued', 'dispatched', 'in_progress', 'planned',
         'unstarted', 'draft', 'crash', 'timeout', 'failed', 'error', 'blocked', 'no-op',
+        'retracted', 'invalidated', 'superseded',
     )
     if smod is not None and hasattr(smod, 'load_experiments'):
         try:
             exps = smod.load_experiments(Path('.'))
             for rec in exps:
                 if not isinstance(rec, dict):
+                    continue
+                if _is_truthy_flag(rec.get('retracted')):
                     continue
                 st_s = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'status', 'verdict')).strip().lower()
                 if st_s and any(ns in st_s for ns in non_done_exp_states):
@@ -3685,7 +3984,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         (supervisor_override_active
          and isinstance(supervisor_verdict, dict)
          and supervisor_verdict.get('action') in ('REQUEST_AUTHORIZATION', 'CONTINUE_WAIT', 'STOP_OR_ESCALATE'))
-        or (use_open_packet and non_sup_bp and (has_pending_receipts or not bp_override))
+        or (non_sup_bp and (
+            has_pending_receipts
+            or not bp_override
+            or fixed_protocol_task
+            or phase.lower() == 'confirmation'
+            or kind_low in ('confirmation', 'replication', 'reproduction')
+        ))
     )
     if isinstance(active_bp, dict) and not ideation_checkpoint_triggered and not suppress_bp_prompt and os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
         parts.append(
@@ -3835,20 +4140,44 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 matched_p = smod.match_text_to_prediction_group(objective, strategy)
                 if not matched_p and branch:
                     matched_p = smod.match_text_to_prediction_group(str(branch), strategy)
-            if (rev_g or dorm_g) and (matched_p in (rev_g + dorm_g) or rev_g):
+            is_user_or_fixed = bool(
+                os.environ.get('LEMVO_MESSAGE_KIND') == 'user'
+                or fixed_protocol_task
+                or phase.lower() == 'confirmation'
+                or kind_low in ('confirmation', 'replication', 'reproduction')
+            )
+            eff_ic_mode = str(strategy.get('effective_idea_checkpoint_mode') or 'advisory').lower()
+            pi_mode_now = str(strategy.get('pi_arbiter_mode') or 'off').lower()
+            imperative_hold = bool(
+                matched_p in dorm_g
+                or effective_strategy_mode == 'gate'
+                or eff_ic_mode == 'gate'
+                or pi_mode_now != 'off'
+            )
+            if (rev_g or dorm_g) and matched_p in (rev_g + dorm_g) and not is_user_or_fixed:
                 pgs = strategy.get('prediction_groups') or {}
-                hold_lines = [
-                    'SHARED HYPOTHESIS BUDGET HOLD (branch-scoped non-prosecution rule; do NOT self-renew via renaming):',
-                ]
-                for pid in (dorm_g + rev_g)[:3]:
-                    pg = pgs.get(pid) or {}
-                    hold_lines.append('- %s [%s attempts=%d/%d | prior_ids=%s | qfail/noswitch=%d]: hold unstarted variants/minor patches on this prediction unless preconditions fundamentally change; preserve healthy promising siblings (%s).' % (
-                        pid, pg.get('status'), pg.get('logical_attempts', 0), pg.get('effective_budget', 4),
-                        ','.join((pg.get('logical_exp_ids') or [])[:6]),
-                        pg.get('quality_or_zero_switch_failures', 0),
-                        ','.join(strategy.get('promising_bounded_groups') or []) or 'none',
-                    ))
-                parts.append('\n'.join(hold_lines))
+                if imperative_hold:
+                    hold_lines = [
+                        'SHARED HYPOTHESIS BUDGET HOLD (branch-scoped non-prosecution rule; do NOT self-renew via renaming):',
+                    ]
+                    for pid in (dorm_g + rev_g)[:3]:
+                        pg = pgs.get(pid) or {}
+                        hold_lines.append('- %s [%s attempts=%d/%d | prior_ids=%s | qfail/noswitch=%d]: hold unstarted variants/minor patches on this prediction unless preconditions fundamentally change; preserve healthy promising siblings (%s).' % (
+                            pid, pg.get('status'), pg.get('logical_attempts', 0), pg.get('effective_budget', 4),
+                            ','.join((pg.get('logical_exp_ids') or [])[:6]),
+                            pg.get('quality_or_zero_switch_failures', 0),
+                            ','.join(strategy.get('promising_bounded_groups') or []) or 'none',
+                        ))
+                    parts.append('\n'.join(hold_lines))
+                else:
+                    pg = pgs.get(matched_p) or {}
+                    parts.append(
+                        'SHARED HYPOTHESIS HISTORY NOTE (advisory; does not block planned comparisons or replications):\n'
+                        '- %s [%s attempts=%d/%d | prior_ids=%s]: multiple unpromising attempts recorded; prefer orthogonal mechanisms or clean controls unless continuing an explicit comparison.' % (
+                            matched_p, pg.get('status'), pg.get('logical_attempts', 0), pg.get('effective_budget', 4),
+                            ','.join((pg.get('logical_exp_ids') or [])[:6]),
+                        )
+                    )
     if action == 'fresh':
         for f in files:
             parts.append('PROJECT SOURCE %s [fingerprint %s; %s; %s]\n%s' %
@@ -4757,24 +5086,45 @@ def _update_commitment_state(td, plan, result, runtime, smod):
                 single_path = prev_single_path
 
         if scientific_evidence_changed:
-            attr_rows = [
-                r for r in new_completed_exps
-                if _evidence_answers_target(target_texts, cur_branch, prev_bound | matching_succeeded_ids, [r], [], sum_txt, lim_txt, require_strict=has_specific_target)
-            ]
-            chosen_row = attr_rows[-1] if attr_rows else (new_completed_exps[-1] if new_completed_exps else None)
+            ent_anchors, raw_splits = _extract_target_anchors(*(list(target_texts or ()) + [cur_branch]))
+            target_splits = set(x for x in (_canonical_split(sp) for sp in raw_splits) if x)
+            is_comp = _is_comparative_question(target_texts)
+            scored = []
+            for r in new_completed_exps:
+                sc = _score_row_for_target(
+                    r, target_texts, cur_branch, prev_bound | matching_succeeded_ids,
+                    ent_anchors, target_splits, is_comp, new_completed_exps,
+                    require_strict=has_specific_target,
+                )
+                if sc > 0:
+                    scored.append((sc, r))
+            scored.sort(key=lambda item: (-item[0], str(item[1].get('exp_id') or item[1].get('run_id') or ''), json.dumps(item[1], sort_keys=True, ensure_ascii=False)))
+            attr_rows = [item[1] for item in scored]
+            top_rows = [item[1] for item in scored if item[0] == scored[0][0]] if scored else []
+            chosen_row = top_rows[0] if top_rows else (attr_rows[0] if attr_rows else (new_completed_exps[-1] if new_completed_exps else None))
             row_sig = (
                 '%s:%s:%s' % (chosen_row.get('exp_id', ''), chosen_row.get('outcome', ''), chosen_row.get('metric', chosen_row.get('metrics', '')))
                 if isinstance(chosen_row, dict) else (last_exp_sig or '')
             )
-            sig_low = ('%s %s' % (row_sig, _strip_negated_clauses(sum_txt))).lower()
-            has_neg_phr = bool(_NEGATED_OUTCOME_POS_RE.search(sig_low))
-            cleaned_sig = _NEGATED_OUTCOME_POS_RE.sub(' ', sig_low)
-            if (new_completed_exps or new_outcome_evidence) and (
-                has_neg_phr or any(tok in sig_low for tok in ('discard', 'reject', 'negative', 'worse', 'no_gain', 'non_sig', 'inconclusive', 'null', 'underperform'))
-            ):
-                ans_outcome = 'negative_or_inconclusive'
-            elif (new_completed_exps or new_outcome_evidence) and any(tok in cleaned_sig for tok in ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv', 'accept', 'better', 'outperform')):
-                ans_outcome = 'positive'
+            pol_dir = 'maximize'
+            pol_noise = None
+            if smod is not None and hasattr(smod, 'load_policy'):
+                try:
+                    pol_d = smod.load_policy(Path('.'))
+                    pol_dir = str(pol_d.get('direction') or 'maximize')
+                    pol_noise = _to_float_or_none(pol_d.get('noise_band'))
+                except Exception:
+                    pass
+            if top_rows:
+                ans_outcome = _adjudicate_attributed_outcome(
+                    top_rows, sum_txt=sum_txt, target_anchors=ent_anchors,
+                    total_new_count=len(new_completed_exps), direction=pol_dir, noise_band=pol_noise,
+                )
+            elif new_completed_exps or new_outcome_evidence:
+                ans_outcome = _adjudicate_attributed_outcome(
+                    [], sum_txt=sum_txt, target_anchors=ent_anchors,
+                    total_new_count=len(new_completed_exps), direction=pol_dir, noise_band=pol_noise,
+                )
             else:
                 ans_outcome = 'observed'
             oqc_doc = {

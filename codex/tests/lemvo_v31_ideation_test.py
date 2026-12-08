@@ -353,6 +353,13 @@ class LemvoV31IdeationTests(unittest.TestCase):
             '# Evidence Matrix\n\n| Run | Score | Notes |\n| dg-tkd-only | 51.13 | Verified baseline comparison |\n' + ('| col | val | ok |\n' * 8),
             encoding='utf-8',
         )
+        # Missing experiments log cannot validate winning_comparator_runs; adding real completed winner passes
+        self.assertFalse(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
+        (self.root / 'logs').mkdir(exist_ok=True)
+        (self.root / 'logs/experiments.jsonl').write_text(
+            json.dumps({'exp_id': 'dg-tkd-only', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'status': 'completed', 'charter_target_met': True}) + '\n',
+            encoding='utf-8',
+        )
         self.assertTrue(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
 
         # 9. Tampered snapshot SHA fails integrity check even for valid file

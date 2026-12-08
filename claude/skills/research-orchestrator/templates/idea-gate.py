@@ -166,15 +166,49 @@ def _check_anti_reskinned_t1(cand, bottleneck_layer, errors):
             )
 
 
-def _load_real_exp_ids(root):
+def _to_float_num(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        return float(str(val).strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_truthy(val):
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ('true', '1', 'yes')
+    return False
+
+
+_BAD_WINNING_RUN_STATUSES = frozenset((
+    'running', 'pending', 'queued', 'dispatched', 'in_progress', 'loading', 'training',
+    'planned', 'unstarted', 'draft', 'failed', 'crash', 'timeout', 'oom', 'error',
+    'metric_error', 'metric-error', 'eng_failure', 'blocked', 'no-op', 'evaluation_pending',
+    'retracted', 'invalidated', 'superseded',
+))
+_LOSING_OUTCOME_RE = re.compile(
+    r'(?:\b(?:discard|reject(?:ed)?|null|fail(?:ed|ure)?|below[-_ ]?gate|regress(?:ion|ed)?|'
+    r'worse|inferior|abort(?:ed)?|oom|no[-_ ]?gain|no[-_ ]?improvement|not[-_ ]?confirmed)\b|'
+    r'\b(?:did|does|do)\s+not\s+(?:outperform|improve|beat|exceed|pass|win)\b)',
+    re.I,
+)
+
+
+def _load_exp_ledger_state(root):
     exp_path = Path(root) / 'logs' / 'experiments.jsonl'
     if not exp_path.is_file():
-        return set(), False
-    seen = set()
+        return {}, False
+    records = {}
+    has_rows = False
     try:
         lines = exp_path.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
-        return set(), False
+        return {}, False
     for line in lines:
         s = line.strip()
         if not s or not s.startswith('{'):
@@ -185,13 +219,54 @@ def _load_real_exp_ids(root):
             continue
         if not isinstance(row, dict):
             continue
-        if str(row.get('status') or '').strip().lower() in ('retracted', 'invalidated', 'superseded'):
-            continue
+        has_rows = True
+        row_keys = []
         for k in ('exp_id', 'run_id', 'name'):
-            v = str(row.get(k) or '').strip()
-            if v:
-                seen.add(v.lower())
-    return seen, bool(seen)
+            v = str(row.get(k) or '').strip().lower()
+            if v and v not in row_keys:
+                row_keys.append(v)
+        if not row_keys:
+            continue
+        raw_st = str(row.get('status') or '').strip().lower()
+        is_ret = _is_truthy(row.get('retracted')) or raw_st in ('retracted', 'invalidated', 'superseded')
+        for rk in row_keys:
+            prev = dict(records.get(rk) or {})
+            merged = dict(prev)
+            merged.update(row)
+            if is_ret or prev.get('_retracted'):
+                merged['_retracted'] = True
+            records[rk] = merged
+    return records, has_rows
+
+
+def _validate_winning_comparator_run(run_id, ledger_records):
+    key = str(run_id or '').strip().lower()
+    rec = ledger_records.get(key)
+    if rec is None:
+        return 'paper_matrix.winning_comparator_runs cites unknown run absent from logs/experiments.jsonl: %s' % run_id
+    if rec.get('_retracted') or _is_truthy(rec.get('retracted')):
+        return 'paper_matrix.winning_comparator_runs cites retracted/invalidated run: %s' % run_id
+    st = str(rec.get('status') or '').strip().lower()
+    if st in _BAD_WINNING_RUN_STATUSES or any(t in st for t in ('retract', 'invalidat', 'supersed', 'running', 'pending', 'fail', 'crash', 'timeout')):
+        return 'paper_matrix.winning_comparator_runs run %s has non-winning status=%r' % (run_id, rec.get('status'))
+    out_txt = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary') if rec.get(k)).strip()
+    if _LOSING_OUTCOME_RE.search(out_txt):
+        return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, rec.get('outcome') or rec.get('verdict'))
+    ch_pass = _is_truthy(rec.get('charter_target_met')) or _is_truthy(rec.get('target_met'))
+    m_val = _to_float_num(rec.get('metric'))
+    met_d = rec.get('metrics')
+    has_num = m_val is not None or (
+        isinstance(met_d, dict) and any(_to_float_num(v) is not None for v in met_d.values())
+    )
+    if not has_num and not ch_pass:
+        return 'paper_matrix.winning_comparator_runs run %s lacks measured numeric metric' % run_id
+    b_val = _to_float_num(rec.get('baseline_metric') if rec.get('baseline_metric') is not None else rec.get('comparator_metric'))
+    if m_val is not None and b_val is not None and not ch_pass:
+        r_dir = str(rec.get('direction') or 'maximize').strip().lower()
+        delta = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
+        if delta <= 0.0:
+            return 'paper_matrix.winning_comparator_runs run %s did not outperform comparator baseline (%.4g vs %.4g)' % (run_id, m_val, b_val)
+    return None
 
 
 def _check_minimum_viable_dose(dose, errors):
@@ -333,13 +408,16 @@ def verify_idea_decision(decision_path, root=Path('.'), mode='idea_checkpoint',
                 if not win_runs:
                     errors.append('paper_matrix.winning_comparator_runs must contain non-empty run IDs')
                 else:
-                    real_exp_ids, has_exp_log = _load_real_exp_ids(root)
-                    if has_exp_log:
-                        missing_runs = [w for w in win_runs if w.lower() not in real_exp_ids]
-                        if missing_runs:
-                            errors.append(
-                                'paper_matrix.winning_comparator_runs cites unknown run(s) absent from logs/experiments.jsonl: %s' % ', '.join(missing_runs)
-                            )
+                    ledger_records, has_exp_log = _load_exp_ledger_state(root)
+                    if not has_exp_log:
+                        errors.append(
+                            'paper_matrix.winning_comparator_runs cannot be verified without logs/experiments.jsonl entries'
+                        )
+                    else:
+                        for w in win_runs:
+                            w_err = _validate_winning_comparator_run(w, ledger_records)
+                            if w_err:
+                                errors.append(w_err)
             cb = pm.get('cross_benchmarks_plan')
             if isinstance(cb, list):
                 cb_clean = [str(x).strip().lower() for x in cb if str(x).strip()]

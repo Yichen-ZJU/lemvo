@@ -2123,7 +2123,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.3.0')
+        self.assertEqual(snap['strategy_version'], '3.3.1')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])
@@ -2317,6 +2317,193 @@ class LemvoV32LoopTests(unittest.TestCase):
         finally:
             os.chdir(prev_cwd)
             shutil.rmtree(str(case_cf), ignore_errors=True)
+
+    def test_v331_attribution_order_invariance_efficiency_matrix_baselines_and_dispatch(self):
+        # 1) P1 Attribution: single arm / wrong split / equal tied score / row-order flips
+        question = 'Does mechanism A outperform B on dev dataset M?'
+
+        def _settle_case(rows, summary, limitations=None):
+            d = Path(tempfile.mkdtemp(prefix='lemvo-v331-attr-'))
+            prev_d = os.getcwd()
+            os.chdir(str(d))
+            try:
+                (d / 'turns').mkdir()
+                (d / 'logs').mkdir()
+                (d / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (d / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+                (d / '.autoloop-session-id').write_text('sid-attr', encoding='utf-8')
+                (d / 'input.md').write_text('Continue.\n', encoding='utf-8')
+                (d / 'research-state.yaml').write_text('project:\n  objective: %s\n' % question, encoding='utf-8')
+                td = d / 'turns/t01'
+                work.prepare(td, Path('input.md'), td / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                work.atomic(d / 'logs/experiments.jsonl', '')
+                (d / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+                work.atomic(td / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+                work.atomic(td / 'work-result.json', {
+                    'status': 'completed',
+                    'summary': summary,
+                    'limitations': list(limitations or []),
+                    'artifact_refs': [],
+                    'metrics': [],
+                    'next_task': {'kind': 'experiment', 'objective': question, 'expected_evidence': 'Matched A/B scores on M'},
+                })
+                work.settle(td, 0, '.autoloop-session-id')
+                return work.load(work.COMMITMENT_STATE, {})['open_question_commitment']
+            finally:
+                os.chdir(prev_d)
+                shutil.rmtree(str(d), ignore_errors=True)
+
+        pair_neg = {'exp_id': 'ab_on_M', 'family_id': 'branch_a', 'split': 'dev', 'metric': 0.40, 'status': 'completed', 'outcome': 'DISCARD', 'comparator': 'B', 'baseline_metric': 0.48}
+        unrelated_keep = {'exp_id': 'cache_on_Z', 'family_id': 'branch_a', 'split': 'benchmark_z', 'metric': 0.98, 'status': 'completed', 'outcome': 'KEEP', 'comparator': 'cache_v0', 'baseline_metric': 0.88}
+
+        c_one_arm = _settle_case([{'exp_id': 'candidate_A_on_M', 'family_id': 'branch_a', 'split': 'dev', 'metric': 0.40, 'status': 'completed'}], 'Scored candidate A on M. B runs tomorrow.')
+        self.assertEqual(c_one_arm['status'], 'open')
+
+        c_train = _settle_case([{'exp_id': 'ab_on_M', 'family_id': 'branch_a', 'split': 'train', 'metric': 0.80, 'status': 'completed', 'outcome': 'KEEP', 'comparator': 'B', 'baseline_metric': 0.48}], 'A and B were evaluated on the training set.')
+        self.assertEqual(c_train['status'], 'open')
+
+        c_tied = _settle_case([{'exp_id': 'ab_on_M', 'family_id': 'branch_a', 'split': 'dev', 'metric': 0.48, 'status': 'completed', 'comparator': 'B', 'baseline_metric': 0.48}], 'A did not outperform B on M. Both scored 0.48.')
+        self.assertEqual(c_tied['status'], 'answered')
+        self.assertEqual(c_tied['answer_outcome'], 'negative_or_inconclusive')
+
+        c_other_pend = _settle_case([pair_neg], 'Evaluated matched A/B on dev M.', ['No predictions on Z yet.'])
+        self.assertEqual(c_other_pend['status'], 'answered')
+        self.assertEqual(c_other_pend['answer_outcome'], 'negative_or_inconclusive')
+
+        c_ord1 = _settle_case([pair_neg, unrelated_keep], 'Collected A/B on M and the independent cache benchmark.')
+        c_ord2 = _settle_case([unrelated_keep, pair_neg], 'Collected A/B on M and the independent cache benchmark.')
+        self.assertEqual(c_ord1['answer_outcome'], 'negative_or_inconclusive')
+        self.assertEqual(c_ord2['answer_outcome'], 'negative_or_inconclusive')
+
+        # 2) P1 Efficiency: unit-normalized 300ms -> 2s slowdown and planned text must NEVER count as speedup
+        base_rows = [
+            {'exp_id': 'e0', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T0', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'baseline'},
+            {'exp_id': 'e1', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'NULL'},
+            {'exp_id': 'e2', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'NULL'},
+        ]
+        for bad_row in (
+            {'exp_id': 'e3', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'completed', 'summary': 'Measured latency 300 ms to 2 s.'},
+            {'exp_id': 'e3', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'completed', 'summary': 'Next target: latency -40%; no timing run yet.'},
+        ):
+            (self.root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in (base_rows + [bad_row])), encoding='utf-8')
+            s_bad = strategy.analyze(self.root)
+            self.assertEqual(s_bad['informative_scientific_signals']['efficiency_gains'], [])
+            self.assertGreater(s_bad['incremental_streak'], 0)
+        (self.root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in (base_rows + [
+            {'exp_id': 'e3', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'completed', 'metrics': {'baseline_latency': 12, 'latency': 6}},
+        ])), encoding='utf-8')
+        s_win = strategy.analyze(self.root)
+        self.assertEqual(len(s_win['informative_scientific_signals']['efficiency_gains']), 1)
+        self.assertEqual(s_win['incremental_streak'], 0)
+
+        # 3) P1 Paper matrix strict run validation + Clean-branch reusable baseline filtering
+        pm_file = self.root / 'pm_check.json'
+        pm_file.write_text(json.dumps({
+            'decision': 'ENTER_PAPER_MATRIX',
+            'summary': 'Promote candidate_9 to paper matrix.',
+            'paper_matrix': {
+                'winning_comparator_runs': ['candidate_9'],
+                'direct_parent_comparator': 'incumbent baseline',
+                'missing_critical_comparison': 'external heldout validation',
+            },
+            'evidence_refs': {'insightpro_entry_ids': []},
+        }), encoding='utf-8')
+        (self.root / 'paper').mkdir(exist_ok=True)
+        (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('## candidate_9\n' + '| metric | score |\n' * 8, encoding='utf-8')
+        (self.root / 'lit.md').write_text('# Notes\nLong enough local literature note describing baseline behavior and comparator controls.\n', encoding='utf-8')
+        pm_obj = json.loads(pm_file.read_text(encoding='utf-8'))
+        pm_obj['evidence_refs'] = {'literature_files': ['lit.md']}
+        pm_file.write_text(json.dumps(pm_obj), encoding='utf-8')
+
+        for bad_log in (
+            None,
+            [{'exp_id': 'candidate_9', 'status': 'running', 'metric': 0.9}],
+            [{'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.9, 'retracted': True}],
+            [{'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.9}, {'exp_id': 'candidate_9', 'status': 'retracted'}],
+            [{'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.3, 'outcome': 'DISCARD'}],
+        ):
+            lp = self.root / 'logs/experiments.jsonl'
+            if bad_log is None and lp.exists():
+                lp.unlink()
+            elif bad_log is not None:
+                lp.write_text(''.join(json.dumps(r) + '\n' for r in bad_log), encoding='utf-8')
+            self.assertFalse(idea_gate.verify_idea_decision(pm_file, root=self.root, mode='paper_matrix')['ok'])
+
+        (self.root / 'logs/experiments.jsonl').write_text(json.dumps({
+            'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.92, 'baseline_metric': 0.85, 'outcome': 'KEEP',
+        }) + '\n', encoding='utf-8')
+        self.assertTrue(idea_gate.verify_idea_decision(pm_file, root=self.root, mode='paper_matrix')['ok'])
+
+        src_fork = Path(tempfile.mkdtemp(prefix='lemvo-v331-fork-'))
+        try:
+            (src_fork / 'logs').mkdir()
+            (src_fork / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in [
+                {'exp_id': 'base_oom', 'family_id': 'reference', 'intervention_tier': 'T0', 'status': 'failed', 'outcome': 'OOM'},
+                {'exp_id': 'base_ret', 'family_id': 'baseline', 'intervention_tier': 'T0', 'status': 'completed', 'metric': 0.9, 'outcome': 'KEEP', 'retracted': True},
+                {'exp_id': 'base_ok', 'family_id': 'baseline', 'intervention_tier': 'T0', 'status': 'completed', 'metric': 0.82, 'outcome': 'baseline'},
+            ]), encoding='utf-8')
+            prov = work.create_clean_branch_workspace(src_fork, branch_name='clean-b')
+            reusable_ids = [r['exp_id'] for r in prov['reusable_baselines']]
+            self.assertEqual(reusable_ids, ['base_ok'])
+            self.assertEqual([r['exp_id'] for r in prov['implementation_or_runtime_failures']], ['base_oom'])
+        finally:
+            shutil.rmtree(str(src_fork), ignore_errors=True)
+
+        # 4) P2 Dispatch: yaml fallback overridden after new exp, no contradictory blueprint command, no HOLD on unrelated/replication
+        d_disp = Path(tempfile.mkdtemp(prefix='lemvo-v331-disp-'))
+        prev_disp = os.getcwd()
+        os.chdir(str(d_disp))
+        try:
+            (d_disp / 'turns').mkdir()
+            (d_disp / 'logs').mkdir()
+            (d_disp / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (d_disp / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (d_disp / '.autoloop-session-id').write_text('sid-d', encoding='utf-8')
+            (d_disp / 'input.md').write_text('Continue.\n', encoding='utf-8')
+            (d_disp / 'research-state.yaml').write_text(
+                'project:\n  objective: Compare method B on external cohort\n'
+                'prep:\n  next_min_probe: Compare method B on the external cohort\n',
+                encoding='utf-8',
+            )
+            (d_disp / 'logs/experiments.jsonl').write_text(json.dumps({
+                'exp_id': 'new_res', 'family_id': 'different', 'status': 'completed', 'metric': 0.78, 'split': 'dev',
+            }) + '\n', encoding='utf-8')
+            work.atomic(work.ACTIVE_BLUEPRINT, {
+                'turn_id': 'old-bp', 'status': 'pending_execution', 'family_id': 'alpha_sweep',
+                'derived_kind': 'experiment', 'derived_next_task': 'Repeat OLD alpha sweep',
+                'decision': 'PIVOT_ARCHITECTURE', 'exp_count_at_creation': 0,
+            })
+            td_y = d_disp / 'turns/t_yaml'
+            work.prepare(td_y, Path('input.md'), td_y / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            p_y = (td_y / 'prompt.md').read_text(encoding='utf-8')
+            self.assertNotIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', p_y)
+            self.assertIn('external cohort', json.loads(p_y.splitlines()[1])['previously_suggested_next_task']['suggestion'])
+
+            # Receipt with empty prior next_task must NOT append conflicting blueprint handoff command
+            (d_disp / 'research-state.yaml').write_text('project:\n  objective: Compare external cohort\n', encoding='utf-8')
+            work.atomic(work.LAST_RESULT, {'turn_id': 'prev', 'status': 'waiting'})
+            (d_disp / '.lemvo-receipts').mkdir(exist_ok=True)
+            (d_disp / '.lemvo-receipts/r1.json').write_text(json.dumps({'run_id': 'j1', 'status': 'succeeded', 'consumed': False}), encoding='utf-8')
+            td_r = d_disp / 'turns/t_rcpt'
+            work.prepare(td_r, Path('input.md'), td_r / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            self.assertNotIn('ACTIVE VERIFIED BLUEPRINT HANDOFF', (td_r / 'prompt.md').read_text(encoding='utf-8'))
+
+            # Unrelated assignment under advisory + REVIEW_REQUIRED must NOT get SHARED HYPOTHESIS BUDGET HOLD
+            (d_disp / '.lemvo-receipts/r1.json').unlink()
+            (d_disp / '.lemvo-active-blueprint.json').unlink()
+            (d_disp / 'research-state.yaml').write_text(
+                'project:\n  objective: Compare external cohort\nprep:\n  next_min_probe: Compare external cohort\n', encoding='utf-8',
+            )
+            (d_disp / 'logs/experiments.jsonl').write_text(''.join(json.dumps({
+                'exp_id': 'p_%d' % i, 'family_id': 'fam_%d' % i, 'prediction_id': 'stale_group_x',
+                'intervention_tier': 'T2', 'split': 'dev', 'metric': 46.1, 'outcome': 'NULL 39/39 zero switch',
+            }) + '\n' for i in range(4)), encoding='utf-8')
+            td_h = d_disp / 'turns/t_hold'
+            work.prepare(td_h, Path('input.md'), td_h / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            self.assertNotIn('SHARED HYPOTHESIS BUDGET HOLD', (td_h / 'prompt.md').read_text(encoding='utf-8'))
+        finally:
+            os.chdir(prev_disp)
+            shutil.rmtree(str(d_disp), ignore_errors=True)
 
 
 if __name__ == '__main__':
