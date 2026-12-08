@@ -3457,15 +3457,16 @@ def _detect_tension_anomaly(rec, exp_id, fam, metric, m_key, rec_dir, anchor_val
     }
 
 
-_CONSTRAINT_SAFETY_RE = re.compile(
-    r'\b(?:secret|credential|api[-_ ]?key|token|password)\b'
-    r'|(?:^|[^a-z0-9])(?:private[-_ ]?data|data[-_ ]?leak|'
-    r'other[-_ ]?user|unauthorized[-_ ]?gpu|owned[-_ ]?by|safety[-_ ]?boundary|'
+_CONSTRAINT_INHERENT_SAFETY_RE = re.compile(
+    r'\b(?:secret|credential|api[-_ ]?key|token|password|private[-_ ]?data|data[-_ ]?leak)\b'
+    r'|(?:^|[^a-z0-9])(?:other[-_ ]?user|unauthorized[-_ ]?gpu|owned[-_ ]?by|safety[-_ ]?boundary|'
     r'exclude[-_ ]+(?:[a-z]+[-_ ]+)?(?:gpu|[0-9]+|tyq|user)|'
-    r'do[-_ ]+not[-_ ]+(?:use|touch|kill|modify|delete)|'
-    r'never[-_ ]+(?:use|touch|kill)|forbid(?:den)?|prohibit(?:ed)?)(?:$|[^a-z0-9])',
+    r'(?:do[-_ ]+not|never)[-_ ]+(?:use|touch|kill|modify|delete)[^.\n]{0,40}\b'
+    r'(?:gpu|cuda|device|user|shared|prod|root|system|secret|token|key|credential|process|pid|job|training|server|host|private|pii)|'
+    r'(?:do[-_ ]+not|never)[-_ ]+kill\b)(?:$|[^a-z0-9])',
     re.I,
 )
+_CONSTRAINT_SAFETY_RE = _CONSTRAINT_INHERENT_SAFETY_RE
 _INACTIVE_CONSTRAINT_STATUSES = frozenset(('resolved', 'retired', 'closed', 'inactive', 'revised_exploratory'))
 _CONSTRAINT_AGENT_LOCK_RE = re.compile(
     r'(?:answer[-_ ]?blind|human[-_ ]?review(?:er)?|independent[-_ ]?review(?:er)?|'
@@ -3517,15 +3518,16 @@ def _infer_constraint_kind_authority(statement, explicit_kind='', explicit_auth=
     k = str(explicit_kind or '').strip().lower()
     a = str(explicit_auth or '').strip().lower()
     sr = str(source_ref or '').strip().lower()
+    inherent_safety = bool(_CONSTRAINT_INHERENT_SAFETY_RE.search(st))
     if k not in VALID_CONSTRAINT_KINDS:
-        if _CONSTRAINT_SAFETY_RE.search(st):
+        if inherent_safety:
             k = 'safety_boundary'
         elif _CONSTRAINT_AGENT_LOCK_RE.search(st):
             k = 'confirmation_lock'
         else:
             k = 'design_default'
     if a not in VALID_CONSTRAINT_AUTHORITIES:
-        if k == 'safety_boundary' or _CONSTRAINT_SAFETY_RE.search(st):
+        if k == 'safety_boundary' or inherent_safety:
             a = 'safety_inherent'
         elif any(tok in sr for tok in ('user', 'steer', 'charter', 'operator', 'task.md')):
             a = 'user_explicit'

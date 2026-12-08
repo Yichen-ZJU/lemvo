@@ -59,81 +59,8 @@ def _watchdog_cfg():
 
 
 def _attached_jobs_for_cli(root, engine_pid):
-    """Align with runtime-support.attached_jobs: protect registered live jobs descended from engine_pid."""
-    if not engine_pid:
-        return []
-    engine_pid = int(engine_pid)
-    protected = []
-    seen_ids = set()
-    terminal_statuses = (
-        'succeeded', 'success', 'ok', 'complete', 'completed',
-        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
-    )
-    for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
-        p = root / rel
-        if not p.is_file():
-            continue
-        raw = read(p, None)
-        if raw == {}:
-            jobs = []
-        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
-            jobs = raw.get('jobs')
-        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), dict):
-            jobs = list(raw.get('jobs').values())
-        elif isinstance(raw, dict) and all(isinstance(v, dict) for v in raw.values()):
-            jobs = list(raw.values())
-        else:
-            jobs = raw
-        if not isinstance(jobs, list):
-            protected.append('unreadable-job-registry')
-            continue
-        for job in jobs:
-            if not isinstance(job, dict):
-                protected.append('invalid-job-registry')
-                continue
-            st_low = str(job.get('status') or '').strip().lower()
-            if st_low in terminal_statuses or job.get('already_harvested') is True:
-                continue
-            cand_specs = (
-                ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
-                ('driver_pid', job.get('driver_pid_start')),
-                ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
-                ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
-                ('current_pid', job.get('current_pid_start')),
-            )
-            checked_pids = set()
-            matched_job = False
-            for pid_key, exp_start in cand_specs:
-                if matched_job:
-                    break
-                try:
-                    pid = int(job.get(pid_key) or 0)
-                except (ValueError, TypeError):
-                    continue
-                if pid <= 0 or pid in checked_pids:
-                    continue
-                checked_pids.add(pid)
-                ident = identity(pid)
-                if not ident or ident['uid'] != os.getuid():
-                    continue
-                if exp_start and str(exp_start) != str(ident['start']):
-                    continue
-                seen = set()
-                cur = pid
-                while cur > 1 and cur not in seen:
-                    if cur == engine_pid:
-                        label = str(job.get('run_id') or job.get('job_id') or job.get('label') or job.get('name') or pid)
-                        if label not in seen_ids:
-                            seen_ids.add(label)
-                            protected.append(label)
-                        matched_job = True
-                        break
-                    seen.add(cur)
-                    try:
-                        cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
-                    except (OSError, ValueError, IndexError):
-                        break
-    return protected
+    """Align with runtime-support.attached_jobs via shared live-attempt protection helper."""
+    return _lc.attached_jobs_for_cli(root, engine_pid)
 
 def read(path, default=None):
     res = _lc.load_json(path, None)
@@ -630,12 +557,22 @@ class Owner:
         registry = self.runtime / 'jobs.json'
         with (self.runtime / 'jobs.lock').open('a+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            existing = read(registry, [])
-            if not isinstance(existing, list):
+            raw_existing = read(registry, [])
+            existing, reg_ok = _lc.parse_job_registry_entries(raw_existing)
+            changed = False
+            if not reg_ok:
                 self.event('registry_schema_error', path=str(registry))
                 existing = []
-            merged = {j['job_id']: j for j in existing
-                      if isinstance(j, dict) and j.get('job_id')}
+            elif isinstance(raw_existing, dict) and raw_existing and existing:
+                changed = True
+            merged = {}
+            for item in existing:
+                if isinstance(item, dict):
+                    ek = str(item.get('job_id') or item.get('run_id') or '').strip()
+                    if ek:
+                        if not item.get('job_id'):
+                            item = dict(item, job_id=ek)
+                        merged[ek] = item
             candidates = []
             for p in self.root.glob('agents/*/workspace/result_latest.json'):
                 j = read(p)
@@ -665,9 +602,10 @@ class Owner:
                                       if isinstance(j.get(k), str) and j[k].startswith('/')],
                         source_path=str(p)))
                     break
-            lemvo_jobs = read(self.root / '.lemvo-jobs.json', [])
-            if isinstance(lemvo_jobs, dict):
-                lemvo_jobs = lemvo_jobs.get('jobs', [])
+            raw_lj = read(self.root / '.lemvo-jobs.json', [])
+            lemvo_jobs, lj_ok = _lc.parse_job_registry_entries(raw_lj)
+            if not lj_ok or not isinstance(lemvo_jobs, list):
+                lemvo_jobs = []
             def _resolve_marker_list(entry, list_key, fallback_keys):
                 items = []
                 raw_list = entry.get(list_key)
@@ -684,14 +622,21 @@ class Owner:
                     mp = Path(item)
                     resolved.append(str((self.root / mp).resolve()) if not mp.is_absolute() else item)
                 return resolved
-            changed = False
-            for j in lemvo_jobs if isinstance(lemvo_jobs, list) else []:
+            changed = locals().get('changed', False)
+            for j in lemvo_jobs:
                 if not isinstance(j, dict) or j.get('verification_only'):
                     continue
-                x = identity(j.get('pid'))
-                if not x or x['state'] in ('Z', 'X') or x['uid'] != os.getuid():
-                    continue
-                if str(j.get('pid_start', j.get('start'))) != x['start']:
+                x = None
+                _, resumed_specs, base_specs = _lc.job_current_attempt_pids(j)
+                for pkey, exp_st in resumed_specs + base_specs:
+                    cand_x = identity(j.get(pkey))
+                    if not cand_x or cand_x['state'] in ('Z', 'X') or cand_x['uid'] != os.getuid():
+                        continue
+                    if exp_st is not None and str(exp_st) != cand_x['start']:
+                        continue
+                    x = cand_x
+                    break
+                if not x:
                     continue
                 d_files = _resolve_marker_list(j, 'done_files', ('done_file', 'done_path'))
                 r_files = _resolve_marker_list(j, 'result_files', ('result_file', 'result_path'))
@@ -957,6 +902,24 @@ class Owner:
                 cur_size = Path(self.cli['stdout']).stat().st_size
             except OSError:
                 cur_size = 0
+            def _align_offset_to_line_boundary(stdout_path, off, max_rewind=1048576):
+                if off <= 0:
+                    return 0
+                try:
+                    with Path(stdout_path).open('rb') as sfh:
+                        sfh.seek(off - 1)
+                        if sfh.read(1) == b'\n':
+                            return off
+                        win_start = max(0, off - max_rewind)
+                        sfh.seek(win_start)
+                        prefix = sfh.read(off - win_start)
+                        nl_pos = prefix.rfind(b'\n')
+                        if nl_pos >= 0:
+                            return win_start + nl_pos + 1
+                        return 0 if win_start == 0 else None
+                except OSError:
+                    return None
+
             saved_off = self.state.get('offset')
             saved_cli = self.state.get('offset_cli') or self.state.get('cli')
             same_cli = False
@@ -969,25 +932,10 @@ class Owner:
                     and (not saved_cli.get('stdout') or str(saved_cli.get('stdout')) == str(self.cli['stdout']))
                 )
                 if same_cli and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
-                    restored_off = saved_off
+                    restored_off = _align_offset_to_line_boundary(self.cli['stdout'], saved_off)
             elif saved_cli is None and isinstance(saved_off, int) and not isinstance(saved_off, bool) and 0 <= saved_off <= cur_size:
                 same_cli = True
-                if saved_off == 0:
-                    restored_off = 0
-                else:
-                    try:
-                        with Path(self.cli['stdout']).open('rb') as sfh:
-                            sfh.seek(saved_off - 1)
-                            prev_ch = sfh.read(1)
-                            if prev_ch == b'\n':
-                                restored_off = saved_off
-                            else:
-                                sfh.seek(0)
-                                prefix = sfh.read(saved_off)
-                                nl_pos = prefix.rfind(b'\n')
-                                restored_off = (nl_pos + 1) if nl_pos >= 0 else 0
-                    except OSError:
-                        restored_off = None
+                restored_off = _align_offset_to_line_boundary(self.cli['stdout'], saved_off)
             if same_cli and restored_off is not None:
                 self.state['offset'] = restored_off
                 saved_lr = self.state.get('last_result')

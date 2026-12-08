@@ -784,81 +784,7 @@ def watchdog_config():
 
 def attached_jobs(engine_pid):
     """Do not let CLI signal handlers cascade into a registered live experiment."""
-    protected = []
-    seen_ids = set()
-    terminal_statuses = (
-        'succeeded', 'success', 'ok', 'complete', 'completed',
-        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
-    )
-    for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
-        path = Path(rel)
-        if not path.exists():
-            continue
-        raw = load(path)
-        if raw == {}:
-            jobs = []
-        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
-            jobs = raw.get('jobs')
-        elif isinstance(raw, dict) and isinstance(raw.get('jobs'), dict):
-            jobs = list(raw.get('jobs').values())
-        elif isinstance(raw, dict) and all(isinstance(v, dict) for v in raw.values()):
-            jobs = list(raw.values())
-        else:
-            jobs = raw
-        if not isinstance(jobs, list):
-            if rel == '.lemvo-jobs.json' and not protected:
-                return ['unreadable-job-registry']
-            protected.append('unreadable-job-registry')
-            continue
-        for job in jobs:
-            if not isinstance(job, dict):
-                if rel == '.lemvo-jobs.json' and not protected:
-                    return ['invalid-job-registry']
-                protected.append('invalid-job-registry')
-                continue
-            st_low = str(job.get('status') or '').strip().lower()
-            if st_low in terminal_statuses or job.get('already_harvested') is True:
-                continue
-            cand_specs = (
-                ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
-                ('driver_pid', job.get('driver_pid_start')),
-                ('resumed_pid', job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_pid_start')),
-                ('resume_pid', job.get('resume_pid_start') if job.get('resume_pid_start') is not None else job.get('resumed_pid_start')),
-                ('current_pid', job.get('current_pid_start')),
-            )
-            checked_pids = set()
-            matched = False
-            for pid_key, exp_start in cand_specs:
-                if matched:
-                    break
-                try:
-                    pid = int(job.get(pid_key) or 0)
-                except (ValueError, TypeError):
-                    continue
-                if pid <= 0 or pid in checked_pids:
-                    continue
-                checked_pids.add(pid)
-                identity = process_identity(pid)
-                if not identity:
-                    continue
-                if exp_start and str(exp_start) != identity:
-                    continue
-                seen = set()
-                cur = pid
-                while cur > 1 and cur not in seen:
-                    if cur == engine_pid:
-                        label = str(job.get('run_id') or job.get('job_id') or job.get('label') or job.get('name') or pid)
-                        if label not in seen_ids:
-                            seen_ids.add(label)
-                            protected.append(label)
-                        matched = True
-                        break
-                    seen.add(cur)
-                    try:
-                        cur = int(Path('/proc/%d/stat' % cur).read_text().rsplit(')', 1)[1].split()[1])
-                    except (OSError, ValueError, IndexError):
-                        break
-    return protected
+    return _lc.attached_jobs_for_cli(Path('.'), engine_pid)
 
 
 def renew_turn(seconds):
@@ -1336,5 +1262,9 @@ if __name__ == '__main__':
     elif cmd == 'turn-result-confirm': turn_result_confirm(sys.argv[2])
     elif cmd == 'takeover-summary': takeover_summary(sys.argv[2])
     elif cmd == 'engine-json-pids': engine_json_pids(sys.argv[2])
+    elif cmd == 'attached-jobs':
+        aj = attached_jobs(int(sys.argv[2]))
+        if aj:
+            print('\n'.join(aj))
     elif cmd == 'resource-wait-poll': resource_wait_poll(*sys.argv[2:3])
     else: raise SystemExit(64)

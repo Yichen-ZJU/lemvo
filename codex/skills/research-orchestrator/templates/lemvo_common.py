@@ -355,6 +355,209 @@ def budget_exhausted(root):
     return used >= cap
 
 
+def authorization_semantic_sha(root):
+    """Hash authorization, constraint, and charter semantics, ignoring accounting/heartbeat fields."""
+    root_p = Path(root)
+    h = hashlib.sha256()
+    charter_p = root_p / 'CHARTER.md'
+    if charter_p.is_file():
+        try:
+            h.update(b'CHARTER:')
+            h.update(charter_p.read_bytes())
+        except OSError:
+            pass
+    state_p = root_p / 'research-state.yaml'
+    if state_p.is_file():
+        try:
+            lines = state_p.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            lines = []
+        top = ''
+        allow_top_sections = frozenset(('project', 'research_plan', 'constraints', 'authorization'))
+        allow_top_scalars = frozenset(('campaign_status', 'measurement_state', 'root_status', 'status'))
+        allow_budget_keys = frozenset(('unit', 'total_cap', 'cap_authorized', 'cap_source'))
+        allow_wait_keys = frozenset(('question', 'question_id', 'resolved_question_id'))
+        acct_sub_keys = frozenset((
+            'total_turns', 'total_wall_time_min', 'total_cost', 'total_cost_usd',
+            'total_tokens_in', 'total_tokens_out', 'cost_usd_total',
+            'prep_turns', 'prep_wall_time_min', 'prep_cost', 'work_turns', 'stall_count',
+            'last_informative_observation', 'last_seen_observation',
+            'last_informative_artifact', 'last_artifact_sha', 'session_id',
+            'used_hours', 'basis', 'migrated',
+            'updated_utc', 'last_turn_id', 'wall_time_min', 'wall_time', 'tokens',
+            'used', 'remaining', 'last_delta', 'last_cost', 'last_cost_usd',
+        ))
+        kept = []
+        pending_header = None
+        for raw in lines:
+            m = re.match(r'^(\s*)([\w-]+)\s*:\s*(.*)$', raw)
+            if m:
+                indent, key, raw_v = len(m.group(1)), m.group(2).strip().lower(), m.group(3).strip()
+                if indent == 0:
+                    top = key
+                    pending_header = None
+                    if key in allow_top_scalars and raw_v:
+                        kept.append(key + ':' + raw_v)
+                    elif key in allow_top_sections or key in ('budget', 'runtime_wait'):
+                        pending_header = raw.rstrip() if raw_v else (key + ':')
+                else:
+                    line_keep = False
+                    if top in allow_top_sections and key not in acct_sub_keys:
+                        line_keep = True
+                    elif top == 'budget' and key in allow_budget_keys:
+                        line_keep = True
+                    elif top == 'runtime_wait' and key in allow_wait_keys:
+                        line_keep = True
+                    if line_keep:
+                        if pending_header is not None:
+                            kept.append(pending_header)
+                            pending_header = None
+                        kept.append(raw.rstrip())
+            else:
+                if top in allow_top_sections and raw.strip() and not raw.lstrip().startswith('#'):
+                    if pending_header is not None:
+                        kept.append(pending_header)
+                        pending_header = None
+                    kept.append(raw.rstrip())
+        h.update(b'\nSTATE:')
+        h.update('\n'.join(kept).encode('utf-8'))
+    return h.hexdigest()
+
+
+def parse_job_registry_entries(raw):
+    """Parse list or dict/id-map job registry payloads into (entries_list, valid_bool)."""
+    if raw == {}:
+        return [], True
+    if isinstance(raw, list):
+        return list(raw), True
+    if isinstance(raw, dict) and isinstance(raw.get('jobs'), list):
+        return list(raw.get('jobs') or ()), True
+    if isinstance(raw, dict) and isinstance(raw.get('jobs'), dict):
+        out = []
+        for k, v in raw.get('jobs').items():
+            if isinstance(v, dict):
+                item = dict(v)
+                if not item.get('job_id'):
+                    item['job_id'] = item.get('run_id') or str(k)
+                out.append(item)
+            else:
+                out.append(v)
+        return out, True
+    if isinstance(raw, dict) and all(isinstance(v, dict) for v in raw.values()):
+        out = []
+        for k, v in raw.items():
+            item = dict(v)
+            if not item.get('job_id'):
+                item['job_id'] = item.get('run_id') or str(k)
+            out.append(item)
+        return out, True
+    return None, False
+
+
+def job_current_attempt_pids(job):
+    """Return (has_resumed, resumed_pid_specs, base_pid_specs) preferring verified resumed attempts."""
+    if not isinstance(job, dict):
+        return False, (), ()
+    has_resumed = bool(job.get('resume_pid') or job.get('resumed_pid') or job.get('current_pid'))
+    r_start = job.get('resume_pid_start') if job.get('resume_pid_start') is not None else (
+        job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else job.get('resume_start')
+    )
+    rs_start = job.get('resumed_pid_start') if job.get('resumed_pid_start') is not None else r_start
+    resumed_specs = (
+        ('resume_pid', r_start),
+        ('resumed_pid', rs_start),
+        ('current_pid', job.get('current_pid_start')),
+    )
+    base_specs = (
+        ('pid', job.get('pid_start') if job.get('pid_start') is not None else job.get('start')),
+        ('driver_pid', job.get('driver_pid_start')),
+    )
+    return has_resumed, resumed_specs, base_specs
+
+
+def attached_jobs_for_cli(root, engine_pid):
+    """Single source of truth for registered live jobs/retries descended from engine_pid."""
+    if not engine_pid:
+        return []
+    try:
+        engine_pid = int(engine_pid)
+    except (ValueError, TypeError):
+        return []
+    if engine_pid <= 0:
+        return []
+    root_p = Path(root)
+    protected = []
+    seen_ids = set()
+    terminal_statuses = (
+        'succeeded', 'success', 'ok', 'complete', 'completed',
+        'failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled',
+    )
+    has_uid = hasattr(os, 'getuid')
+    my_uid = os.getuid() if has_uid else None
+
+    for rel in ('.runtime-events/jobs.json', '.lemvo-jobs.json', '.lemvo-runtime/jobs.json'):
+        p = root_p / rel
+        if not p.is_file():
+            continue
+        raw = load_json(p, None)
+        jobs, ok = parse_job_registry_entries(raw)
+        if not ok:
+            if rel == '.lemvo-jobs.json' and not protected:
+                return ['unreadable-job-registry']
+            protected.append('unreadable-job-registry')
+            continue
+        for job in jobs:
+            if not isinstance(job, dict):
+                if rel == '.lemvo-jobs.json' and not protected:
+                    return ['invalid-job-registry']
+                protected.append('invalid-job-registry')
+                continue
+            st_low = str(job.get('status') or '').strip().lower()
+            has_resumed, resumed_specs, base_specs = job_current_attempt_pids(job)
+            # A live verified retry attempt overrides stale prior-attempt terminal status.
+            cand_batches = [resumed_specs]
+            if st_low not in terminal_statuses and job.get('already_harvested') is not True:
+                cand_batches.append(base_specs)
+            checked_pids = set()
+            matched_job = False
+            for cand_specs in cand_batches:
+                if matched_job:
+                    break
+                for pid_key, exp_start in cand_specs:
+                    if matched_job:
+                        break
+                    try:
+                        pid = int(job.get(pid_key) or 0)
+                    except (ValueError, TypeError):
+                        continue
+                    if pid <= 0 or pid in checked_pids:
+                        continue
+                    checked_pids.add(pid)
+                    ident = proc_identity(pid)
+                    if not ident or ident['state'] in ('Z', 'X'):
+                        continue
+                    if has_uid and ident['uid'] != my_uid:
+                        continue
+                    if exp_start and str(exp_start) != str(ident['start']):
+                        continue
+                    seen = set()
+                    cur = pid
+                    while cur > 1 and cur not in seen:
+                        if cur == engine_pid:
+                            label = str(job.get('run_id') or job.get('job_id') or job.get('label') or job.get('name') or pid)
+                            if label not in seen_ids:
+                                seen_ids.add(label)
+                                protected.append(label)
+                            matched_job = True
+                            break
+                        seen.add(cur)
+                        c_ident = proc_identity(cur)
+                        if not c_ident:
+                            break
+                        cur = c_ident['ppid']
+    return protected
+
+
 def contract_gate_state(root, include_resource=True, check_pause_files=False):
     """Inspect WAIT/HARD/DONE/HUMAN status consistently across runtime & owner."""
     root = Path(root)
@@ -380,7 +583,7 @@ def contract_gate_state(root, include_resource=True, check_pause_files=False):
             elif indent == 2:
                 if top == 'project' and key == 'status' and val:
                     statuses.add(val.upper())
-                elif top == 'runtime_wait' and key in ('question', 'question_id'):
+                elif top == 'runtime_wait' and key in ('question', 'question_id', 'resolved_question_id'):
                     runtime_wait[key] = val
     markers = {n for n in ('STOP', 'HOLD', 'BLOCKED-USER', 'CAMPAIGN-DONE') if (root / n).is_file()}
     values = statuses | markers
@@ -394,12 +597,15 @@ def contract_gate_state(root, include_resource=True, check_pause_files=False):
     if sg_path.is_file():
         sg = load_json(sg_path, None)
         if isinstance(sg, dict):
-            sg_valid = True
-            exp_sha = str(sg.get('state_sha256') or '').strip()
-            if exp_sha and state_path.is_file():
+            sg_status = str(sg.get('status') or 'pending').strip().lower()
+            sg_valid = sg_status not in ('resolved', 'cancelled', 'closed', 'answered')
+            qid = str(sg.get('question_id') or '').strip()
+            if qid and runtime_wait.get('resolved_question_id') == qid:
+                sg_valid = False
+            sem_sha = str(sg.get('auth_semantic_sha256') or '').strip()
+            if sg_valid and sem_sha:
                 try:
-                    cur_sha = hashlib.sha256(state_path.read_bytes()).hexdigest()
-                    if cur_sha != exp_sha:
+                    if authorization_semantic_sha(root) != sem_sha:
                         sg_valid = False
                 except OSError:
                     pass

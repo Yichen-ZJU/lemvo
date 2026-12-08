@@ -8,11 +8,14 @@ Python 3.6+ stdlib only.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import sys
+import tempfile
 import time
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -892,6 +895,13 @@ def extract_milestones(job, attempt, root, all_jobs=None):
                 ('phase', 'stage'),
                 ('expected_duration_sec', 'expected_duration_sec'),
                 ('expected_sec_per_unit', 'expected_sec_per_unit'),
+                ('metrics', 'metrics'),
+                ('checkpoint_metrics', 'metrics'),
+                ('interim_metrics', 'metrics'),
+                ('split', 'split'),
+                ('eval_split', 'split'),
+                ('condition', 'condition'),
+                ('comparison', 'condition'),
             ):
                 if doc.get(mk) is not None and dst_k not in prog_meta:
                     prog_meta[dst_k] = doc.get(mk)
@@ -951,6 +961,57 @@ def extract_milestones(job, attempt, root, all_jobs=None):
 _JSONL_PROGRESS_CACHE = {}
 
 
+def _jsonl_disk_cache_path(resolved_key):
+    uid_tag = str(os.getuid()) if hasattr(os, 'getuid') else 'u'
+    cache_dir = Path(tempfile.gettempdir()) / ('lemvo-jsonl-cache-' + uid_tag)
+    hkey = hashlib.sha256(str(resolved_key).encode('utf-8')).hexdigest()[:24]
+    return cache_dir / (hkey + '.txt')
+
+
+def _read_jsonl_disk_cache(resolved_key):
+    cp = _jsonl_disk_cache_path(resolved_key)
+    try:
+        if not cp.is_file():
+            return None
+        parsed = {}
+        for line in cp.read_text(encoding='utf-8', errors='replace').splitlines():
+            if '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            parsed[k.strip()] = v.strip()
+        if not parsed.get('ino'):
+            return None
+        return {
+            'ino': int(parsed['ino']),
+            'head_sig': bytes.fromhex(parsed.get('head_hex', '')),
+            'size': int(parsed['size']),
+            'mtime_ns': float(parsed['mtime_ns']) if '.' in parsed.get('mtime_ns', '') else int(parsed['mtime_ns']),
+            'offset': int(parsed['offset']),
+            'count': int(parsed['count']),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _write_jsonl_disk_cache(resolved_key, entry):
+    cp = _jsonl_disk_cache_path(resolved_key)
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        body = (
+            'ino=%d\nhead_hex=%s\nsize=%d\nmtime_ns=%r\noffset=%d\ncount=%d\n' % (
+                int(entry['ino']),
+                entry['head_sig'].hex(),
+                int(entry['size']),
+                entry['mtime_ns'],
+                int(entry['offset']),
+                int(entry['count']),
+            )
+        )
+        _lc.atomic_write(cp, body, fsync=False)
+    except OSError:
+        pass
+
+
 def _count_jsonl_lines_bounded(path, max_bytes=536870912):
     """Count complete, non-empty, valid JSONL records incrementally, bounded by max_bytes."""
     p = Path(path)
@@ -963,6 +1024,10 @@ def _count_jsonl_lines_bounded(path, max_bytes=536870912):
         with p.open('rb') as stream:
             head_sig = stream.read(128) if use_cache else b''
             cached = _JSONL_PROGRESS_CACHE.get(key) if use_cache else None
+            if use_cache and cached is None:
+                cached = _read_jsonl_disk_cache(key)
+                if cached is not None:
+                    _JSONL_PROGRESS_CACHE[key] = cached
             if (
                 isinstance(cached, dict)
                 and cached.get('ino') == st.st_ino
@@ -1016,7 +1081,7 @@ def _count_jsonl_lines_bounded(path, max_bytes=536870912):
                     except (ValueError, UnicodeDecodeError):
                         continue
         if use_cache:
-            _JSONL_PROGRESS_CACHE[key] = {
+            entry = {
                 'ino': st.st_ino,
                 'head_sig': head_sig,
                 'size': st.st_size,
@@ -1024,6 +1089,8 @@ def _count_jsonl_lines_bounded(path, max_bytes=536870912):
                 'offset': last_nl_off,
                 'count': cnt,
             }
+            _JSONL_PROGRESS_CACHE[key] = entry
+            _write_jsonl_disk_cache(key, entry)
         return cnt
     except OSError:
         return None
@@ -1081,17 +1148,39 @@ def _infer_total_units_from_manifest(job, root):
 
 
 def _attempt_scope_key(job, attempt):
+    """Build composite attempt key combining attempt_id, pid/start, epoch, and resumed flag."""
+    parts = []
+    aid = None
+    pstart = None
+    pid = None
+    sep = None
+    resumed = False
     if isinstance(attempt, dict) and attempt:
-        for k in ('attempt_id', 'resumed_pid_start', 'resume_pid_start', 'pid_start', 'started_epoch'):
-            v = attempt.get(k)
-            if v is not None and str(v).strip():
-                return '%s:%s' % (k, str(v).strip())
+        aid = attempt.get('attempt_id')
+        pstart = attempt.get('resumed_pid_start') or attempt.get('resume_pid_start') or attempt.get('pid_start')
+        pid = attempt.get('pid')
+        sep = attempt.get('started_epoch')
+        resumed = bool(attempt.get('resumed'))
     if isinstance(job, dict):
-        for k in ('attempt_id', 'pid_start', 'started_epoch'):
-            v = job.get(k)
-            if v is not None and str(v).strip():
-                return '%s:%s' % (k, str(v).strip())
-    return ''
+        if aid is None:
+            aid = job.get('resume_attempt_id') or job.get('attempt_id')
+        if pstart is None:
+            pstart = job.get('resume_pid_start') or job.get('pid_start') or job.get('start')
+        if pid is None:
+            pid = job.get('resume_pid') or job.get('pid')
+        if sep is None:
+            sep = job.get('resume_started_epoch') if resumed else job.get('started_epoch')
+    if aid is not None and str(aid).strip():
+        parts.append('aid=%s' % str(aid).strip())
+    if pstart is not None and str(pstart).strip():
+        parts.append('pstart=%s' % str(pstart).strip())
+    elif pid is not None and str(pid).strip():
+        parts.append('pid=%s' % str(pid).strip())
+    if sep is not None and str(sep).strip():
+        parts.append('start=%s' % str(sep).strip())
+    if resumed:
+        parts.append('resumed=1')
+    return '|'.join(parts)
 
 
 def _update_progress_history_rate(progress_history, scope_id, now_ts, comp_u, stage, attempt_key=''):
@@ -1243,6 +1332,18 @@ def _extract_job_progress(job, attempt, root, ms_meta, unstarted, now, progress_
         out['expected_sec_per_unit'] = round(exp_spu, 3)
     if unstarted:
         out['unstarted_remaining'] = list(unstarted[:24])
+    if ms_meta.get('metrics') is not None:
+        out['metrics'] = ms_meta.get('metrics')
+    elif isinstance(job, dict) and job.get('checkpoint_metrics') is not None:
+        out['metrics'] = job.get('checkpoint_metrics')
+    if ms_meta.get('split') is not None:
+        out['split'] = ms_meta.get('split')
+    elif isinstance(job, dict) and job.get('split') is not None:
+        out['split'] = job.get('split')
+    if ms_meta.get('condition') is not None:
+        out['condition'] = ms_meta.get('condition')
+    elif isinstance(job, dict) and job.get('condition') is not None:
+        out['condition'] = job.get('condition')
     return out
 
 
@@ -1429,6 +1530,158 @@ def _file_content_sig(root, rel_path):
         return 'unreadable'
 
 
+def _extract_checkpoint_metric_value(prog, job, metric_name):
+    if not metric_name:
+        return None
+    m_low = str(metric_name).strip().lower()
+    sources = []
+    if isinstance(prog, dict):
+        if isinstance(prog.get('metrics'), dict):
+            sources.append(prog['metrics'])
+        elif isinstance(prog.get('metrics'), list):
+            for elem in prog['metrics']:
+                if isinstance(elem, dict):
+                    if str(elem.get('name') or '').strip().lower() == m_low and elem.get('value') is not None:
+                        sources.append({metric_name: elem['value']})
+                    else:
+                        sources.append(elem)
+        sources.append(prog)
+    if isinstance(job, dict) and isinstance(job.get('checkpoint_metrics'), dict):
+        sources.append(job['checkpoint_metrics'])
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            if str(k).strip().lower() == m_low:
+                fv = _to_float_opt(v)
+                if fv is not None and math.isfinite(fv):
+                    return fv
+    return None
+
+
+def evaluate_authorized_interim_stop(job, row, attempt=None, root=None, execute=False):
+    """Enforce default one-shot reminder vs 3-gate strictly guarded interim auto-stop."""
+    out = {
+        'permitted': False,
+        'triggered': False,
+        'stopped': False,
+        'blocked_reasons': [],
+        'target_pid': None,
+        'target_pid_start': None,
+        'observed_value': None,
+        'comparator_value': None,
+        'delta': None,
+    }
+    if not isinstance(job, dict):
+        out['blocked_reasons'].append('invalid_job')
+        return out
+    prog = (row.get('progress') if isinstance(row, dict) else None) or {}
+    policy = job.get('stop_policy')
+    if not isinstance(policy, dict):
+        out['blocked_reasons'].append('missing_launch_stop_policy')
+        return out
+
+    metric_name = str(policy.get('metric') or '').strip()
+    direction = str(policy.get('direction') or '').strip().lower()
+    min_u = _to_float_opt(policy.get('min_units'))
+    raw_margin = policy.get('margin') if policy.get('margin') is not None else policy.get('max_drop')
+    margin = _to_float_opt(raw_margin)
+    comp_val = _to_float_opt(policy.get('comparator_value'))
+    obs_val = _extract_checkpoint_metric_value(prog, job, metric_name)
+    done_u = _to_float_opt(prog.get('completed_units'))
+
+    if obs_val is not None:
+        out['observed_value'] = obs_val
+    if comp_val is not None:
+        out['comparator_value'] = comp_val
+
+    # Gate 1: explicit launch-time authorization & required unit threshold
+    auth_ok = bool(
+        policy.get('authorized') is True
+        and metric_name
+        and direction in ('higher', 'lower')
+        and min_u is not None and math.isfinite(min_u) and min_u > 0.0
+        and margin is not None and math.isfinite(margin) and margin >= 0.0
+    )
+    if policy.get('authorized') is not True:
+        out['blocked_reasons'].append('stop_not_authorized_at_launch')
+    if not metric_name or direction not in ('higher', 'lower') or min_u is None or min_u <= 0.0 or margin is None or margin < 0.0:
+        out['blocked_reasons'].append('incomplete_stop_policy_parameters')
+
+    # Gate 2: interpretable matched checkpoint comparator
+    pol_split = str(policy.get('split') or '').strip().lower()
+    cur_split = str(prog.get('split') or job.get('split') or '').strip().lower()
+    pol_cond = str(policy.get('condition') or '').strip().lower()
+    cur_cond = str(prog.get('condition') or job.get('condition') or '').strip().lower()
+    split_match = (not pol_split or not cur_split or pol_split == cur_split)
+    cond_match = (not pol_cond or not cur_cond or pol_cond == cur_cond)
+    if not split_match or not cond_match:
+        out['blocked_reasons'].append('comparator_split_or_condition_mismatch')
+    comp_ok = bool(
+        metric_name
+        and direction in ('higher', 'lower')
+        and obs_val is not None and math.isfinite(obs_val)
+        and comp_val is not None and math.isfinite(comp_val)
+        and split_match and cond_match
+    )
+    if obs_val is None or comp_val is None:
+        out['blocked_reasons'].append('missing_interpretable_checkpoint_or_comparator')
+
+    threshold_reached = bool(
+        min_u is not None and done_u is not None and done_u >= min_u
+    )
+    breached = False
+    if comp_ok and threshold_reached:
+        if direction == 'higher':
+            delta = comp_val - obs_val
+            out['delta'] = round(obs_val - comp_val, 6)
+        else:
+            delta = obs_val - comp_val
+            out['delta'] = round(obs_val - comp_val, 6)
+        m_req = margin if (margin is not None and margin >= 0.0) else 0.0
+        if delta >= m_req:
+            breached = True
+    out['triggered'] = breached
+
+    # Gate 3: verified live current attempt PID + start identity (never signal stale/old PIDs)
+    if attempt is None:
+        attempt = active_attempt(job)
+    pid_raw = attempt.get('pid') if isinstance(attempt, dict) else None
+    pstart = attempt.get('pid_start') if isinstance(attempt, dict) else None
+    try:
+        pid_i = int(pid_raw or 0)
+    except (ValueError, TypeError):
+        pid_i = 0
+    ident_live = False
+    if (
+        isinstance(attempt, dict)
+        and attempt.get('alive')
+        and attempt.get('bound')
+        and pid_i > 0
+        and pstart
+    ):
+        cur_id = _lc.proc_identity(pid_i)
+        if cur_id and cur_id['state'] not in ('Z', 'X') and str(cur_id['start']) == str(pstart):
+            if not hasattr(os, 'getuid') or cur_id['uid'] == os.getuid():
+                ident_live = True
+                out['target_pid'] = pid_i
+                out['target_pid_start'] = str(pstart)
+    if not ident_live:
+        out['blocked_reasons'].append('unverified_or_non_live_current_attempt_pid')
+
+    out['permitted'] = bool(auth_ok and comp_ok and threshold_reached and ident_live)
+    if out['permitted'] and out['triggered'] and execute:
+        # Final atomic re-check right before SIGTERM
+        recheck = _lc.proc_identity(pid_i)
+        if recheck and recheck['state'] not in ('Z', 'X') and str(recheck['start']) == str(pstart):
+            try:
+                os.kill(pid_i, signal.SIGTERM)
+                out['stopped'] = True
+            except OSError:
+                out['blocked_reasons'].append('signal_failed')
+    return out
+
+
 def publish_telemetry_advisories(jobs, rows, directory, root):
     """Emit strictly one-shot CPU advisories for severe ETA deviation or unvalidated executable alternatives."""
     directory = Path(directory)
@@ -1456,9 +1709,9 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
                 severe_eta = True
             elif exp_spu is not None and exp_spu > 0 and spu is not None and spu >= 3.0 * exp_spu and eta_rem >= 1800.0:
                 severe_eta = True
+        scope_id = _job_scope_id(job, row)
+        ak = _attempt_scope_key(job, row)
         if severe_eta:
-            scope_id = _job_scope_id(job, row)
-            ak = _attempt_scope_key(job, row)
             sig_src = ('%s:%s:severe_eta_deviation' % (scope_id, ak)) if ak else ('%s:severe_eta_deviation' % scope_id)
             sig = hashlib.sha256(sig_src.encode('utf-8')).hexdigest()[:16]
             candidates.append({
@@ -1469,6 +1722,29 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
                 'job_telemetry': [dict(run_id=row.get('run_id') or row.get('name'), **prog)],
                 'alternatives': {},
             })
+        if isinstance(job.get('stop_policy'), dict):
+            att_cur = active_attempt(job)
+            istop = evaluate_authorized_interim_stop(job, row, attempt=att_cur, root=root, execute=False)
+            if istop.get('triggered'):
+                kind_s = 'authorized_futile_stop_executed' if istop.get('permitted') else 'interim_checkpoint_warning'
+                sig_src = ('%s:%s:%s' % (scope_id, ak, kind_s)) if ak else ('%s:%s' % (scope_id, kind_s))
+                sig = hashlib.sha256(sig_src.encode('utf-8')).hexdigest()[:16]
+                cand_obj = {
+                    'scope_id': scope_id,
+                    'advisory_kind': kind_s,
+                    'sig': sig,
+                    'row': row,
+                    'job_telemetry': [dict(run_id=row.get('run_id') or row.get('name'), **prog)],
+                    'alternatives': {
+                        'stop_evaluation': istop,
+                        'auto_stop_permitted': bool(istop.get('permitted')),
+                        'auto_stopped': False,
+                        'blocked_reasons': list(istop.get('blocked_reasons') or []),
+                    },
+                }
+                if istop.get('permitted'):
+                    cand_obj['_stop_exec'] = (job, row, att_cur)
+                candidates.append(cand_obj)
 
     try:
         alt_min_sec = float(os.environ.get('LEMVO_ALT_ADVISORY_MIN_SEC', '3600'))
@@ -1549,32 +1825,63 @@ def publish_telemetry_advisories(jobs, rows, directory, root):
             one_shot_key = '%s|%s|%s' % (cand['scope_id'], cand['advisory_kind'], cand['sig'])
             if adv_state.get(one_shot_key):
                 continue
+            stop_did_fire = False
+            if '_stop_exec' in cand:
+                sj, sr, sa = cand['_stop_exec']
+                istop_exec = evaluate_authorized_interim_stop(sj, sr, attempt=sa, root=root, execute=True)
+                cand['alternatives']['stop_evaluation'] = istop_exec
+                stop_did_fire = bool(istop_exec.get('stopped'))
+                cand['alternatives']['auto_stopped'] = stop_did_fire
+                cand['alternatives']['blocked_reasons'] = list(istop_exec.get('blocked_reasons') or [])
+                if not stop_did_fire and cand['advisory_kind'] == 'authorized_futile_stop_executed':
+                    cand['advisory_kind'] = 'interim_checkpoint_warning'
             ev_key = hashlib.sha256(one_shot_key.encode('utf-8')).hexdigest()
-            rpath = directory / ('job-advisory-' + ev_key + '.json')
+            rpath = directory / (('job-authorized-stop-' if stop_did_fire else 'job-advisory-') + ev_key + '.json')
             row = cand['row']
             if not rpath.exists():
                 rec = {
                     'schema_version': 3,
                     'schema': 'lemvo-job-receipt',
-                    'trigger': 'runtime-advisory',
-                    'status': 'advisory',
+                    'trigger': 'job-authorized-stop' if stop_did_fire else 'runtime-advisory',
+                    'status': 'stopped_futile' if stop_did_fire else 'advisory',
                     'advisory_kind': cand['advisory_kind'],
                     'name': row.get('name'),
                     'run_id': row.get('run_id'),
                     'pid': row.get('pid'),
                     'pid_start': row.get('pid_start'),
-                    'producer_alive': True,
+                    'producer_alive': (not stop_did_fire),
                     'job_telemetry': cand['job_telemetry'],
                     'alternatives': cand['alternatives'],
                     'event_key': ev_key,
                     'host': socket.gethostname(),
                     'ended_epoch': time.time(),
                     'consumed': False,
-                    'interpretation': 'One-shot CPU monitoring advisory; never auto-kill authorized running jobs for wall time or slow-kernel logs. Consider allocating an idle authorized GPU to an executable alternative or adjusting unstarted queue items.',
+                    'interpretation': (
+                        'Strictly guarded launch-authorized interim futility stop executed against verified live current attempt PID.'
+                        if stop_did_fire else
+                        'One-shot CPU monitoring advisory; never auto-kill authorized running jobs for wall time, slow-kernel logs, or unpermitted comparisons.'
+                    ),
                 }
                 atomic(rpath, rec)
+                if stop_did_fire:
+                    hist = directory.parent / '.lemvo-jobs-history.jsonl'
+                    try:
+                        with hist.open('a', encoding='utf-8') as hfh:
+                            hfh.write(json.dumps({
+                                'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                                'event': 'authorized_interim_stop',
+                                'status': 'stopped_futile',
+                                'name': row.get('name'),
+                                'run_id': row.get('run_id'),
+                                'pid': cand['alternatives'].get('stop_evaluation', {}).get('target_pid') or row.get('pid'),
+                                'pid_start': cand['alternatives'].get('stop_evaluation', {}).get('target_pid_start') or row.get('pid_start'),
+                                'trigger': 'job-authorized-stop',
+                                'event_key': ev_key,
+                            }, ensure_ascii=False) + '\n')
+                    except OSError:
+                        pass
                 emitted += 1
-            adv_state[one_shot_key] = {'ts': time.time(), 'event_key': ev_key}
+            adv_state[one_shot_key] = {'ts': time.time(), 'event_key': ev_key, 'auto_stopped': stop_did_fire}
             changed = True
         if changed:
             atomic(adv_state_path, adv_state)

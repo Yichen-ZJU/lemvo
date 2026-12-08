@@ -32,6 +32,7 @@
 #   lemvo-run.sh steer   <projdir> <消息文件>       # 入不可变队列（原子发布）
 #   lemvo-run.sh purge   <projdir>                  # 毒会话/空转救援：归档会话与轮证据、清 SID、
 #                                                   # 保留 STATE/预算/产物；活 owner 须先停
+#   lemvo-run.sh fork-branch <projdir> [target_dir] # 在原章程下新建洁净分支工作区（旧工作区保留收回执）
 #   lemvo-run.sh status  <projdir>
 set -uo pipefail
 CMD="${1:-}"; PROJ="${2:-}"
@@ -490,11 +491,18 @@ if [ "$CMD" = "purge" ]; then
   # 在飞 adapter/engine：按 engine.json 的 pid+starttime 核验后才杀（防误杀）
   TA=.autoloop-turn-active
   RESET_PIDS=()
+  PROTECTED_ALIVE=0
   if [ -f "$TA" ]; then
     APID=$(cut -d'|' -f2 "$TA"); AST=$(cut -d'|' -f3 "$TA")
     if [ -n "$APID" ] && kill -0 "$APID" 2>/dev/null && [ "$(pid_start "$APID" 2>/dev/null)" = "$AST" ]; then
-      kill "$APID" 2>/dev/null && echo "已终止在飞 adapter pid=$APID（身份核验通过）"
-      RESET_PIDS+=("$APID:$AST")
+      APROT=$(python3 "$RUNTIME_SUPPORT" attached-jobs "$APID" 2>/dev/null || true)
+      if [ -n "$APROT" ]; then
+        echo "保留进程 adapter pid=$APID：存在附着活训练作业 ($APROT)，按承诺不中断训练"
+        PROTECTED_ALIVE=1
+      else
+        kill "$APID" 2>/dev/null && echo "已终止在飞 adapter pid=$APID（身份核验通过）"
+        RESET_PIDS+=("$APID:$AST")
+      fi
     fi
   fi
   for TD in turns/*/; do
@@ -503,11 +511,21 @@ if [ "$CMD" = "purge" ]; then
     EP=$(python3 "$RUNTIME_SUPPORT" engine-json-pids "$EJ" 2>/dev/null || true)
     EPID=$(printf '%s\n' "$EP" | sed -n 1p); EPST=$(printf '%s\n' "$EP" | sed -n 2p)
     if [ -n "$EPID" ] && kill -0 "$EPID" 2>/dev/null && [ "$(pid_start "$EPID" 2>/dev/null)" = "$EPST" ]; then
-      kill "$EPID" 2>/dev/null && echo "已终止孤儿引擎 pid=$EPID（身份核验通过）"
-      RESET_PIDS+=("$EPID:$EPST")
+      EPROT=$(python3 "$RUNTIME_SUPPORT" attached-jobs "$EPID" 2>/dev/null || true)
+      if [ -n "$EPROT" ]; then
+        echo "保留进程 engine pid=$EPID：存在附着活训练作业 ($EPROT)，按承诺不中断训练"
+        PROTECTED_ALIVE=1
+      else
+        kill "$EPID" 2>/dev/null && echo "已终止孤儿引擎 pid=$EPID（身份核验通过）"
+        RESET_PIDS+=("$EPID:$EPST")
+      fi
     fi
   done
-  # Never move paths while a verified old writer is still alive.
+  # Never signal attached live training jobs or move paths while active writers stay alive.
+  if [ "$PROTECTED_ALIVE" -ne 0 ]; then
+    echo "Attached live training jobs depend on active CLI writer; preserved training without killing CLI or moving active turns. Retry purge after jobs settle."
+    exit 1
+  fi
   for _ in $(seq 1 100); do
     WRITERS_ALIVE=0
     for IDENTITY in "${RESET_PIDS[@]}"; do
@@ -529,6 +547,19 @@ if [ "$CMD" = "purge" ]; then
   echo "$(date -u +%FT%TZ) purge → $ARC（SID/轮证据/计数归档；STATE 与预算未动）" >> campaign_log.txt 2>/dev/null || true
   echo "purge 完成：$ARC；purge 事件在 .autoloop-prep-ledger.jsonl（不自动生成 session-poisoned 事件，准备计数未重置）"
   exit 0
+fi
+
+# ── fork-branch（在原章程下新开洁净分支工作区；旧工作区不动以继续接收旧作业回执）──
+if [ "$CMD" = "fork-branch" ]; then
+  TARGET_DIR="${3:-}"
+  BRANCH_NAME="${4:-}"
+  WU_SCRIPT="$HERE/work-unit.py"
+  [ -f "$WU_SCRIPT" ] || { echo "Missing work-unit.py"; exit 64; }
+  ARGS=(fork-branch "$PROJ")
+  [ -n "$TARGET_DIR" ] && ARGS+=(--target "$TARGET_DIR")
+  [ -n "$BRANCH_NAME" ] && ARGS+=(--name "$BRANCH_NAME")
+  python3 "$WU_SCRIPT" "${ARGS[@]}"
+  exit $?
 fi
 
 # ── advance（owner 活跃=提交请求；无 owner=锁下与主循环同一步骤）──
