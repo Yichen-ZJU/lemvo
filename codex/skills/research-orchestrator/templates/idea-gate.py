@@ -260,12 +260,6 @@ def _validate_winning_comparator_run(run_id, ledger_records):
     )
     if not has_num and not ch_pass:
         return 'paper_matrix.winning_comparator_runs run %s lacks measured numeric metric' % run_id
-    b_val = _to_float_num(rec.get('baseline_metric') if rec.get('baseline_metric') is not None else rec.get('comparator_metric'))
-    if m_val is not None and b_val is not None and not ch_pass:
-        r_dir = str(rec.get('direction') or 'maximize').strip().lower()
-        delta = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
-        if delta <= 0.0:
-            return 'paper_matrix.winning_comparator_runs run %s did not outperform comparator baseline (%.4g vs %.4g)' % (run_id, m_val, b_val)
     return None
 
 

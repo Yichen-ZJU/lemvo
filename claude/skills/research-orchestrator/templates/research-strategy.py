@@ -1906,8 +1906,8 @@ def _extract_charter_and_cost(record):
         re.I,
     )
     planned_eff_re = re.compile(
-        r'\b(?:next\s+target|target(?:ed|ing)?|goal|plan(?:ned|ning)?|expect(?:ed|ing)?|'
-        r'projected|estimated|proposed|would|should|aim(?:s|ing)?)\b|目标|计划|预计',
+        r'\b(?:next\s+target|target(?:ed|ing)?|goal|plan(?:ned|ning)?|'
+        r'projected|proposed|aim(?:s|ing)?)\b|目标|计划|预计',
         re.I,
     )
     unit_to_sec = {

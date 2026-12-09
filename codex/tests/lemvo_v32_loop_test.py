@@ -2375,6 +2375,14 @@ class LemvoV32LoopTests(unittest.TestCase):
         self.assertEqual(c_ord1['answer_outcome'], 'negative_or_inconclusive')
         self.assertEqual(c_ord2['answer_outcome'], 'negative_or_inconclusive')
 
+        # Cross-turn single-row candidate on heldout/dev closes comparative question without requiring redundant inline baseline fields
+        c_cross_turn = _settle_case(
+            [{'exp_id': 'candidate_A_on_M', 'family_id': 'branch_a', 'split': 'heldout', 'metric': 0.72, 'status': 'completed', 'outcome': 'KEEP'}],
+            'Candidate A on M scored 0.72, exceeding earlier B (0.48).',
+        )
+        self.assertEqual(c_cross_turn['status'], 'answered')
+        self.assertEqual(c_cross_turn['answer_outcome'], 'positive')
+
         # 2) P1 Efficiency: unit-normalized 300ms -> 2s slowdown and planned text must NEVER count as speedup
         base_rows = [
             {'exp_id': 'e0', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T0', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'baseline'},
@@ -2395,6 +2403,13 @@ class LemvoV32LoopTests(unittest.TestCase):
         s_win = strategy.analyze(self.root)
         self.assertEqual(len(s_win['informative_scientific_signals']['efficiency_gains']), 1)
         self.assertEqual(s_win['incremental_streak'], 0)
+
+        (self.root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in (base_rows + [
+            {'exp_id': 'e3', 'family_id': 'timing', 'prediction_id': 'paired-ev', 'intervention_tier': 'T1', 'split': 'dev', 'metric': 0.80, 'status': 'complete', 'outcome': 'completed', 'summary': 'Measured latency 12 s to 6 s, as expected.'},
+        ])), encoding='utf-8')
+        s_exp_win = strategy.analyze(self.root)
+        self.assertEqual(len(s_exp_win['informative_scientific_signals']['efficiency_gains']), 1)
+        self.assertEqual(s_exp_win['incremental_streak'], 0)
 
         # 3) P1 Paper matrix strict run validation + Clean-branch reusable baseline filtering
         pm_file = self.root / 'pm_check.json'
@@ -2431,6 +2446,11 @@ class LemvoV32LoopTests(unittest.TestCase):
 
         (self.root / 'logs/experiments.jsonl').write_text(json.dumps({
             'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.92, 'baseline_metric': 0.85, 'outcome': 'KEEP',
+        }) + '\n', encoding='utf-8')
+        self.assertTrue(idea_gate.verify_idea_decision(pm_file, root=self.root, mode='paper_matrix')['ok'])
+
+        (self.root / 'logs/experiments.jsonl').write_text(json.dumps({
+            'exp_id': 'candidate_9', 'status': 'completed', 'metric': 0.85, 'baseline_metric': 0.85, 'outcome': 'KEEP latency -40%',
         }) + '\n', encoding='utf-8')
         self.assertTrue(idea_gate.verify_idea_decision(pm_file, root=self.root, mode='paper_matrix')['ok'])
 

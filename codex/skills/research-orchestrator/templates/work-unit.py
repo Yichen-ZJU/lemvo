@@ -2122,6 +2122,18 @@ def _extract_row_splits(rec, anchor_splits=None):
     return out
 
 
+def _splits_contradict(target_splits, row_splits):
+    """Reject only clear train-vs-eval split contradictions; allow dev/val/heldout/custom eval naming."""
+    if not target_splits or not row_splits:
+        return False
+    t_eval = bool(target_splits & {'dev', 'test'})
+    if t_eval and 'train' not in target_splits and row_splits == {'train'}:
+        return True
+    if target_splits == {'train'} and 'train' not in row_splits:
+        return True
+    return False
+
+
 def _extract_target_anchors(*texts):
     entity_anchors = set()
     split_anchors = set()
@@ -2140,8 +2152,8 @@ def _extract_target_anchors(*texts):
             for t in (t1, t2, t1 + t2):
                 if t not in _ANCHOR_STOPWORDS:
                     entity_anchors.add(t)
-        # Capture standalone uppercase single-char identifiers such as A, B, M, Z
-        for m in re.finditer(r'(?<![A-Za-z0-9_])([A-Z][0-9]?)(?![A-Za-z0-9_])', s):
+        # Capture standalone uppercase single-char identifiers such as A, B, M, Z (including underscore-delimited IDs like candidate_A_on_M)
+        for m in re.finditer(r'(?<![A-Za-z0-9])([A-Z][0-9]?)(?![A-Za-z0-9])', s):
             ul = m.group(1).lower()
             if ul not in ('i',):
                 entity_anchors.add(ul)
@@ -2264,9 +2276,7 @@ def _score_row_for_target(rec, target_texts, cur_branch, bound_low, ent_anchors,
         _strip_negated_clauses(rec.get('detail') or rec.get('summary') or ''),
     )
     row_splits = _extract_row_splits(rec, s1)
-    if target_splits and row_splits and not (target_splits & row_splits):
-        return 0
-    if is_comp and not _row_has_comparison_pair(rec, all_new_exps, target_splits):
+    if _splits_contradict(target_splits, row_splits):
         return 0
     bound_hit = False
     for rk in ('exp_id', 'run_id', 'name'):
@@ -2278,16 +2288,14 @@ def _score_row_for_target(rec, target_texts, cur_branch, bound_low, ent_anchors,
         return 100
     ov = (ent_anchors & e1) if ent_anchors else set()
     if ent_anchors and not ov:
-        if require_strict or has_conflicting_family:
-            return 0
-        if target_splits and not (target_splits & row_splits):
-            return 0
         return 0
     if has_conflicting_family and not has_matching_family and not ov:
         return 0
     sc = 10 * len(ov)
     if target_splits and (target_splits & row_splits):
         sc += 5
+    if is_comp and _row_has_comparison_pair(rec, all_new_exps, target_splits):
+        sc += 4
     if rec.get('comparator') or rec.get('baseline') or rec.get('baseline_metric') is not None:
         sc += 3
     if has_matching_family:
@@ -2409,16 +2417,16 @@ def _evidence_answers_target(target_texts, cur_branch, prev_bound, new_exps, emp
                 metric_blobs.append(str(elem))
     e1, s1 = _extract_target_anchors(' '.join(metric_blobs), pos_summary)
     ev_splits = set(x for x in (_canonical_split(sp) for sp in s1) if x)
-    if target_splits and ev_splits and not (target_splits & ev_splits):
+    if _splits_contradict(target_splits, ev_splits):
         return False
     if ent_anchors:
         if ent_anchors & e1:
             return True
-        if not require_strict and bool(empirical_metrics) and (not target_splits or (target_splits & ev_splits)):
+        if not require_strict and bool(empirical_metrics) and (not _splits_contradict(target_splits, ev_splits)):
             return True
         return False
     if target_splits:
-        return bool(target_splits & ev_splits) or not require_strict
+        return bool(target_splits & ev_splits) or not _splits_contradict(target_splits, ev_splits)
     return True
 
 
