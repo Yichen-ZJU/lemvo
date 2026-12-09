@@ -29,7 +29,8 @@ partial output and continue inline rather than repeatedly spawning the same work
 **论文检索后端（优先级 + 自动降级，探测结果记入 provenance）：**
 1. **arxiv MCP（主后端，无 key 依赖）**：`mcp__arxiv__search_papers`（系统性检索）/ `download_paper` + `read_paper`（关键论文全文读取）/ `search_paper_text`（承重声明原文定位核查）/ `get_abstract` / `citation_graph`。
 2. **alphaxiv MCP（增强后端，可见且可用时优先于 arxiv MCP 做语义发现）**：`discover_papers` / `get_paper_content` / `answer_pdf_queries` / `read_files_from_github_repository`。失效特征：调用报 401/403/连接错——**立即降级到 arxiv MCP，不要重试失效调用**，并在 provenance 记录降级。
-3. **降级兜底**：WebSearch（仅补充新闻/博客/榜单）+ WebFetch（arXiv abs/html 页精读）。 alphaxiv 断连时全部走此层须在 provenance 明示。
+3. **InsightPro（可选跨领域机制与避坑图谱，离线自动跳过）**：若环境中存在 `insightpro-client.py`（或可用 InsightPro API），开题或卡点转向时可用 `scout` / `domains` / `paper` / `collide` / `papers` 快速关联论文机理、失败边界与跨域启发，落盘 `.lemvo-evidence/`；InsightPro 不可达时不阻塞检索，亦**不作创新性一票否决**。
+4. **降级兜底**：WebSearch（仅补充新闻/博客/榜单）+ WebFetch（arXiv abs/html 页精读）。alphaxiv/InsightPro 断连时全部走此层须在 provenance 明示。
 - Web search: `WebSearch`. Fetch pages: `WebFetch`.
 - Subagents: the `Agent` tool with `subagent_type` of `researcher`, `verifier`, `reviewer`. Spawn independent subagents in a single message so they run in parallel. Subagent final messages are short summaries — real output is written to files on disk.
 - Ask the user: `AskUserQuestion` for choices, or plain text and wait.

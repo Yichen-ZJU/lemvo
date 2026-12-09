@@ -24,6 +24,12 @@ dependencies: []
 标暂定。单独发散请求不新建战役或额外询问运行模式，也不擅自启动训练。
 这是下面通用框架的具体入口，不要求再把所有发散框架跑一遍。
 
+当课题尚未锁定具体方向或处于踩坑后需要转向时，可先结合最新论文与可选
+`insightpro-client.py scout`（或 `domains` / `collide` / `papers`）获取结构化
+机制迁移与避坑警示卡，再沉淀为包含 `entry_probe` / `success_signal` /
+`exit_criteria` 的多候选方向（`.lemvo-directions.json`）；InsightPro
+离线或不可用时自动退回本地文献资产与纯论文检索，且不作为一票否决门槛。
+
 Structured frameworks for discovering the next research idea. This skill provides ten complementary ideation lenses that help researchers move from vague curiosity to concrete, defensible research proposals. Each framework targets a different cognitive mode—use them individually or combine them for comprehensive exploration.
 
 An incremental extension of existing work is a valid starting point. Select the

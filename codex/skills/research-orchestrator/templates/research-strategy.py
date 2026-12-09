@@ -9,11 +9,16 @@ Python 3.6+ stdlib only.
 """
 import argparse
 import ast
+from contextlib import contextmanager
 import datetime
 try:
     import fcntl
 except ImportError:
     fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import hashlib
 import json
 import math
@@ -24,12 +29,14 @@ import sys
 import tempfile
 
 
-VERSION = '3.3.1'
+VERSION = '3.4.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
 STRATEGY_POLICY = '.lemvo-strategy-policy.json'
 PORTFOLIO_FILE = '.lemvo-portfolio.json'
+DIRECTIONS_FILE = '.lemvo-directions.json'
+VALID_DIRECTION_STATUSES = ('queued', 'probing', 'active', 'promoted', 'parked', 'exhausted')
 JOBS_HISTORY_FILE = '.lemvo-jobs-history.jsonl'
 HYPOTHESIS_LEDGER_FILE = '.lemvo-hypothesis-ledger.json'
 PI_VERDICTS_FILE = '.lemvo-pi-verdicts.jsonl'
@@ -83,6 +90,8 @@ DEFAULT_POLICY = {
     'max_turns_without_decision_change': 3,
     'supervisor_mode': 'event_driven',
     'supervisor_periodic_work_turns': 0,
+    'default_direction_probe_budget': 3,
+    'direction_pivot_threshold': 5,
 }
 
 _NON_COMPLETED_STATES = (
@@ -287,17 +296,34 @@ def locked_append_jsonl(path, obj):
     p.parent.mkdir(parents=True, exist_ok=True)
     lock_path = p.parent / ('.' + p.name + '.lock')
     line = json.dumps(obj, ensure_ascii=False) + '\n'
-    with open(str(lock_path), 'a+', encoding='utf-8') as lfh:
+    with _locked_path(lock_path):
+        with open(str(p), 'a', encoding='utf-8') as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+@contextmanager
+def _locked_path(lock_path):
+    p = Path(lock_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open('a+b') as lfh:
         if fcntl is not None:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            if lfh.seek(0, 2) == 0:
+                lfh.write(b'0')
+                lfh.flush()
+            lfh.seek(0)
+            msvcrt.locking(lfh.fileno(), msvcrt.LK_LOCK, 1)
         try:
-            with open(str(p), 'a', encoding='utf-8') as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
+            yield
         finally:
             if fcntl is not None:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                lfh.seek(0)
+                msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def load_json(path, default=None):
@@ -556,6 +582,8 @@ def load_policy(root=Path('.')):
             ('min_nontrivial_train_examples', 50),
             ('max_turns_without_decision_change', 1),
             ('supervisor_periodic_work_turns', 0),
+            ('default_direction_probe_budget', 1),
+            ('direction_pivot_threshold', 2),
         ):
             v = file_pol.get(int_key)
             if isinstance(v, int) and not isinstance(v, bool) and v >= lo:
@@ -689,6 +717,22 @@ def load_policy(root=Path('.')):
     if env_tourn is not None and env_tourn.strip() != '':
         try:
             pol['ideation_tournament_enabled'] = _parse_bool(env_tourn)
+        except ValueError:
+            pass
+    env_dpb = os.environ.get('LEMVO_DIRECTION_PROBE_BUDGET')
+    if env_dpb is not None and env_dpb.strip() != '':
+        try:
+            ndpb = int(env_dpb.strip())
+            if ndpb >= 1:
+                pol['default_direction_probe_budget'] = ndpb
+        except ValueError:
+            pass
+    env_dpt = os.environ.get('LEMVO_DIRECTION_PIVOT_THRESHOLD')
+    if env_dpt is not None and env_dpt.strip() != '':
+        try:
+            ndpt = int(env_dpt.strip())
+            if ndpt >= 2:
+                pol['direction_pivot_threshold'] = ndpt
         except ValueError:
             pass
     pol['_explicit_direction'] = explicit_direction
@@ -1907,7 +1951,9 @@ def _extract_charter_and_cost(record):
     )
     planned_eff_re = re.compile(
         r'\b(?:next\s+target|target(?:ed|ing)?|goal|plan(?:ned|ning)?|'
-        r'projected|proposed|aim(?:s|ing)?)\b|目标|计划|预计',
+        r'projected|proposed|aim(?:s|ing)?)\b|'
+        r'\b(?:would|could|should|might|may)\s+(?:reduce|cut|save|speed|improve|lower|halve|decrease|yield|achieve|drop|bring)\b|'
+        r'目标|计划|预计',
         re.I,
     )
     unit_to_sec = {
@@ -1924,6 +1970,7 @@ def _extract_charter_and_cost(record):
         ('baseline_latency_ms', 'latency_ms', 'ms'),
         ('baseline_latency', 'latency', ''),
     )
+    structured_latency_observed = False
     if not skip_eff:
         for src in (met_d, res_d, record):
             if not isinstance(src, dict):
@@ -1931,6 +1978,8 @@ def _extract_charter_and_cost(record):
             for b_key, c_key, unit_sfx in structured_pairs:
                 b_v = _to_float(src.get(b_key))
                 c_v = _to_float(src.get(c_key))
+                if b_v is not None and c_v is not None and b_v > 0 and c_v > 0:
+                    structured_latency_observed = True
                 if b_v and c_v and b_v > 0 and c_v < b_v:
                     pct = (b_v - c_v) / b_v * 100.0
                     if pct >= 15.0:
@@ -1939,13 +1988,13 @@ def _extract_charter_and_cost(record):
                         break
             if eff_pct is not None:
                 break
-            if not unmeasured_eff_re.search(txt):
+            if not structured_latency_observed and not unmeasured_eff_re.search(txt):
                 red = _to_float(src.get('latency_reduction_pct') or src.get('cost_reduction_pct'))
                 if red is not None and red >= 15.0:
                     eff_pct = round(red, 1)
                     eff_desc = 'cost/latency -%.1f%%' % eff_pct
                     break
-    if not skip_eff and eff_pct is None and txt and not unmeasured_eff_re.search(txt):
+    if not skip_eff and eff_pct is None and not structured_latency_observed and txt and not unmeasured_eff_re.search(txt):
         u_pat = '(us|usec|ms|msec|seconds?|secs?|sec|mins?|minutes?|s|\u03bcs|\u00b5s)'
         for sent in re.split(r'(?<!\d)\.(?!\d)|[;\n!?]+', txt):
             sc = sent.strip()
@@ -4072,6 +4121,549 @@ def load_supervisor_state(root=Path('.')):
     return doc if isinstance(doc, dict) else None
 
 
+def _is_probe_positive_text(rec, out_low_dir):
+    if not out_low_dir:
+        return False
+    if _has_null_verdict(rec) or _is_rejected_or_invalid_baseline(rec):
+        return False
+    if re.search(r'(?:^|[\s_,;:/-])(?:not|never|un|non)[\s_-]+(?:validated|confirmed|passed|keep)(?:$|[\s_,;:/-])', out_low_dir):
+        return False
+    return bool(re.search(
+        r'(?:^|[\s_,;:/-])(?:keep|pass(?:ed)?|validated|confirmed|promot\w*|success)(?:$|[\s_,;:/-])',
+        out_low_dir,
+    ))
+
+
+def _inspect_insightpro_ledger_status(root):
+    ledger_p = Path(root) / '.lemvo-evidence' / 'ledger.jsonl'
+    if not ledger_p.is_file():
+        return None
+    has_ok = False
+    has_hits = False
+    has_err = False
+    try:
+        lines = ledger_p.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        s = line.strip()
+        if not s or not s.startswith('{'):
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        st = row.get('status')
+        if st == 'error' or str(st or '').startswith('err'):
+            has_err = True
+        elif st == 200 or st == '200' or st == 'ok':
+            has_ok = True
+            for k in ('entry_ids_returned', 'paper_ids_returned', 'domain_ids_returned', 'arxiv_ids_returned'):
+                vals = row.get(k)
+                if isinstance(vals, list) and vals:
+                    has_hits = True
+                    break
+    if has_hits:
+        return 'checked_hits'
+    if has_ok:
+        return 'checked_empty'
+    if has_err:
+        return 'unavailable'
+    return None
+
+
+def _clean_str_list(val, limit=24):
+    out = []
+    if isinstance(val, str):
+        items = [val]
+    elif isinstance(val, (list, tuple)):
+        items = val
+    else:
+        items = []
+    for item in items:
+        s = str(item or '').strip()
+        if s and s not in out:
+            out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _normalize_direction_entry(raw, default_priority=1, default_probe_budget=3):
+    if not isinstance(raw, dict):
+        return None
+    did = str(raw.get('id') or raw.get('direction_id') or '').strip()
+    if not did:
+        return None
+    st = str(raw.get('status') or 'queued').strip().lower()
+    if st not in VALID_DIRECTION_STATUSES:
+        st = 'queued'
+    try:
+        prio = max(1, int(raw.get('priority') if raw.get('priority') is not None else default_priority))
+    except (ValueError, TypeError):
+        prio = max(1, int(default_priority))
+    try:
+        pb = max(1, int(raw.get('probe_budget') if raw.get('probe_budget') is not None else default_probe_budget))
+    except (ValueError, TypeError):
+        pb = max(1, int(default_probe_budget))
+    try:
+        exp_act = max(0, int(raw.get('exp_count_at_activation') or 0))
+    except (ValueError, TypeError):
+        exp_act = 0
+    raw_deact = raw.get('exp_count_at_deactivation')
+    exp_deact = None
+    if raw_deact is not None and not isinstance(raw_deact, bool):
+        try:
+            exp_deact = max(0, int(raw_deact))
+        except (ValueError, TypeError):
+            exp_deact = None
+    ts_now = now_utc()
+    return {
+        'id': did,
+        'title': str(raw.get('title') or did).strip(),
+        'priority': prio,
+        'status': st,
+        'core_hypothesis': str(raw.get('core_hypothesis') or raw.get('hypothesis') or '').strip(),
+        'entry_probe': str(raw.get('entry_probe') or '').strip(),
+        'success_signal': str(raw.get('success_signal') or '').strip(),
+        'exit_criteria': str(raw.get('exit_criteria') or '').strip(),
+        'probe_budget': pb,
+        'linked_families': _clean_str_list(raw.get('linked_families'), limit=24),
+        'source_refs': _clean_str_list(raw.get('source_refs'), limit=24),
+        'lessons': _clean_str_list(raw.get('lessons'), limit=24),
+        'reopen_when': str(raw.get('reopen_when') or '').strip(),
+        'exp_count_at_activation': exp_act,
+        'exp_count_at_deactivation': exp_deact,
+        'created_utc': str(raw.get('created_utc') or ts_now),
+        'updated_utc': str(raw.get('updated_utc') or ts_now),
+    }
+
+
+def load_directions(root=Path('.')):
+    root = Path(root)
+    raw = load_json(root / DIRECTIONS_FILE, None)
+    if not isinstance(raw, dict):
+        return None
+    pol = load_policy(root)
+    def_pb = max(1, int(pol.get('default_direction_probe_budget') or 3))
+    entries = []
+    raw_dirs = raw.get('directions')
+    if isinstance(raw_dirs, list):
+        for idx, item in enumerate(raw_dirs, 1):
+            norm = _normalize_direction_entry(item, default_priority=idx, default_probe_budget=def_pb)
+            if norm is not None:
+                entries.append(norm)
+    active_id = str(raw.get('active_direction_id') or '').strip() or None
+    if active_id:
+        for d in entries:
+            if d['id'] == active_id or d['id'].lower() == active_id.lower():
+                active_id = d['id']
+                break
+    piv_hist = raw.get('pivot_history') if isinstance(raw.get('pivot_history'), list) else []
+    return {
+        'schema': 'lemvo-directions',
+        'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
+        'topic': str(raw.get('topic') or '').strip(),
+        'active_direction_id': active_id,
+        'directions': entries,
+        'pivot_history': [p for p in piv_hist if isinstance(p, dict)],
+        'updated_utc': str(raw.get('updated_utc') or now_utc()),
+    }
+
+
+def upsert_direction(root, direction_id, title=None, priority=None, status=None,
+                     core_hypothesis=None, entry_probe=None, success_signal=None,
+                     exit_criteria=None, probe_budget=None, linked_families=None,
+                     add_families=None, source_refs=None, add_source_refs=None,
+                     add_lessons=None, reopen_when=None, topic=None, set_active=False):
+    root = Path(root)
+    did = str(direction_id or '').strip()
+    if not did:
+        raise ValueError('direction id must not be empty')
+    if status is not None:
+        st_norm = str(status).strip().lower()
+        if st_norm not in VALID_DIRECTION_STATUSES:
+            raise ValueError('Invalid direction status %r; expected one of %s' % (status, VALID_DIRECTION_STATUSES))
+    else:
+        st_norm = None
+
+    pol = load_policy(root)
+    def_pb = max(1, int(pol.get('default_direction_probe_budget') or 3))
+    need_completed_snap = bool(set_active or st_norm in ('probing', 'active', 'exhausted', 'parked'))
+    snap_dir = analyze(root) if need_completed_snap else {}
+    cur_completed = int(
+        snap_dir.get('direction_events_count')
+        if snap_dir.get('direction_events_count') is not None
+        else (snap_dir.get('completed_experiments') or 0)
+    )
+
+    lock_path = root / ('.' + DIRECTIONS_FILE + '.lock')
+    with _locked_path(lock_path):
+        doc = load_directions(root)
+        if doc is None:
+            doc = {
+                'schema': 'lemvo-directions',
+                'schema_version': LEGACY_SNAPSHOT_SCHEMA_VERSION,
+                'topic': '',
+                'active_direction_id': None,
+                'directions': [],
+                'pivot_history': [],
+                'updated_utc': now_utc(),
+            }
+        if topic is not None and str(topic).strip():
+            doc['topic'] = str(topic).strip()
+
+        dirs = list(doc.get('directions') or [])
+        existing_idx = None
+        for idx, item in enumerate(dirs):
+            if item['id'] == did or item['id'].lower() == did.lower():
+                existing_idx = idx
+                break
+
+        ts_now = now_utc()
+        if existing_idx is not None:
+            entry = dict(dirs[existing_idx])
+            prev_st = entry.get('status')
+        else:
+            prev_st = None
+            entry = _normalize_direction_entry({
+                'id': did,
+                'title': title or did,
+                'priority': priority if priority is not None else (len(dirs) + 1),
+                'status': st_norm or 'queued',
+                'probe_budget': probe_budget if probe_budget is not None else def_pb,
+                'created_utc': ts_now,
+                'updated_utc': ts_now,
+            }, default_priority=len(dirs) + 1, default_probe_budget=def_pb)
+
+        if title is not None:
+            entry['title'] = str(title).strip() or entry['id']
+        if priority is not None:
+            entry['priority'] = max(1, int(priority))
+        if st_norm is not None:
+            entry['status'] = st_norm
+        elif set_active and entry.get('status') in ('queued', 'parked', 'exhausted'):
+            entry['status'] = 'probing'
+        if core_hypothesis is not None:
+            entry['core_hypothesis'] = str(core_hypothesis).strip()
+        if entry_probe is not None:
+            entry['entry_probe'] = str(entry_probe).strip()
+        if success_signal is not None:
+            entry['success_signal'] = str(success_signal).strip()
+        if exit_criteria is not None:
+            entry['exit_criteria'] = str(exit_criteria).strip()
+        if probe_budget is not None:
+            entry['probe_budget'] = max(1, int(probe_budget))
+        if linked_families is not None:
+            entry['linked_families'] = _clean_str_list(linked_families, limit=24)
+        if add_families:
+            entry['linked_families'] = _clean_str_list(list(entry.get('linked_families') or []) + list(add_families), limit=24)
+        if source_refs is not None:
+            entry['source_refs'] = _clean_str_list(source_refs, limit=24)
+        if add_source_refs:
+            entry['source_refs'] = _clean_str_list(list(entry.get('source_refs') or []) + list(add_source_refs), limit=24)
+        if add_lessons:
+            entry['lessons'] = _clean_str_list(list(entry.get('lessons') or []) + list(add_lessons), limit=24)
+        if reopen_when is not None:
+            entry['reopen_when'] = str(reopen_when).strip()
+
+        new_st = entry['status']
+        if (new_st in ('probing', 'active') and prev_st not in ('probing', 'active')) or (
+            set_active and new_st in ('probing', 'active') and doc.get('active_direction_id') != entry['id']
+        ):
+            entry['exp_count_at_activation'] = cur_completed
+            entry['exp_count_at_deactivation'] = None
+        elif new_st in ('exhausted', 'parked') and prev_st not in ('exhausted', 'parked'):
+            entry['exp_count_at_deactivation'] = cur_completed
+
+        entry['updated_utc'] = ts_now
+        if existing_idx is not None:
+            dirs[existing_idx] = entry
+        else:
+            dirs.append(entry)
+
+        if set_active or (new_st in ('probing', 'active') and not doc.get('active_direction_id')):
+            doc['active_direction_id'] = entry['id']
+
+        indexed = list(enumerate(dirs))
+        indexed.sort(key=lambda pair: (int(pair[1].get('priority') or 99), pair[0]))
+        doc['directions'] = [pair[1] for pair in indexed]
+        doc['updated_utc'] = ts_now
+        atomic_write(root / DIRECTIONS_FILE, doc)
+        return doc
+
+
+def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
+                    to_status='probing', reason='', lessons=None,
+                    reopen_when='', insightpro_checked=False, insightpro_status=None):
+    root = Path(root)
+    f_st = str(from_status or 'exhausted').strip().lower()
+    t_st = str(to_status or 'probing').strip().lower()
+    if f_st not in ('exhausted', 'parked'):
+        raise ValueError('from_status must be exhausted or parked, got: %r' % from_status)
+    if t_st not in ('probing', 'active'):
+        raise ValueError('to_status must be probing or active, got: %r' % to_status)
+
+    snap_dir = analyze(root)
+    cur_completed = int(
+        snap_dir.get('direction_events_count')
+        if snap_dir.get('direction_events_count') is not None
+        else (snap_dir.get('completed_experiments') or 0)
+    )
+    lock_path = root / ('.' + DIRECTIONS_FILE + '.lock')
+    with _locked_path(lock_path):
+        doc = load_directions(root)
+        if doc is None or not doc.get('directions'):
+            raise ValueError('No direction frontier found in %s' % (root / DIRECTIONS_FILE))
+        dirs = list(doc['directions'])
+
+        from_entry = None
+        target_from = str(from_id or doc.get('active_direction_id') or '').strip()
+        if target_from:
+            for item in dirs:
+                if item['id'] == target_from or item['id'].lower() == target_from.lower():
+                    from_entry = item
+                    break
+            if from_id and from_entry is None:
+                raise ValueError('Source direction not found: %s' % from_id)
+
+        to_entry = None
+        to_raw = str(to_id or '').strip()
+        if not to_raw or to_raw.lower() in ('next', 'auto'):
+            cands = [
+                d for d in dirs
+                if d.get('status') == 'queued' and (from_entry is None or d['id'] != from_entry['id'])
+            ]
+            if not cands:
+                cands = [
+                    d for d in dirs
+                    if d.get('status') == 'parked' and (from_entry is None or d['id'] != from_entry['id'])
+                ]
+            if cands:
+                cands.sort(key=lambda d: (int(d.get('priority') or 99), d['id']))
+                to_entry = cands[0]
+        else:
+            for item in dirs:
+                if item['id'] == to_raw or item['id'].lower() == to_raw.lower():
+                    to_entry = item
+                    break
+
+        if to_entry is None:
+            raise ValueError('No target queued/parked direction available for pivot (to=%r)' % to_id)
+        if from_entry is not None and to_entry['id'] == from_entry['id']:
+            raise ValueError('Cannot pivot direction %s to itself' % to_entry['id'])
+
+        ts_now = now_utc()
+        scoped_lessons = _clean_str_list(lessons or [], limit=24)
+        if from_entry is not None:
+            from_entry['status'] = f_st
+            if scoped_lessons:
+                from_entry['lessons'] = _clean_str_list(list(from_entry.get('lessons') or []) + scoped_lessons, limit=24)
+            if str(reopen_when or '').strip():
+                from_entry['reopen_when'] = str(reopen_when).strip()
+            from_entry['exp_count_at_deactivation'] = cur_completed
+            from_entry['updated_utc'] = ts_now
+
+        to_entry['status'] = t_st
+        to_entry['exp_count_at_activation'] = cur_completed
+        to_entry['exp_count_at_deactivation'] = None
+        to_entry['updated_utc'] = ts_now
+
+        doc['active_direction_id'] = to_entry['id']
+        doc['updated_utc'] = ts_now
+        allowed_ip_st = ('checked_hits', 'checked_empty', 'unavailable', 'not_checked')
+        raw_ip_st = str(insightpro_status or '').strip().lower()
+        if raw_ip_st in allowed_ip_st:
+            eff_ip_status = raw_ip_st
+            eff_ip_checked = eff_ip_status in ('checked_hits', 'checked_empty')
+        elif bool(insightpro_checked):
+            ledger_st = _inspect_insightpro_ledger_status(root)
+            if ledger_st == 'unavailable':
+                eff_ip_status = 'unavailable'
+                eff_ip_checked = False
+            elif ledger_st in ('checked_hits', 'checked_empty'):
+                eff_ip_status = ledger_st
+                eff_ip_checked = True
+            else:
+                eff_ip_status = 'claimed_no_ledger'
+                eff_ip_checked = True
+        else:
+            eff_ip_status = 'not_checked'
+            eff_ip_checked = False
+        piv_hist = list(doc.get('pivot_history') or [])
+        piv_hist.append({
+            'ts': ts_now,
+            'from_direction': from_entry['id'] if from_entry is not None else None,
+            'to_direction': to_entry['id'],
+            'from_status': f_st if from_entry is not None else None,
+            'to_status': t_st,
+            'reason': str(reason or '').strip(),
+            'scoped_lessons': scoped_lessons,
+            'insightpro_checked': eff_ip_checked,
+            'insightpro_status': eff_ip_status,
+        })
+        doc['pivot_history'] = piv_hist[-40:]
+        atomic_write(root / DIRECTIONS_FILE, doc)
+        return doc
+
+
+def _evaluate_direction_frontier(root, pol, families, completed_run_events):
+    doc = load_directions(root)
+    if doc is None:
+        return {
+            'exists': False,
+            'topic': '',
+            'active_direction_id': None,
+            'active_direction': None,
+            'queued_directions': [],
+            'parked_directions': [],
+            'exhausted_directions': [],
+            'promoted_directions': [],
+            'next_queued_direction': None,
+            'pivot_count': 0,
+            'pivot_suggested': False,
+            'pivot_reasons': [],
+            'pivot_escalation_armed': False,
+        }
+
+    active_id = doc.get('active_direction_id')
+    if not active_id:
+        for d in doc['directions']:
+            if d.get('status') in ('probing', 'active'):
+                active_id = d['id']
+                break
+
+    enriched = []
+    for d in doc['directions']:
+        did_low = d['id'].lower()
+        linked_low = set(f.lower() for f in (d.get('linked_families') or ()))
+        exp_act = int(d.get('exp_count_at_activation') or 0)
+        exp_deact = d.get('exp_count_at_deactivation')
+        matched_evs = []
+        prior_evs = []
+        for ev in completed_run_events:
+            ev_did = ev['direction_id'].lower()
+            ev_fam = ev['family_id'].lower()
+            belongs = False
+            if ev_did:
+                belongs = (ev_did == did_low)
+            elif ev_fam == did_low or ev_fam in linked_low:
+                belongs = True
+            elif not linked_low and (d['id'] == active_id or exp_deact is not None):
+                belongs = True
+            if not belongs:
+                continue
+            if ev['seq_idx'] >= exp_act and (exp_deact is None or ev['seq_idx'] < int(exp_deact)):
+                matched_evs.append(ev)
+            else:
+                prior_evs.append(ev)
+
+        nb_evs = [ev for ev in matched_evs if not ev['is_baseline']]
+        cruns = len(nb_evs)
+        bts = sum(1 for ev in nb_evs if ev['bt'])
+        eff_wins = sum(1 for ev in nb_evs if ev['efficiency_win'])
+        pos_sigs = sum(1 for ev in nb_evs if ev['positive_signal'])
+        probe_pos = sum(1 for ev in nb_evs if ev['probe_positive'])
+        non_bt_streak = 0
+        for ev in reversed(nb_evs):
+            if ev['positive_signal'] or (d['status'] == 'probing' and ev['probe_positive']):
+                break
+            non_bt_streak += 1
+
+        matched_fams = [
+            finfo for fid, finfo in families.items()
+            if fid.lower() in linked_low and finfo.get('completed_runs', 0) > 0
+        ]
+        all_fams_sat = bool(
+            linked_low and matched_fams and all(
+                finfo.get('status') in ('SATURATED', 'CLOSED') for finfo in matched_fams
+            )
+        )
+        item = dict(d)
+        item.update({
+            'total_runs': len(matched_evs),
+            'completed_runs': cruns,
+            'prior_window_runs': len(prior_evs),
+            'breakthroughs': bts,
+            'efficiency_gains': eff_wins,
+            'positive_signals': pos_sigs,
+            'probe_positive_signals': probe_pos,
+            'non_breakthrough_streak': non_bt_streak,
+            'all_linked_families_saturated': all_fams_sat,
+        })
+        enriched.append(item)
+
+    active_dir = None
+    for item in enriched:
+        if active_id and item['id'] == active_id:
+            active_dir = item
+            break
+    if active_dir is None:
+        for item in enriched:
+            if item.get('status') in ('probing', 'active'):
+                active_dir = item
+                active_id = item['id']
+                break
+
+    queued = sorted([d for d in enriched if d.get('status') == 'queued'], key=lambda x: (int(x.get('priority') or 99), x['id']))
+    parked = sorted([d for d in enriched if d.get('status') == 'parked'], key=lambda x: (int(x.get('priority') or 99), x['id']))
+    exhausted = sorted([d for d in enriched if d.get('status') == 'exhausted'], key=lambda x: (int(x.get('priority') or 99), x['id']))
+    promoted = sorted([d for d in enriched if d.get('status') == 'promoted'], key=lambda x: (int(x.get('priority') or 99), x['id']))
+
+    has_backup = bool(queued or parked)
+    pivot_suggested = False
+    pivot_reasons = []
+    pivot_escalation_armed = False
+    piv_thr = max(2, int(pol.get('direction_pivot_threshold') or 5))
+
+    if active_dir is None:
+        if queued:
+            pivot_suggested = True
+            pivot_reasons.append('no_active_direction_selected')
+    else:
+        st = active_dir.get('status')
+        pb = max(1, int(active_dir.get('probe_budget') or pol.get('default_direction_probe_budget') or 3))
+        cruns = int(active_dir.get('completed_runs') or 0)
+        nbt = int(active_dir.get('non_breakthrough_streak') or 0)
+        has_probe_pos = bool(int(active_dir.get('probe_positive_signals') or 0) > 0)
+        if st in ('exhausted', 'parked'):
+            pivot_suggested = True
+            pivot_reasons.append('active_direction_marked_%s' % st)
+            pivot_escalation_armed = bool(has_backup)
+        elif st == 'probing' and cruns >= pb and not has_probe_pos:
+            pivot_suggested = True
+            pivot_reasons.append('probe_budget_reached(%d/%d with 0 positive signals)' % (cruns, pb))
+            pivot_escalation_armed = bool(has_backup and cruns >= max(pb + 2, 5))
+        elif st == 'probing' and has_probe_pos and nbt >= piv_thr:
+            pivot_suggested = True
+            pivot_reasons.append('probing_post_positive_stalled(streak=%d/%d after early positive)' % (nbt, piv_thr))
+            pivot_escalation_armed = bool(has_backup and nbt >= max(2 * piv_thr, 8))
+        elif st == 'active' and (nbt >= piv_thr or active_dir.get('all_linked_families_saturated')):
+            pivot_suggested = True
+            pivot_reasons.append('active_direction_saturated(streak=%d/%d)' % (nbt, piv_thr))
+            pivot_escalation_armed = bool(has_backup and nbt >= max(2 * piv_thr, 8))
+
+    return {
+        'exists': True,
+        'topic': doc.get('topic') or '',
+        'active_direction_id': active_id,
+        'active_direction': active_dir,
+        'queued_directions': queued,
+        'parked_directions': parked,
+        'exhausted_directions': exhausted,
+        'promoted_directions': promoted,
+        'next_queued_direction': queued[0] if queued else (parked[0] if parked else None),
+        'pivot_count': len(doc.get('pivot_history') or ()),
+        'pivot_suggested': pivot_suggested,
+        'pivot_reasons': pivot_reasons,
+        'pivot_escalation_armed': pivot_escalation_armed,
+        'directions': enriched,
+        'pivot_history': (doc.get('pivot_history') or [])[-10:],
+    }
+
+
 def analyze(root=Path('.')):
     root = Path(root)
     pol = load_policy(root)
@@ -4177,6 +4769,7 @@ def analyze(root=Path('.')):
     consecutive_smoke_fail_keys = []
     consecutive_smoke_fail_families = []
     smoke_fail_reasons_recent = []
+    completed_run_events = []
 
     def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None):
         pid, pclaim = infer_prediction_group(
@@ -4411,15 +5004,45 @@ def analyze(root=Path('.')):
                 if _is_data_prep_milestone(rec, fam):
                     continue
                 st_low = ' '.join(str(rec.get(k) or '') for k in ('status', 'outcome', 'verdict')).lower()
-                if _is_diagnostic_record(rec, fam=fam, fid_cls='real_or_standard', tier=tier) or (
-                    'exploratory_diagnostic' in st_low or 'exploratory_timing' in st_low or charter_cost['efficiency_desc']
-                ):
+                is_diag_or_timing = bool(
+                    _is_diagnostic_record(rec, fam=fam, fid_cls='real_or_standard', tier=tier)
+                    or 'exploratory_diagnostic' in st_low
+                    or 'exploratory_timing' in st_low
+                    or charter_cost['efficiency_desc']
+                )
+                has_dir_tag = bool(str(rec.get('direction_id') or '').strip())
+                out_low_qual = str(rec.get('outcome') or rec.get('verdict') or '').strip().lower()
+                if is_diag_or_timing or (has_dir_tag and out_low_qual):
                     non_scalar_diagnostics += 1
-                    consecutive_diagnostic_runs += 1
-                    diag_reasons_recent.append(exp_id)
-                    if charter_cost['efficiency_desc']:
-                        finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
-                    _register_prediction_attempt(rec, fam, tier, exp_id, split, None, m_key, False, True, charter_cost)
+                    if is_diag_or_timing:
+                        consecutive_diagnostic_runs += 1
+                        diag_reasons_recent.append(exp_id)
+                        if charter_cost['efficiency_desc']:
+                            finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
+                        _register_prediction_attempt(rec, fam, tier, exp_id, split, None, m_key, False, True, charter_cost)
+                    if has_dir_tag and out_low_qual:
+                        q_is_base = bool(tier == 'T0' and ('baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_qual))
+                        q_pos = bool(
+                            charter_cost['charter_pass']
+                            or charter_cost['efficiency_desc']
+                            or _is_probe_positive_text(rec, out_low_qual)
+                        )
+                        completed_run_events.append({
+                            'seq_idx': len(completed_run_events),
+                            'exp_id': exp_id,
+                            'family_id': fam,
+                            'direction_id': str(rec.get('direction_id') or '').strip(),
+                            'tier': tier,
+                            'metric': None,
+                            'qualitative': True,
+                            'is_baseline': q_is_base,
+                            'bt': False,
+                            'efficiency_win': bool(charter_cost['efficiency_desc']),
+                            'charter_pass': bool(charter_cost['charter_pass']),
+                            'positive_signal': bool(charter_cost['charter_pass'] or charter_cost['efficiency_desc']),
+                            'probe_positive': q_pos,
+                            'outcome': str(rec.get('outcome') or rec.get('verdict') or ''),
+                        })
                     continue
                 unreadable_experiments += 1
                 finfo['unreadable_runs'] += 1
@@ -4580,6 +5203,7 @@ def analyze(root=Path('.')):
                 dose_mismatch_warnings.append(dm_warn)
             if scope_key not in scope_baselines and not _is_rejected_or_invalid_baseline(rec):
                 scope_baselines[scope_key] = metric
+            row_ci_pos = False
             if fid_cls == 'real_or_standard' and not diag_rec:
                 finfo['real_scale_runs'] += 1
                 cfg_s = rec.get('config') if isinstance(rec.get('config'), dict) else {}
@@ -4606,6 +5230,7 @@ def analyze(root=Path('.')):
                         ci_inf_fam[1] < 0.0 if rec_dir == 'minimize' else ci_inf_fam[0] > 0.0
                     )
                 )
+                row_ci_pos = ci_pos_fam
                 if bt or charter_cost['charter_pass'] or charter_cost['efficiency_desc'] or ci_pos_fam:
                     finfo['has_verified_improvement'] = True
                     finfo['has_observed_positive_delta'] = True
@@ -4614,6 +5239,32 @@ def analyze(root=Path('.')):
                 rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost,
                 is_dup=is_dup_rec, anchor_val=cur_val, anchor_exp=cur_exp, anchor_fam=cur_fam,
             )
+            out_low_dir = str(rec.get('outcome') or rec.get('verdict') or '').strip().lower()
+            is_baseline_row = bool(
+                tier == 'T0' and (
+                    'baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_dir
+                )
+            )
+            probe_pos = bool(
+                bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos
+                or _is_probe_positive_text(rec, out_low_dir)
+            )
+            completed_run_events.append({
+                'seq_idx': len(completed_run_events),
+                'exp_id': exp_id,
+                'family_id': fam,
+                'direction_id': str(rec.get('direction_id') or '').strip(),
+                'tier': tier,
+                'metric': metric,
+                'qualitative': False,
+                'is_baseline': is_baseline_row,
+                'bt': bool(bt),
+                'efficiency_win': bool(has_efficiency_win),
+                'charter_pass': bool(charter_cost['charter_pass']),
+                'positive_signal': bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos),
+                'probe_positive': probe_pos,
+                'outcome': str(rec.get('outcome') or rec.get('verdict') or ''),
+            })
             slot_for_audit = explore_families.get(fam)
             audit_inc_budget = int(slot_for_audit.get('incubation_budget') or pol['incubation_budget']) if slot_for_audit else pol['incubation_budget']
             if (
@@ -5015,6 +5666,7 @@ def analyze(root=Path('.')):
         pg['has_observed_positive_delta'] = bool(pg['has_verified_improvement'] or pg_fam_obs)
 
     exec_audit = audit_workspace_execution(root, logged_job_keys | logged_result_stems, logged_entries=records)
+    direction_frontier = _evaluate_direction_frontier(root, pol, families, completed_run_events)
 
     # v3.1/v3.3 Proactive Ideation, T1-Quota, Tension Anomaly, and Paper-Matrix signals (advisory by default)
     effective_ic_mode = str(pol.get('idea_checkpoint_mode') or 'advisory').lower()
@@ -5299,6 +5951,11 @@ def analyze(root=Path('.')):
         'repeated_blocker_fingerprint': blocker_fp,
         'repeated_blocker_detected': repeated_blocker_detected,
         'repeated_blocker_armed': repeated_blocker_armed,
+        'direction_events_count': len(completed_run_events),
+        'direction_frontier': direction_frontier,
+        'direction_pivot_suggested': bool(direction_frontier['pivot_suggested']),
+        'direction_pivot_escalation_armed': bool(direction_frontier['pivot_escalation_armed']),
+        'direction_pivot_reasons': list(direction_frontier['pivot_reasons']),
     }
 
 
@@ -5508,6 +6165,33 @@ def render_ledger_text(snapshot, max_lines=32):
             blk.get('authority', '?'),
             str(blk.get('statement') or (snapshot.get('open_commitment') or {}).get('missing_answer') or '')[:140],
         ))
+    df = snapshot.get('direction_frontier') or {}
+    if df.get('exists'):
+        ad = df.get('active_direction') or {}
+        if ad:
+            grad_note = ' [probe_positive_ready_to_promote]' if (ad.get('status') == 'probing' and (ad.get('probe_positive_signals') or 0) > 0) else ''
+            lines.append('- Direction frontier: active=%s (%s | runs=%d | pb=%d)%s%s' % (
+                ad.get('id'), ad.get('status'), int(ad.get('completed_runs') or 0),
+                int(ad.get('probe_budget') or 3), grad_note,
+                (' | exit=' + str(ad.get('exit_criteria'))[:90]) if ad.get('exit_criteria') else '',
+            ))
+        qd = df.get('queued_directions') or []
+        if qd:
+            lines.append('- Queued backup directions: ' + '; '.join(
+                'P%d %s(%s)' % (int(x.get('priority') or 99), x.get('id'), str(x.get('title') or '')[:48])
+                for x in qd[:3]
+            ))
+        exd = df.get('exhausted_directions') or []
+        if exd:
+            last_l = (exd[-1].get('lessons') or [''])[-1]
+            lines.append('- Exhausted directions=%d%s' % (
+                len(exd), (' | latest_lesson=' + str(last_l)[:110]) if last_l else '',
+            ))
+        if snapshot.get('direction_pivot_suggested'):
+            lines.append('- DIRECTION PIVOT CHECK (%s): %s' % (
+                'ESCALATED' if snapshot.get('direction_pivot_escalation_armed') else 'advisory',
+                ', '.join(snapshot.get('direction_pivot_reasons') or []),
+            ))
     if len(lines) > max_lines:
         lines = lines[:max_lines - 1] + ['  ... (full strategy snapshot in turn strategy-snapshot.json)']
     return '\n'.join(lines)
@@ -5932,6 +6616,8 @@ def cmd_log_experiment(args):
         rec['paired_ci'] = [args.ci_low, args.ci_high]
     if args.family_status is not None:
         rec['family_status'] = args.family_status
+    if getattr(args, 'direction_id', None) is not None:
+        rec['direction_id'] = args.direction_id
     if args.detail is not None:
         rec['detail'] = args.detail
     locked_append_jsonl(root / EXPERIMENTS_LOG, rec)
@@ -6002,8 +6688,60 @@ def main(argv=None):
     p.add_argument('--ci-low', type=float)
     p.add_argument('--ci-high', type=float)
     p.add_argument('--family-status', choices=('active', 'closed'))
+    p.add_argument('--direction', dest='direction_id')
     p.add_argument('--detail')
     p.add_argument('--allow-duplicate', action='store_true')
+
+    p = sub.add_parser('direction-add')
+    p.add_argument('--root', default='.')
+    p.add_argument('--id', required=True, dest='direction_id')
+    p.add_argument('--title', required=True)
+    p.add_argument('--priority', type=int, default=1)
+    p.add_argument('--status', default='queued', choices=VALID_DIRECTION_STATUSES)
+    p.add_argument('--hypothesis', dest='core_hypothesis')
+    p.add_argument('--entry-probe')
+    p.add_argument('--success-signal')
+    p.add_argument('--exit-criteria')
+    p.add_argument('--probe-budget', type=int, default=3)
+    p.add_argument('--family', action='append', default=[])
+    p.add_argument('--source-ref', action='append', default=[])
+    p.add_argument('--lesson', action='append', default=[])
+    p.add_argument('--reopen-when')
+    p.add_argument('--topic')
+    p.add_argument('--set-active', action='store_true')
+
+    p = sub.add_parser('direction-update')
+    p.add_argument('--root', default='.')
+    p.add_argument('--id', required=True, dest='direction_id')
+    p.add_argument('--title')
+    p.add_argument('--priority', type=int)
+    p.add_argument('--status', choices=VALID_DIRECTION_STATUSES)
+    p.add_argument('--hypothesis', dest='core_hypothesis')
+    p.add_argument('--entry-probe')
+    p.add_argument('--success-signal')
+    p.add_argument('--exit-criteria')
+    p.add_argument('--probe-budget', type=int)
+    p.add_argument('--add-family', action='append', default=[])
+    p.add_argument('--add-source-ref', action='append', default=[])
+    p.add_argument('--lesson', action='append', default=[])
+    p.add_argument('--reopen-when')
+    p.add_argument('--set-active', action='store_true')
+
+    p = sub.add_parser('direction-pivot')
+    p.add_argument('--root', default='.')
+    p.add_argument('--from', dest='from_id')
+    p.add_argument('--to', dest='to_id', default='next')
+    p.add_argument('--from-status', default='exhausted', choices=('exhausted', 'parked'))
+    p.add_argument('--to-status', default='probing', choices=('probing', 'active'))
+    p.add_argument('--reason', default='')
+    p.add_argument('--lesson', action='append', default=[])
+    p.add_argument('--reopen-when', default='')
+    p.add_argument('--insightpro-checked', action='store_true')
+    p.add_argument('--insightpro-status', choices=('checked_hits', 'checked_empty', 'unavailable', 'not_checked'), default=None)
+
+    p = sub.add_parser('direction-list')
+    p.add_argument('--root', default='.')
+    p.add_argument('--json', action='store_true')
 
     p = sub.add_parser('portfolio-set')
     p.add_argument('--root', default='.')
@@ -6077,6 +6815,80 @@ def main(argv=None):
         return cmd_distill_cards(a)
     if a.command == 'add-card':
         return cmd_add_card(a)
+    if a.command == 'direction-add':
+        doc = upsert_direction(
+            a.root,
+            a.direction_id,
+            title=a.title,
+            priority=a.priority,
+            status=a.status,
+            core_hypothesis=a.core_hypothesis,
+            entry_probe=a.entry_probe,
+            success_signal=a.success_signal,
+            exit_criteria=a.exit_criteria,
+            probe_budget=a.probe_budget,
+            linked_families=a.family or None,
+            source_refs=a.source_ref or None,
+            add_lessons=a.lesson or None,
+            reopen_when=a.reopen_when,
+            topic=a.topic,
+            set_active=bool(a.set_active),
+        )
+        print(json.dumps(doc, ensure_ascii=False))
+        return 0
+    if a.command == 'direction-update':
+        doc = upsert_direction(
+            a.root,
+            a.direction_id,
+            title=a.title,
+            priority=a.priority,
+            status=a.status,
+            core_hypothesis=a.core_hypothesis,
+            entry_probe=a.entry_probe,
+            success_signal=a.success_signal,
+            exit_criteria=a.exit_criteria,
+            probe_budget=a.probe_budget,
+            add_families=a.add_family or None,
+            add_source_refs=a.add_source_ref or None,
+            add_lessons=a.lesson or None,
+            reopen_when=a.reopen_when,
+            set_active=bool(a.set_active),
+        )
+        print(json.dumps(doc, ensure_ascii=False))
+        return 0
+    if a.command == 'direction-pivot':
+        doc = pivot_direction(
+            a.root,
+            from_id=a.from_id,
+            to_id=a.to_id,
+            from_status=a.from_status,
+            to_status=a.to_status,
+            reason=a.reason,
+            lessons=a.lesson,
+            reopen_when=a.reopen_when,
+            insightpro_checked=bool(a.insightpro_checked),
+            insightpro_status=a.insightpro_status,
+        )
+        print(json.dumps(doc, ensure_ascii=False))
+        return 0
+    if a.command == 'direction-list':
+        snap = analyze(a.root)
+        df = snap.get('direction_frontier') or {'exists': False}
+        if a.json:
+            print(json.dumps(df, ensure_ascii=False, indent=2))
+        else:
+            if not df.get('exists'):
+                print('No .lemvo-directions.json frontier initialized.')
+            else:
+                print('Active direction: %s | pivot_suggested=%s' % (
+                    df.get('active_direction_id'), df.get('pivot_suggested'),
+                ))
+                for d in (df.get('directions') or []):
+                    print('  - [P%s | %s | runs=%d/%d] %s: %s' % (
+                        d.get('priority'), d.get('status'), d.get('completed_runs', 0),
+                        d.get('probe_budget', 3), d.get('id'), d.get('title'),
+                    ))
+        return 0
     parser.print_help()
     return 0
 

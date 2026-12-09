@@ -191,12 +191,55 @@ _BAD_WINNING_RUN_STATUSES = frozenset((
     'metric_error', 'metric-error', 'eng_failure', 'blocked', 'no-op', 'evaluation_pending',
     'retracted', 'invalidated', 'superseded',
 ))
-_LOSING_OUTCOME_RE = re.compile(
-    r'(?:\b(?:discard|reject(?:ed)?|null|fail(?:ed|ure)?|below[-_ ]?gate|regress(?:ion|ed)?|'
-    r'worse|inferior|abort(?:ed)?|oom|no[-_ ]?gain|no[-_ ]?improvement|not[-_ ]?confirmed)\b|'
+_HARD_DISCARD_RE = re.compile(
+    r'\b(?:discard|reject(?:ed)?|fail(?:ed|ure)?|below[-_ ]?gate|regress(?:ion|ed)?|worse|inferior|abort(?:ed)?|oom)\b',
+    re.I,
+)
+_NO_GAIN_TEXT_RE = re.compile(
+    r'(?:\b(?:null|no[-_ ]?gain|no[-_ ]?improvement|not[-_ ]?confirmed)\b|'
     r'\b(?:did|does|do)\s+not\s+(?:outperform|improve|beat|exceed|pass|win)\b)',
     re.I,
 )
+_EFF_PAIR_KEYS = (
+    ('baseline_latency', 'latency'),
+    ('baseline_latency_ms', 'latency_ms'),
+    ('baseline_latency_s', 'latency_s'),
+    ('baseline_seconds', 'candidate_seconds'),
+    ('global_mean_seconds', 'selective_mean_seconds'),
+    ('baseline_p99_ms', 'p99_ms'),
+    ('baseline_memory', 'memory'),
+    ('baseline_cost', 'cost'),
+    ('baseline_flops', 'flops'),
+)
+
+
+def _inspect_efficiency_delta(rec):
+    has_eff_win = False
+    has_eff_reg = False
+    met_d = rec.get('metrics')
+    res_d = rec.get('result')
+    for src in (met_d, res_d, rec):
+        if not isinstance(src, dict):
+            continue
+        for b_k, c_k in _EFF_PAIR_KEYS:
+            b_v = _to_float_num(src.get(b_k))
+            c_v = _to_float_num(src.get(c_k))
+            if b_v is not None and c_v is not None and b_v > 0 and c_v > 0:
+                if c_v <= b_v * 0.85:
+                    has_eff_win = True
+                elif c_v > b_v * 1.05:
+                    has_eff_reg = True
+        for rk in ('latency_reduction_pct', 'cost_reduction_pct'):
+            rv = _to_float_num(src.get(rk))
+            if rv is not None and rv >= 15.0:
+                has_eff_win = True
+    txt = ' '.join(str(rec.get(k) or '') for k in ('summary', 'detail', 'outcome', 'verdict') if rec.get(k))
+    for m in re.finditer(r'\bmeasured\b[^.\n]{0,60}?\b(?:fell|dropped|reduced|decreased)\s+from\s+(\d+(?:\.\d+)?)\s*(?:us|ms|s|min)?\s*(?:->|to)\s*(\d+(?:\.\d+)?)', txt, re.I):
+        b_v = float(m.group(1))
+        c_v = float(m.group(2))
+        if b_v > 0 and c_v <= b_v * 0.85:
+            has_eff_win = True
+    return has_eff_win, has_eff_reg
 
 
 def _load_exp_ledger_state(root):
@@ -250,10 +293,22 @@ def _validate_winning_comparator_run(run_id, ledger_records):
     if st in _BAD_WINNING_RUN_STATUSES or any(t in st for t in ('retract', 'invalidat', 'supersed', 'running', 'pending', 'fail', 'crash', 'timeout')):
         return 'paper_matrix.winning_comparator_runs run %s has non-winning status=%r' % (run_id, rec.get('status'))
     out_txt = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary') if rec.get(k)).strip()
-    if _LOSING_OUTCOME_RE.search(out_txt):
+    if _HARD_DISCARD_RE.search(out_txt):
         return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, rec.get('outcome') or rec.get('verdict'))
     ch_pass = _is_truthy(rec.get('charter_target_met')) or _is_truthy(rec.get('target_met'))
     m_val = _to_float_num(rec.get('metric'))
+    b_val = _to_float_num(rec.get('baseline_metric') if rec.get('baseline_metric') is not None else rec.get('comparator_metric'))
+    r_dir = str(rec.get('direction') or 'maximize').strip().lower()
+    delta = _to_float_num(rec.get('delta'))
+    if delta is None and m_val is not None and b_val is not None:
+        delta = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
+    has_eff_win, has_eff_reg = _inspect_efficiency_delta(rec)
+    if delta is not None and delta < 0.0 and not has_eff_win and not ch_pass:
+        return 'paper_matrix.winning_comparator_runs run %s degraded primary metric without efficiency win (delta=%.4g)' % (run_id, delta)
+    if delta is not None and delta == 0.0 and has_eff_reg and not has_eff_win and not ch_pass:
+        return 'paper_matrix.winning_comparator_runs run %s had efficiency regression with zero primary gain' % run_id
+    if _NO_GAIN_TEXT_RE.search(out_txt) and not has_eff_win and not ch_pass:
+        return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, rec.get('outcome') or rec.get('verdict'))
     met_d = rec.get('metrics')
     has_num = m_val is not None or (
         isinstance(met_d, dict) and any(_to_float_num(v) is not None for v in met_d.values())

@@ -59,6 +59,8 @@ LAST_RESULT = Path('.lemvo-last-work-result.json')
 PI_VERDICTS = Path('.lemvo-pi-verdicts.jsonl')
 HYPOTHESIS_LEDGER = Path('.lemvo-hypothesis-ledger.json')
 EMPIRICAL_CARDS = Path('.lemvo-cards.jsonl')
+DIRECTIONS_FILE = Path('.lemvo-directions.json')
+PIVOT_PREFETCH_CACHE = Path('.lemvo-pivot-prefetch-cache.json')
 ACTIVE_BLUEPRINT = Path('.lemvo-active-blueprint.json')
 COMMITMENT_STATE = Path('.lemvo-commitment-state.json')
 COMMITMENT_LOCK = Path('.lemvo-commitment.lock')
@@ -2305,7 +2307,32 @@ def _score_row_for_target(rec, target_texts, cur_branch, bound_low, ent_anchors,
     return max(sc, 1 if not ent_anchors else sc)
 
 
-def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, total_new_count=None, direction='maximize', noise_band=None):
+def _parse_comparison_arms(target_texts):
+    blob = ' '.join(str(x or '') for x in (target_texts or ()) if x)
+    if not blob:
+        return None, None
+    stop_w = set(('does', 'whether', 'is', 'are', 'can', 'will', 'the', 'a', 'an', 'our', 'new', 'baseline', 'mechanism', 'method', 'model', 'variant', 'approach', 'candidate', 'system'))
+    m = re.search(
+        r'(?:does|whether|is)\s+(?:mechanism|method|model|variant|approach|candidate|system)?\s*([A-Za-z0-9_.-]{1,24})\s+'
+        r'(?:outperform|beat|exceed|improve\s+over|better\s+than)\s+'
+        r'(?:baseline|mechanism|method|model|variant|approach|candidate|system)?\s*([A-Za-z0-9_.-]{1,24})\b',
+        blob, re.I,
+    )
+    if not m:
+        m = re.search(
+            r'\b([A-Za-z0-9_.-]{1,24})\s+(?:vs\.?|versus|outperforms?|beats?|exceeds?|better\s+than)\s+'
+            r'(?:baseline\s+|mechanism\s+|method\s+)?([A-Za-z0-9_.-]{1,24})\b',
+            blob, re.I,
+        )
+    if not m:
+        return None, None
+    s_arm, c_arm = m.group(1).strip().lower(), m.group(2).strip().lower()
+    if s_arm in stop_w or c_arm in stop_w or s_arm == c_arm:
+        return None, None
+    return s_arm, c_arm
+
+
+def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, total_new_count=None, direction='maximize', noise_band=None, all_exps=None, target_texts=None, target_splits=None):
     """Order-invariant numeric-first outcome adjudication across attributed rows."""
     row_verdicts = []
     neg_toks = (
@@ -2313,6 +2340,8 @@ def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, t
         'inconclusive', 'null', 'underperform', 'inferior', 'regress', 'no improvement',
     )
     pos_toks = ('keep', 'win', 'pass', 'breakthrough', 'positive', 'improv', 'accept', 'better', 'outperform')
+    subj_arm, comp_arm = _parse_comparison_arms(target_texts)
+    is_comp_q = _is_comparative_question(target_texts)
     for rec in (attr_rows or ()):
         if not isinstance(rec, dict):
             continue
@@ -2328,6 +2357,71 @@ def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, t
         d_val = _to_float_or_none(rec.get('delta'))
         if d_val is None and m_val is not None and b_val is not None:
             d_val = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
+        if d_val is None and m_val is not None and b_val is None and all_exps and is_comp_q:
+            rec_eid = str(rec.get('exp_id') or rec.get('run_id') or rec.get('name') or '').strip().lower()
+            rec_mname = str(rec.get('metric_name') or '').strip().lower()
+            rec_fam = str(rec.get('family_id') or rec.get('branch') or '').strip().lower()
+            rec_ent, rec_sp_raw = _extract_target_anchors(
+                rec.get('exp_id'), rec.get('run_id'), rec.get('name'),
+                rec_fam, rec.get('split'), rec.get('eval_contract'),
+                rec.get('detail'), rec.get('summary'),
+            )
+            rec_splits = _extract_row_splits(rec, rec_sp_raw)
+            rec_is_base = bool(
+                (comp_arm and comp_arm in rec_ent and (not subj_arm or subj_arm not in rec_ent))
+                or (not subj_arm and ('baseline' in rec_eid or str(rec.get('tier') or '').upper() == 'T0'))
+            )
+            best_other = None
+            best_score = -1
+            for other in all_exps:
+                if other is rec or not _row_is_valid_completed(other):
+                    continue
+                other_eid = str(other.get('exp_id') or other.get('run_id') or other.get('name') or '').strip().lower()
+                if rec_eid and other_eid and rec_eid == other_eid:
+                    continue
+                other_val = _to_float_or_none(other.get('metric'))
+                if other_val is None:
+                    continue
+                other_mname = str(other.get('metric_name') or '').strip().lower()
+                if rec_mname and other_mname and rec_mname != other_mname:
+                    continue
+                other_fam = str(other.get('family_id') or other.get('branch') or '').strip().lower()
+                other_ent, o_sp_raw = _extract_target_anchors(
+                    other.get('exp_id'), other.get('run_id'), other.get('name'),
+                    other_fam, other.get('split'), other.get('eval_contract'),
+                    other.get('detail'), other.get('summary'),
+                )
+                other_splits = _extract_row_splits(other, o_sp_raw)
+                if _splits_contradict(target_splits, other_splits) or _splits_contradict(rec_splits, other_splits):
+                    continue
+                other_is_base = bool(
+                    (comp_arm and comp_arm in other_ent and (not subj_arm or subj_arm not in other_ent))
+                    or (not subj_arm and ('baseline' in other_eid or str(other.get('tier') or '').upper() == 'T0'))
+                )
+                arm_pair_match = False
+                if subj_arm and comp_arm:
+                    if (subj_arm in rec_ent and comp_arm in other_ent and subj_arm not in other_ent) or (
+                        comp_arm in rec_ent and subj_arm in other_ent and comp_arm not in other_ent
+                    ):
+                        arm_pair_match = True
+                elif rec_is_base != other_is_base:
+                    arm_pair_match = True
+                if not arm_pair_match:
+                    continue
+                sc_o = 10
+                if rec_fam and other_fam and rec_fam == other_fam:
+                    sc_o += 4
+                if rec_splits and other_splits and (rec_splits & other_splits):
+                    sc_o += 3
+                sc_o += len(rec_ent & other_ent)
+                if sc_o > best_score:
+                    best_score = sc_o
+                    best_other = other_val
+            if best_other is not None:
+                if rec_is_base:
+                    d_val = (m_val - best_other) if r_dir == 'minimize' else (best_other - m_val)
+                else:
+                    d_val = (best_other - m_val) if r_dir == 'minimize' else (m_val - best_other)
         if d_val is not None:
             if d_val <= 0.0:
                 row_verdicts.append('negative_or_inconclusive')
@@ -2657,6 +2751,33 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
     eng_p = src / '.lemvo-engine'
     if eng_p.is_file():
         shutil.copy2(str(eng_p), str(dst / '.lemvo-engine'))
+    dir_p = src / DIRECTIONS_FILE.name
+    dir_doc = None
+    if dir_p.is_file():
+        dir_doc = load(dir_p, None)
+        if isinstance(dir_doc, dict):
+            dir_doc = dict(dir_doc)
+            act_id_fork = str(dir_doc.get('active_direction_id') or '').strip()
+            new_dirs = []
+            for d_item in (dir_doc.get('directions') or ()):
+                if not isinstance(d_item, dict):
+                    continue
+                d_copy = dict(d_item)
+                d_copy['parent_exp_count_at_activation'] = int(d_copy.get('exp_count_at_activation') or 0)
+                if d_copy.get('exp_count_at_deactivation') is not None:
+                    d_copy['parent_exp_count_at_deactivation'] = d_copy.get('exp_count_at_deactivation')
+                d_st = str(d_copy.get('status') or 'queued').strip().lower()
+                if str(d_copy.get('id') or '').strip() == act_id_fork or d_st in ('probing', 'active', 'queued'):
+                    d_copy['exp_count_at_activation'] = 0
+                    d_copy['exp_count_at_deactivation'] = None
+                else:
+                    d_copy['exp_count_at_activation'] = 0
+                    d_copy['exp_count_at_deactivation'] = 0
+                new_dirs.append(d_copy)
+            dir_doc['directions'] = new_dirs
+            atomic(dst / DIRECTIONS_FILE.name, dir_doc)
+        else:
+            dir_doc = None
 
     handoff_lines = [
         '# Clean Research Branch Handoff',
@@ -2699,6 +2820,18 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
     handoff_lines.extend(['', '## Measured Observations (Unadjudicated / No Comparator Verdict) (%d; measured only, effect not yet judged without comparator)' % len(unadjudicated)])
     for r in unadjudicated[-12:]:
         handoff_lines.append('- `%s` (%s): outcome=%s metric=%s (measured; effect not yet adjudicated without matched comparator)' % (r['exp_id'], r['condition'], r['outcome'] or 'measured', r['metric']))
+    if isinstance(dir_doc, dict) and isinstance(dir_doc.get('directions'), list) and dir_doc['directions']:
+        handoff_lines.extend(['', '## Research Directions Frontier (active=%s)' % (dir_doc.get('active_direction_id') or 'none')])
+        for d in dir_doc['directions']:
+            if not isinstance(d, dict):
+                continue
+            ls = '; '.join(str(x) for x in (d.get('lessons') or [])[-2:])
+            handoff_lines.append('- [P%s | %s] `%s`: %s%s%s' % (
+                d.get('priority', '?'), d.get('status', '?'), d.get('id', '?'),
+                d.get('title', ''),
+                (' | entry_probe=' + str(d.get('entry_probe'))[:120]) if d.get('entry_probe') else '',
+                (' | lessons=' + ls[:160]) if ls else '',
+            ))
     handoff_lines.append('')
     atomic(dst / 'BRANCH_HANDOFF.md', '\n'.join(handoff_lines))
 
@@ -2714,6 +2847,7 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         'branch_question': q_str,
         'budget_inherited': b,
         'verified_constraints_count': len(verified_constraints),
+        'direction_frontier_inherited': bool(dir_doc is not None),
         'reusable_baselines': baselines[-8:],
         'conditioned_positives': positives[-10:],
         'conditioned_negatives': negatives[-12:],
@@ -2978,6 +3112,11 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             or (turns_no_sci >= impl_thr)
         )
     )
+    dir_pivot_due = bool(
+        not has_live_job
+        and isinstance(strategy, dict)
+        and strategy.get('direction_pivot_escalation_armed') is True
+    )
 
     triggers = []
     if non_compliant:
@@ -2988,6 +3127,8 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         triggers.append('severe_eta_deviation')
     if unanswered_commitment_due:
         triggers.append('unanswered_commitment_review')
+    if dir_pivot_due:
+        triggers.append('direction_pivot_review')
     if periodic_due and not triggers:
         triggers.append('periodic_safety_check')
     if not triggers:
@@ -3011,12 +3152,17 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         str((oqc or {}).get('question') or (commitment or {}).get('active_question') or '')
         + '|' + str((oqc or {}).get('expected_evidence') or ''),
     )
+    act_dir_obj = ((strategy or {}).get('direction_frontier') or {}).get('active_direction') or {}
+    dir_pivot_fp = (
+        '%s:%s:%d' % (act_dir_obj.get('id', ''), act_dir_obj.get('status', ''), int(act_dir_obj.get('completed_runs') or 0))
+    ) if dir_pivot_due else ''
     ev_src = {
         'triggers': triggers,
         'blocker_fp': blk_fp,
         'eta_keys': eta_keys,
         'evidence_digest': ev_dig,
         'open_question_fp': oqc_key if unanswered_commitment_due else '',
+        'direction_pivot_fp': dir_pivot_fp,
         'engineering_window': cont_until if unanswered_commitment_due else 0,
         'non_compliant_dir_id': active_dir.get('decision_id') if non_compliant else '',
         'periodic_bucket': (work_total // period_n) if (periodic_due and triggers == ['periodic_safety_check']) else 0,
@@ -3031,6 +3177,7 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             (isinstance(active_dir, dict) and active_dir.get('compliance_status') == 'pending')
             or (cached_entry.get('applied_state_version') == base_sv)
             or (unanswered_commitment_due and not non_compliant and not rep_armed)
+            or (dir_pivot_due and not non_compliant and not rep_armed)
             or (eta_receipts and not non_compliant and not rep_armed)
         )
     )
@@ -3089,6 +3236,8 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             'pending_receipts': pending_receipts,
             'charter_excerpt': charter_excerpt,
         }
+        if isinstance(strategy, dict) and ((strategy.get('direction_frontier') or {}).get('exists')):
+            packet['direction_frontier'] = strategy.get('direction_frontier')
         atomic(td / 'supervisor-packet.json', packet)
         prompt_txt = (
             'You are the Event-Driven Research Supervisor. You have clean context (no conversational drift).\n'
@@ -3099,8 +3248,9 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             '3. If the open decision-bearing comparison or commitment remains unanswered past due turns while recent turns only audited/prepped without running it: choose REASSIGN_ACTION to dispatch the comparison directly (a negative empirical outcome also fulfills the commitment) or unblock its concrete dependency.\n'
             '4. If a genuine multi-file implementation prerequisite is actively progressing toward the comparison, choose CONTINUE_ENGINEERING with next_check_after_turns (e.g. 4) and expected_deliverable.\n'
             '5. If the blocker is agent_proposed/inferred during exploration, choose REVISE_AGENT_CONSTRAINT or REASSIGN_ACTION with an immediately executable next step.\n'
-            '6. If this branch reached a dead end in its problem formulation within the original charter and needs a fresh clean session/directory preserving the charter, spent budget, baselines, conditioned results, and unadjudicated measurements while keeping old jobs in the parent workspace, choose FORK_CLEAN_BRANCH.\n'
-            '7. Reply STRICT JSON ONLY:\n'
+            '6. If trigger includes direction_pivot_review, the active direction is exhausted or past 2x probe/saturation budget while queued backup directions exist in direction_frontier: choose REASSIGN_ACTION to run `research-strategy.py direction-pivot` to the best remaining direction (re-ranked using observed lessons) and execute its entry_probe, OR choose FORK_CLEAN_BRANCH for a fresh clean workspace.\n'
+            '7. If this branch reached a dead end in its problem formulation within the original charter and needs a fresh clean session/directory preserving the charter, spent budget, baselines, conditioned results, and unadjudicated measurements while keeping old jobs in the parent workspace, choose FORK_CLEAN_BRANCH.\n'
+            '8. Reply STRICT JSON ONLY:\n'
             '{"action":"CONTINUE_WAIT|CONTINUE_ENGINEERING|REASSIGN_ACTION|REVISE_AGENT_CONSTRAINT|REQUEST_AUTHORIZATION|FORK_CLEAN_BRANCH",'
             '"target_constraint_id":"...","next_action":"<single concrete executable step>","expected_deliverable":"...",'
             '"next_check_after_turns":4,"wake_on":"...","authorization_gap":"...","branch_name":"...","rationale":"..."}\n\n'
@@ -3412,6 +3562,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         or bool(strategy.get('prediction_groups'))
         or (strategy.get('portfolio') or {}).get('slots')
         or strategy.get('latest_failure_taxonomy')
+        or bool((strategy.get('direction_frontier') or {}).get('exists'))
     ))
     jobs = jobs_context()
     pending_receipts = pending_receipts_context()
@@ -3730,14 +3881,100 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                         matched_dorm,
                         str(objective)[:450],
                     )
+    dir_frontier = (strategy or {}).get('direction_frontier') if isinstance(strategy, dict) else {}
+    has_directions = bool(isinstance(dir_frontier, dict) and dir_frontier.get('exists'))
+    completed_exps_cnt = int((strategy or {}).get('completed_experiments') or 0)
+    cur_kind_low = str(kind or '').lower()
+    bootstrap_scout_suggested = bool(
+        not has_directions
+        and completed_exps_cnt == 0
+        and not fixed_protocol_task
+        and not active_job_running
+        and not has_pending_receipts
+        and not ideation_checkpoint_triggered
+        and (cur_kind_low in ('bootstrap', 'research', 'exploration', 'explore', 'discovery', 'scouting', 'literature', 'ideation', 'idea', 'brainstorm')
+             or str(origin or '').endswith('(read source to resolve task)'))
+    )
+    direction_pivot_suggested = bool(
+        isinstance(strategy, dict)
+        and strategy.get('direction_pivot_suggested') is True
+        and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
+        and not fixed_protocol_task
+        and not active_job_running
+        and not ideation_checkpoint_triggered
+    )
+    pivot_prefetched_lit = None
+    if direction_pivot_suggested:
+        pivot_cards = []
+        act_d = (dir_frontier or {}).get('active_direction') if isinstance(dir_frontier, dict) else None
+        if isinstance(act_d, dict) and act_d:
+            lessons_txt = '; '.join(str(x) for x in (act_d.get('lessons') or [])[-2:])
+            stmt_parts = [
+                str(act_d.get('title') or act_d.get('id') or '').strip(),
+                str(act_d.get('core_hypothesis') or '').strip(),
+                lessons_txt,
+                str(act_d.get('exit_criteria') or '').strip(),
+            ]
+            stmt_s = ' | '.join(x for x in stmt_parts if x)[:180]
+            if stmt_s:
+                pivot_cards.append({
+                    'card_id': 'dir_pivot_' + str(act_d.get('id') or 'active'),
+                    'kind': 'ANOMALY_PROBLEM',
+                    'statement': stmt_s,
+                })
+        if smod is not None and hasattr(smod, 'distill_empirical_cards'):
+            try:
+                pivot_cards.extend(smod.distill_empirical_cards(Path('.'), snapshot=strategy) or [])
+            except Exception:
+                pass
+        if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
+            pivot_prefetched_lit = {'local_notes': [], 'queries': [], 'entries': [], 'paper_cards': [], 'errors': [], 'disabled': True}
+        else:
+            pref_key = hashlib.sha256(json.dumps({
+                'base_url': str(os.environ.get('INSIGHTPRO_API_BASE_URL') or '').strip(),
+                'dir': (act_d or {}).get('id') if isinstance(act_d, dict) else '',
+                'runs': int((act_d or {}).get('completed_runs') or 0) if isinstance(act_d, dict) else 0,
+                'cards': [str(c.get('statement') or '')[:120] for c in pivot_cards[:3] if isinstance(c, dict)],
+            }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
+            try:
+                backoff_sec = max(10, int(os.environ.get('LEMVO_PIVOT_PREFETCH_BACKOFF_SEC') or 300))
+            except (ValueError, TypeError):
+                backoff_sec = 300
+            pcache = load(PIVOT_PREFETCH_CACHE, {})
+            if not isinstance(pcache, dict):
+                pcache = {}
+            cent = pcache.get(pref_key)
+            now_ep = time.time()
+            if (
+                isinstance(cent, dict)
+                and isinstance(cent.get('result'), dict)
+                and (now_ep - float(cent.get('ts') or 0.0)) < backoff_sec
+            ):
+                pivot_prefetched_lit = cent['result']
+            else:
+                pivot_prefetched_lit = _prefetch_ideation_literature(fields, strategy, pivot_cards, root=Path('.'))
+                if isinstance(pivot_prefetched_lit, dict):
+                    pcache[pref_key] = {'ts': round(now_ep, 3), 'result': pivot_prefetched_lit}
+                    if len(pcache) > 16:
+                        oldest = sorted(pcache.items(), key=lambda kv: float((kv[1] or {}).get('ts') or 0.0))[:-16]
+                        for ok_k, _ in oldest:
+                            pcache.pop(ok_k, None)
+                    atomic(PIVOT_PREFETCH_CACHE, pcache)
+        if (
+            isinstance(pivot_prefetched_lit, dict)
+            and (pivot_prefetched_lit.get('entries') or pivot_prefetched_lit.get('paper_cards') or pivot_prefetched_lit.get('errors'))
+        ):
+            atomic(td / 'pivot-prefetched-literature.json', pivot_prefetched_lit)
     if ideation_checkpoint_triggered:
         candidate_files = ['CHARTER.md', '.lemvo-cards.jsonl', '.lemvo-active-blueprint.json']
+        if Path(DIRECTIONS_FILE).is_file():
+            candidate_files.append(DIRECTIONS_FILE.name)
         if ideation_mode == 'paper_matrix' and Path('paper/EVIDENCE_MATRIX.md').is_file():
             candidate_files.append('paper/EVIDENCE_MATRIX.md')
     else:
         candidate_files = ['CHARTER.md', 'research-state.yaml', 'STATE.md', 'findings.md',
                            'research-log.md', 'prompt.txt']
-        for extra_name in ('BRANCH_HANDOFF.md', 'current_protocol.md', '.lemvo-portfolio.json', '.lemvo-active-blueprint.json', 'logs/experiments.jsonl', 'results.tsv'):
+        for extra_name in ('BRANCH_HANDOFF.md', 'current_protocol.md', '.lemvo-portfolio.json', '.lemvo-directions.json', '.lemvo-active-blueprint.json', 'logs/experiments.jsonl', 'results.tsv'):
             if extra_name not in candidate_files and Path(extra_name).is_file():
                 candidate_files.append(extra_name)
     lit_dir = Path('literature')
@@ -3881,6 +4118,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'paper_matrix_triggered': paper_matrix_triggered,
             'ideation_harvest_gate': ideation_harvest_gate,
             'idea_decision_path': str(td / 'idea-decision.json'),
+            'direction_pivot_suggested': direction_pivot_suggested,
+            'active_direction_id': (dir_frontier or {}).get('active_direction_id') if isinstance(dir_frontier, dict) else None,
         }
         if isinstance(mv_work, dict):
             strategy_summary['marginal_value'] = mv_work
@@ -3933,6 +4172,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'pi_arbiter_reused_cached': bool(isinstance(pi_verdict, dict) and pi_verdict.get('reused_cached')),
             'pi_arbiter_decision': pi_verdict.get('decision') if isinstance(pi_verdict, dict) else None,
             'literature_inspiration_surfaced': literature_trigger,
+            'bootstrap_scout_suggested': bootstrap_scout_suggested,
+            'direction_pivot_suggested': direction_pivot_suggested,
+            'direction_pivot_prefetch_count': len((pivot_prefetched_lit or {}).get('paper_cards') or []) + len((pivot_prefetched_lit or {}).get('entries') or []),
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
@@ -4375,7 +4617,102 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 )
             )
         parts.append(smod.render_ledger_text(strategy))
-    if literature_trigger:
+    if bootstrap_scout_suggested:
+        base_dir = Path(__file__).resolve().parent
+        ip_tool = base_dir / 'insightpro-client.py'
+        paper_tool = base_dir / 'paper-search.py'
+        strat_tool = base_dir / 'research-strategy.py'
+        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+        tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
+        strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
+        parts.append(
+            'OPEN-EXPLORATION SCOUTING WORKFLOW (Paper x InsightPro -> Candidate Frontier -> Probe-First):\n'
+            '- Skip this scouting step ONLY if this is a locked baseline replication, fixed confirmation, or concrete engineering delegation.\n'
+            '- Otherwise, scout recent papers + InsightPro pitfall/mechanism cards BEFORE committing to one full pipeline:\n'
+            '  1. Joint scout: `%s scout "<topic or bottleneck>" --papers 6 --collisions 6 --save literature/scout-initial.md`\n'
+            '  2. Read full method sections of key hits: `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
+            '  3. Persist 3-5 orthogonal candidate directions to `.lemvo-directions.json` (each with a cheap `entry_probe` & `exit_criteria`; set highest-value direction `probing`):\n'
+            '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
+            '  4. Start with the top direction\'s cheap `entry_probe` (or falsifiable diagnostic) before scaling up full hill-climbing.'
+            % (ip_cmd, tool_cmd, strat_cmd)
+        )
+    if direction_pivot_suggested:
+        base_dir = Path(__file__).resolve().parent
+        ip_tool = base_dir / 'insightpro-client.py'
+        strat_tool = base_dir / 'research-strategy.py'
+        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+        strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
+        df_doc = (strategy or {}).get('direction_frontier') or {}
+        act_d = df_doc.get('active_direction') or {}
+        qd = df_doc.get('queued_directions') or []
+        pd_list = df_doc.get('parked_directions') or []
+        exd = df_doc.get('exhausted_directions') or []
+        piv_lines = [
+            'DIRECTION FRONTIER & PIVOT CHECK (advisory; no turn hijack — %s):' % (
+                ', '.join((strategy or {}).get('direction_pivot_reasons') or []) or 'review active direction'
+            ),
+        ]
+        if act_d:
+            piv_lines.append(
+                '- Active direction: `%s` (%s | runs=%d/%d | exit=%s | lessons=%s)' % (
+                    act_d.get('id'), act_d.get('status'),
+                    int(act_d.get('completed_runs') or 0), int(act_d.get('probe_budget') or 3),
+                    act_d.get('exit_criteria') or '(unspecified)',
+                    '; '.join((act_d.get('lessons') or [])[-2:]) or 'none recorded',
+                )
+            )
+        if qd or pd_list:
+            piv_lines.append('- Remaining candidate directions (re-rank using observed lessons before pivoting):')
+            for cand_d in (qd + pd_list)[:5]:
+                piv_lines.append(
+                    '  * [P%s | %s] `%s`: %s | entry_probe=%s' % (
+                        cand_d.get('priority', '?'), cand_d.get('status', '?'),
+                        cand_d.get('id', '?'), cand_d.get('title', ''),
+                        cand_d.get('entry_probe') or '(define cheap probe)',
+                    )
+                )
+        if exd:
+            ex_summaries = []
+            for ex_d in exd[-3:]:
+                ex_l = (ex_d.get('lessons') or [''])[-1]
+                ex_summaries.append('%s(%s)' % (ex_d.get('id'), ex_l[:100] if ex_l else 'exhausted'))
+            piv_lines.append('- Exhausted directions & scoped lessons: ' + '; '.join(ex_summaries))
+        has_ip_hits = bool(isinstance(pivot_prefetched_lit, dict) and (pivot_prefetched_lit.get('paper_cards') or pivot_prefetched_lit.get('entries')))
+        ip_errors = (pivot_prefetched_lit.get('errors') or []) if isinstance(pivot_prefetched_lit, dict) else []
+        ip_disabled = bool(isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('disabled')) or os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1'
+        if has_ip_hits:
+            piv_lines.append(
+                '- PREFETCHED INSIGHTPRO COLLISIONS (grounded in current bottleneck):\n'
+                + json.dumps({
+                    'queries': pivot_prefetched_lit.get('queries') or [],
+                    'paper_cards': (pivot_prefetched_lit.get('paper_cards') or [])[:3],
+                    'entries': (pivot_prefetched_lit.get('entries') or [])[:3],
+                }, ensure_ascii=False, indent=2)[:2800]
+            )
+            ip_flag_hint = ' --insightpro-status checked_hits --insightpro-checked'
+        elif ip_errors:
+            err_msg = '; '.join(str(e)[:160] for e in ip_errors[:2])
+            piv_lines.append(
+                '- INSIGHTPRO PREFETCH UNAVAILABLE (proceeding offline; do NOT block): %s' % err_msg
+            )
+            ip_flag_hint = ' --insightpro-status unavailable'
+        elif not ip_disabled and isinstance(pivot_prefetched_lit, dict):
+            ip_flag_hint = ' --insightpro-status checked_empty --insightpro-checked'
+        else:
+            ip_flag_hint = ' --insightpro-status not_checked'
+        next_d = df_doc.get('next_queued_direction') or {}
+        next_id_hint = next_d.get('id') or '<next_dir_id>'
+        from_id_hint = act_d.get('id') or '<cur_dir_id>'
+        piv_lines.extend([
+            '- Choose the highest-EV scientific move:',
+            '  A) Patch the active direction ONLY if a concrete mechanism (e.g. from InsightPro above) directly resolves the observed bottleneck;',
+            '  B) Backtrack & pivot to a remaining candidate direction (upgrading its plan with observed lessons) via:',
+            '     `%s direction-pivot --root . --from %s --to %s --from-status exhausted --to-status probing --reason "<why pivoted>" --lesson "<scoped failure/mechanism>"%s`' % (strat_cmd, from_id_hint, next_id_hint, ip_flag_hint),
+            '     (or run `lemvo-run.sh fork-branch . --name %s` when switching requires a clean code/env directory), then execute its cheap `entry_probe`;' % next_id_hint,
+            '  C) If all remaining directions are blocked by the same flaw, re-scout fresh angles via `%s scout "<new angle>" --save literature/scout-rescout.md`.' % ip_cmd,
+        ])
+        parts.append('\n'.join(piv_lines))
+    if literature_trigger and not bootstrap_scout_suggested and not direction_pivot_suggested:
         paper_tool = Path(__file__).resolve().with_name('paper-search.py')
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         ip_tool = Path(__file__).resolve().with_name('insightpro-client.py')
@@ -5123,15 +5460,20 @@ def _update_commitment_state(td, plan, result, runtime, smod):
                     pol_noise = _to_float_or_none(pol_d.get('noise_band'))
                 except Exception:
                     pass
+            adj_targets = list(target_texts)
+            if branch_question and branch_question not in adj_targets:
+                adj_targets.append(branch_question)
             if top_rows:
                 ans_outcome = _adjudicate_attributed_outcome(
                     top_rows, sum_txt=sum_txt, target_anchors=ent_anchors,
                     total_new_count=len(new_completed_exps), direction=pol_dir, noise_band=pol_noise,
+                    all_exps=completed_exps, target_texts=adj_targets, target_splits=target_splits,
                 )
             elif new_completed_exps or new_outcome_evidence:
                 ans_outcome = _adjudicate_attributed_outcome(
                     [], sum_txt=sum_txt, target_anchors=ent_anchors,
                     total_new_count=len(new_completed_exps), direction=pol_dir, noise_band=pol_noise,
+                    all_exps=completed_exps, target_texts=adj_targets, target_splits=target_splits,
                 )
             else:
                 ans_outcome = 'observed'

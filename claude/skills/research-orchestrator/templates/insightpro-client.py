@@ -9,6 +9,7 @@ snapshots to `.lemvo-evidence/` for deterministic verification by `idea-gate.py`
 import argparse
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,28 @@ CONSTRUCTIVE_FOOTER = (
     'Constructive use only: borrow reusable mechanisms and map concrete delta_vs_neighbor; '
     'avoid known prior_attempts pitfalls without imposing a post-breakthrough novelty veto.'
 )
+_PS_MOD_CACHE = {}
+
+
+def _load_paper_search_module():
+    if _lc is not None and hasattr(_lc, 'load_sibling'):
+        try:
+            return _lc.load_sibling(__file__, 'paper-search.py', _PS_MOD_CACHE)
+        except OSError:
+            return None
+    ps_path = Path(__file__).resolve().with_name('paper-search.py')
+    key = str(ps_path)
+    if key in _PS_MOD_CACHE:
+        return _PS_MOD_CACHE[key]
+    if not ps_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('_lemvo_paper_search', key)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _PS_MOD_CACHE[key] = mod
+    return mod
 
 
 class InsightProError(RuntimeError):
@@ -253,6 +276,16 @@ def _http_request(method, url, payload_bytes=None, timeout=DEFAULT_TIMEOUT, retr
                 break
         time.sleep(min(2.0, 0.25 * (2 ** attempt)))
     raise InsightProError(last_err or 'Unknown request failure', )
+
+
+_OUTAGE_ERROR_RE = re.compile(
+    r'HTTP\s+(?:5\d\d|429|401|403)\b|URLError|timed?\s*out|Connection|refused|reset|EOF|Name or service|gaierror',
+    re.I,
+)
+
+
+def _is_service_outage_error(exc):
+    return bool(_OUTAGE_ERROR_RE.search(str(exc or '')))
 
 
 class InsightProClient(object):
@@ -481,6 +514,132 @@ class InsightProClient(object):
             raise InsightProError('At least one numeric paper_id is required')
         return self.request('/api/v1/papers/batch', body={'ids': clean_ids[:50]}, cmd='papers_batch')
 
+    def scout(self, query, exclude_domains=(), papers_limit=6, domains_limit=4,
+              collisions_limit=6, paper_backend='auto', enrich_papers=3):
+        q = ' '.join(str(query or '').split())
+        if not q:
+            raise InsightProError('Query must not be empty')
+        excl = set()
+        for item in (exclude_domains or ()):
+            for part in str(item).split(','):
+                s = part.strip().lower()
+                if s:
+                    excl.add(s)
+
+        recent_papers = []
+        paper_search_backend = None
+        enriched_paper_cards = []
+        domain_hits = []
+        collisions = []
+        collision_paper_cards = []
+        unindexed_arxiv_ids = []
+        errors = []
+        seen_pids = set()
+        seen_arxiv = set()
+
+        if paper_backend != 'none':
+            ps_mod = _load_paper_search_module()
+            if ps_mod is None or not hasattr(ps_mod, 'search_papers'):
+                errors.append('paper_search: sibling paper-search.py unavailable')
+            else:
+                try:
+                    ps_res = ps_mod.search_papers(
+                        q,
+                        limit=max(1, min(20, int(papers_limit))),
+                        backend=paper_backend,
+                    )
+                    recent_papers = ps_res.get('results') or []
+                    paper_search_backend = ps_res.get('backend')
+                except Exception as exc:
+                    errors.append('paper_search: %s' % exc)
+
+        enrich_n = max(0, int(enrich_papers))
+        for item in recent_papers[:enrich_n]:
+            if not isinstance(item, dict):
+                continue
+            pid_raw = str(item.get('paper_id') or '').strip()
+            if not pid_raw:
+                continue
+            try:
+                p_resp = self.paper(pid_raw)
+                p_data = p_resp.get('data') if isinstance(p_resp, dict) else None
+                if isinstance(p_data, dict):
+                    canon_pid = str(p_data.get('paper_id') or p_data.get('id') or '').strip()
+                    canon_ax = str(p_data.get('arxiv') or '').strip()
+                    if (canon_pid and canon_pid in seen_pids) or (canon_ax and canon_ax in seen_arxiv):
+                        continue
+                    enriched_paper_cards.append(p_data)
+                    if canon_pid:
+                        seen_pids.add(canon_pid)
+                    if canon_ax:
+                        seen_arxiv.add(canon_ax)
+            except InsightProError as exc:
+                if 'HTTP 404' in str(exc):
+                    unindexed_arxiv_ids.append(pid_raw)
+                    continue
+                errors.append('enrich(%s): %s' % (pid_raw, exc))
+                if _is_service_outage_error(exc):
+                    break
+                continue
+
+        try:
+            dom_resp = self.domains(q, limit=max(1, min(15, int(domains_limit))), evidence=2)
+            if isinstance(dom_resp, dict) and isinstance(dom_resp.get('data'), list):
+                domain_hits = dom_resp['data']
+        except Exception as exc:
+            errors.append('domains: %s' % exc)
+
+        try:
+            col_resp = self.collide(q, exclude_domains=excl, limit=max(1, min(20, int(collisions_limit))))
+            if isinstance(col_resp, dict) and col_resp.get('errors'):
+                for cerr in col_resp['errors']:
+                    errors.append('collide(%s)' % cerr)
+            if isinstance(col_resp, dict) and isinstance(col_resp.get('data'), list):
+                collisions = col_resp['data']
+            cand_pids = []
+            for row in collisions:
+                if not isinstance(row, dict):
+                    continue
+                for sp in (row.get('supporting_papers') or [])[:2]:
+                    sps = str(sp).strip()
+                    if sps.isdigit() and sps not in seen_pids and sps not in cand_pids:
+                        cand_pids.append(sps)
+            if cand_pids:
+                try:
+                    batch_resp = self.papers_batch(cand_pids[:4])
+                    b_data = batch_resp.get('data') if isinstance(batch_resp, dict) else None
+                    plist = b_data.get('papers') if isinstance(b_data, dict) else b_data
+                    for p in (plist or []):
+                        if not isinstance(p, dict):
+                            continue
+                        cpid = str(p.get('paper_id') or p.get('id') or '').strip()
+                        if cpid and cpid in seen_pids:
+                            continue
+                        collision_paper_cards.append(p)
+                        if cpid:
+                            seen_pids.add(cpid)
+                except Exception as exc:
+                    errors.append('papers_batch: %s' % exc)
+        except Exception as exc:
+            errors.append('collide: %s' % exc)
+
+        if not (recent_papers or enriched_paper_cards or domain_hits or collisions or collision_paper_cards):
+            raise InsightProError('; '.join(errors) or 'scout returned no results')
+
+        return {
+            'ok': True,
+            'query': q,
+            'excluded_domains': sorted(excl),
+            'paper_search_backend': paper_search_backend,
+            'recent_papers': recent_papers,
+            'enriched_paper_cards': enriched_paper_cards,
+            'domains': domain_hits,
+            'collisions': collisions,
+            'collision_paper_cards': collision_paper_cards,
+            'unindexed_arxiv_ids': unindexed_arxiv_ids,
+            'errors': errors,
+        }
+
 
 def _format_entry_short(row):
     techs = []
@@ -599,6 +758,87 @@ def _format_human(cmd, res):
                 lines.append('---')
         else:
             lines.append(json.dumps(res, ensure_ascii=False, indent=2))
+    elif cmd == 'scout' and isinstance(res, dict):
+        strat_tpl = Path(__file__).resolve().with_name('research-strategy.py')
+        rec_p = res.get('recent_papers') or []
+        enr_p = res.get('enriched_paper_cards') or []
+        doms = res.get('domains') or []
+        cols = res.get('collisions') or []
+        col_p = res.get('collision_paper_cards') or []
+        unidx = res.get('unindexed_arxiv_ids') or []
+        errs = res.get('errors') or []
+        lines.append('# Paper x InsightPro Scout: %s' % (res.get('query') or ''))
+        lines.append(
+            '- Counts: recent_papers=%d (backend=%s) | enriched_cards=%d | domains=%d | collisions=%d | collision_cards=%d' % (
+                len(rec_p), res.get('paper_search_backend') or 'none',
+                len(enr_p), len(doms), len(cols), len(col_p),
+            )
+        )
+        if unidx:
+            lines.append('- Unindexed recent preprints (HTTP 404 in InsightPro; read directly via paper-search.py): %s' % ', '.join(unidx))
+        if errs:
+            lines.append('- Degraded backend notes: %s' % '; '.join(str(e) for e in errs))
+        lines.extend(['', '## 1. Retrieved Papers (arXiv / alphaXiv; relevance-ranked)'])
+        if rec_p:
+            for idx, r in enumerate(rec_p, 1):
+                if not isinstance(r, dict):
+                    continue
+                lines.append('### %d. [%s] %s (%s)' % (idx, r.get('paper_id', '?'), r.get('title', 'Untitled'), r.get('date') or 'n/a'))
+                urls = ' | '.join(x for x in (r.get('alphaxiv_url'), r.get('arxiv_url')) if x)
+                if urls:
+                    lines.append('- URLs: %s' % urls)
+                if r.get('github_url'):
+                    lines.append('- Code: %s' % r['github_url'])
+                ab = str(r.get('abstract') or r.get('summary_snippet') or '').strip()
+                if ab:
+                    if len(ab) > 320:
+                        ab = ab[:317].rstrip() + '...'
+                    lines.append('- Abstract: %s' % ab)
+        else:
+            lines.append('(none)')
+        lines.extend(['', '## 2. InsightPro Cards for Found Papers'])
+        if enr_p:
+            for p in enr_p:
+                lines.append(_format_paper_card(p))
+                lines.append('---')
+        else:
+            lines.append('(none indexed or fetched)')
+        lines.extend(['', '## 3. Domain Problem & Insight Landscape'])
+        if doms:
+            for d in doms:
+                if not isinstance(d, dict):
+                    continue
+                cnt = d.get('counts') or {}
+                lines.append('* %s (%s): problems=%s insights=%s papers=%s' % (
+                    d.get('id'), d.get('name'), cnt.get('problems'), cnt.get('insights'), cnt.get('papers'),
+                ))
+                for m in (d.get('matches') or [])[:3]:
+                    if isinstance(m, dict):
+                        lines.append('    - [%s] %s' % (m.get('id'), m.get('statement')))
+        else:
+            lines.append('(none)')
+        local_dom_ids = set(
+            str(d.get('id') or '').strip().lower()
+            for d in doms if isinstance(d, dict) and d.get('id')
+        )
+        lines.extend(['', '## 4. Mechanism & Pitfall Collisions (Same-Domain & Cross-Domain)'])
+        if cols:
+            for item in cols:
+                unit_low = str(item.get('unit') or '').strip().lower() if isinstance(item, dict) else ''
+                dom_tag = '[same-domain]' if (unit_low and unit_low in local_dom_ids) else '[cross-domain]'
+                lines.append(dom_tag + ' ' + _format_entry_short(item))
+        if col_p:
+            lines.append('')
+            for p in col_p:
+                lines.append(_format_paper_card(p))
+                lines.append('---')
+        if not cols and not col_p:
+            lines.append('(none)')
+        lines.extend([
+            '',
+            'Next step: synthesize 3-5 orthogonal candidate directions (each with a cheap entry_probe and exit_criteria) via:',
+            '  python3 %s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --entry-probe "<probe>" --exit-criteria "<when to pivot>"' % strat_tpl,
+        ])
     else:
         lines.append(json.dumps(res, ensure_ascii=False, indent=2))
     lines.append('')
@@ -614,6 +854,7 @@ def main(argv=None):
     common.add_argument('--timeout', type=int, default=argparse.SUPPRESS, help='HTTP timeout seconds')
     common.add_argument('--no-cache', action='store_true', default=argparse.SUPPRESS, help='Disable local snapshot cache')
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Emit raw JSON output')
+    common.add_argument('--save', default=argparse.SUPPRESS, help='Optional file path to save output atomically')
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
     sub = parser.add_subparsers(dest='command')
@@ -660,6 +901,15 @@ def main(argv=None):
     p_paps = sub.add_parser('papers', parents=[common])
     p_paps.add_argument('paper_ids', nargs='+')
 
+    p_sct = sub.add_parser('scout', parents=[common], help='Joint paper search + InsightPro domain & cross-domain mechanism scout')
+    p_sct.add_argument('query')
+    p_sct.add_argument('--exclude-domain', action='append', default=[])
+    p_sct.add_argument('--papers', type=int, default=6)
+    p_sct.add_argument('--domains', type=int, default=4)
+    p_sct.add_argument('--collisions', type=int, default=6)
+    p_sct.add_argument('--enrich', type=int, default=3)
+    p_sct.add_argument('--paper-backend', choices=('auto', 'alphaxiv', 'arxiv', 'none'), default='auto')
+
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help()
@@ -702,6 +952,16 @@ def main(argv=None):
             res = client.paper(args.id_or_arxiv)
         elif args.command == 'papers':
             res = client.papers_batch(args.paper_ids)
+        elif args.command == 'scout':
+            res = client.scout(
+                args.query,
+                exclude_domains=args.exclude_domain,
+                papers_limit=args.papers,
+                domains_limit=args.domains,
+                collisions_limit=args.collisions,
+                paper_backend=args.paper_backend,
+                enrich_papers=args.enrich,
+            )
         else:
             parser.print_help()
             return 64
@@ -710,9 +970,18 @@ def main(argv=None):
         return 1
 
     if json_out:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        rendered = json.dumps(res, ensure_ascii=False, indent=2) + '\n'
     else:
-        print(_format_human(args.command, res))
+        rendered = _format_human(args.command, res) + '\n'
+
+    save_path = getattr(args, 'save', None)
+    if save_path:
+        _atomic_write(save_path, rendered)
+        if json_out:
+            print('SAVED=' + str(save_path), file=sys.stderr)
+        else:
+            print('SAVED=' + str(save_path))
+    sys.stdout.write(rendered)
     return 0
 
 

@@ -35,24 +35,25 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 | **裸库直接迭代** | 已有可迭代代码库，无需独立交付包 | `autoresearch` 就地建立最小运行契约直接推进 |
 | **SOTA 复现与实质超越** | 存在明确基准与可信 SOTA 实现 | 限时复现（量级对上 ±5% 即可，失败两次改用官方 checkpoint）；后续鼓励基于失败分析做 `T2`/`T3` 机制改进而非仅堆参数 |
 
-**通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
+**通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`insightpro-client.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 双循环与自主科研决策架构（Lemvo v3.3）
+## 双循环与自主科研决策架构（Lemvo v3.4）
 
 ```
 BOOTSTRAP（轻量，一次）
   区分受托基线任务 vs 开放探索课题（详见 references/rq-gates.md）：
   - 受托/基线复现：紧凑 Scope & Eval Contract 核对 → 直接进基线与代码验证
-  - 开放探索：按需查阅文献与已有资产 → 确定首项可检验比较与评估口径（单路线无需强建双槽）
+  - 开放探索/寻向：先跑 insightpro-client.py scout（论文检索 + InsightPro 同域版图与跨域 collide 避坑/机制）→ 生成 3-5 个候选方向（含 entry_probe / success_signal / exit_criteria）写入 .lemvo-directions.json（direction-add）→ 选定最有价值方向置为 probing，优先执行低成本踩坑探针验证核心猜想
 
 INNER LOOP（快速、证据归属、防重）
-  前置检查：先核 RESEARCH STRATEGY LEDGER 与 check-dup（禁止重复 config_fingerprint）
-  选步执行：标注 family_id、model 与 eval_contract → 运行 → 按匹配对比口径测量
+  前置检查：先核 RESEARCH STRATEGY LEDGER、Direction Frontier（.lemvo-directions.json）与 check-dup（禁止重复 config_fingerprint）
+  选步执行：标注 direction_id / family_id、model 与 eval_contract → 先做轻量踩坑/对照验证，成功后再扩大实验规模 → 按匹配对比口径测量
   结果与笔记：每轮已结束训练/评测写入 logs/experiments.jsonl + results.tsv；有效负结果、机制定位与同质降本均计为科研推进；仅在研究判断改变时更新 findings.md / research-log.md（不设固定字数、问答或填卡仪式）
 
-OUTER DECISION & SUPERVISOR（默认 advisory 事实提示 + 事件驱动防空转 + 可选 gate）
-  派发：同一未决问题与同一批证据只作一次待执行裁决。默认由当前研究者看见新结果后当轮决策并继续/调整路线；计数、模型规模与里程碑矩阵仅作事实提示，不再强制打断研究、不跑默认三路锦标赛、不设 T3 强制配额或关键词/文献否决。仅当连续筹备/审计空转未回答原问题或阻塞重复出现时，唤醒事件驱动监督器介入。显式配置 macro_review_mode=gate / idea_checkpoint_mode=gate 时启用严格门控。
-  探索判断：围绕当前最决定结论的证据推进——证据清楚直接扩实验或成文，结果反常设对照区分解释，旧路线绕圈及时换动作。
+OUTER DECISION & SUPERVISOR（默认 advisory 事实提示 + 候选方向回溯 + 事件驱动防空转 + 可选 gate）
+  派发：同一未决问题与同一批证据只作一次待执行裁决。默认由当前研究者看见新结果后当轮决策并继续/调整路线；计数、模型规模与里程碑矩阵仅作事实提示，不跑默认三路锦标赛、不设 T3 强制配额或关键词/文献否决。
+  方向边界与回溯（Pivot）：当探测方向耗尽 probe_budget 或证伪瓶颈（DIRECTION FRONTIER & PIVOT CHECK）时，结合新实验教训与自动预取的 InsightPro 碰撞文献重排候选方向池，通过 research-strategy.py direction-pivot 记录教训并回溯切换到池内其他方向（或新增方向）验证，互不混淆各激活窗口的运行统计；超 2x 预算空转时唤醒事件驱动监督器 direction_pivot_review。显式配置 macro_review_mode=gate / idea_checkpoint_mode=gate 时启用严格门控。
+  探索判断：围绕当前最决定结论的证据推进——证据清楚直接扩实验或成文，结果反常设对照区分解释，旧方向证伪即携教训 pivot 至下一高价值方向。
 
 FINALIZE
   论文成熟（贡献主张与证据相称）→ paper-production → to_human/ 进展报告 → 归档
@@ -67,8 +68,9 @@ FINALIZE
 ├── research-state.yaml            # 中央状态（project / research_plan / prep / budget / experiments / strategy）
 ├── research-log.md                # 决策与 plan-change 时间线（判断变化时更新）
 ├── findings.md                    # 跨循环综合记忆（研究判断变化时更新）
-├── logs/experiments.jsonl         # 实验账本（含 family_id / intervention_tier / config / ci）
+├── logs/experiments.jsonl         # 实验账本（含 direction_id / family_id / intervention_tier / config / ci）
 ├── logs/failure-taxonomy.jsonl    # 错例根因分类账本
+├── .lemvo-directions.json         # 候选方向前沿池（probe_budget / 教训 / 重启条件 / 窗口隔离）
 ├── .lemvo-portfolio.json          # 可选：并行分支时使用 exploit / explore 双槽，单路线不强制
 ├── literature/  experiments/  src/  data/  to_human/  paper/
 ```

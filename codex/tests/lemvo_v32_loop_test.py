@@ -2123,7 +2123,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.3.1')
+        self.assertEqual(snap['strategy_version'], '3.4.0')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])
@@ -2524,6 +2524,715 @@ class LemvoV32LoopTests(unittest.TestCase):
         finally:
             os.chdir(prev_disp)
             shutil.rmtree(str(d_disp), ignore_errors=True)
+
+    def test_v34_scout_direction_frontier_probe_and_pivot_loop(self):
+        import http.server
+        import socketserver
+        import threading
+        import urllib.parse
+
+        insightpro = _load(TPL_DIR / 'insightpro-client.py', 'lemvo_v34_insightpro_mod')
+        requests_seen = []
+
+        class _V34MockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                requests_seen.append(('GET', parsed.path, qs))
+                if parsed.path == '/api/v1/domains/search':
+                    self._send(200, {'ok': True, 'data': [
+                        {'id': 'nlp-longctx', 'name': 'Long Context Attention', 'paper_count': 42},
+                    ]})
+                elif parsed.path in ('/api/v1/search/semantic', '/api/v1/search'):
+                    self._send(200, {'ok': True, 'data': [
+                        {
+                            'id': 'ent-1',
+                            'kind': 'mechanism',
+                            'unit': 'systems-kv',
+                            'statement': 'Sink retention via block-sparse gating',
+                            'mechanism': 'Retain initial attention sinks plus entropy-gated blocks',
+                            'scope': 'long-context-decoding',
+                            'supporting_papers': ['901'],
+                        },
+                    ]})
+                elif parsed.path == '/api/v1/entries/ent-1':
+                    self._send(200, {'ok': True, 'data': {
+                        'id': 'ent-1',
+                        'kind': 'mechanism',
+                        'unit': 'systems-kv',
+                        'statement': 'Sink retention via block-sparse gating',
+                        'supporting_papers': ['901'],
+                    }})
+                elif parsed.path == '/api/v1/papers/by-arxiv':
+                    ax_id = (qs.get('id') or [''])[0]
+                    if ax_id == '2612.99999':
+                        self._send(404, {'ok': False, 'error': 'not indexed yet'})
+                    else:
+                        self._send(200, {'ok': True, 'data': {
+                            'paper_id': 900,
+                            'arxiv': '2501.00001',
+                            'title': 'Indexed Anchor Paper',
+                            'thesis': 'Heavy hitters concentrate near boundaries',
+                            'problem': {
+                                'statement': 'Uniform KV eviction drops boundary sinks',
+                                'prior_attempts': [
+                                    {'approach': 'uniform eviction', 'why_insufficient': 'drops attention sinks'},
+                                ],
+                            },
+                        }})
+                else:
+                    self._send(404, {'ok': False, 'error': 'unknown route'})
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                clen = int(self.headers.get('Content-Length') or 0)
+                if clen > 0:
+                    self.rfile.read(clen)
+                requests_seen.append(('POST', parsed.path, {}))
+                if parsed.path == '/api/v1/papers/batch':
+                    self._send(200, {'ok': True, 'data': {'papers': [
+                        {
+                            'paper_id': 901,
+                            'arxiv': '2409.12345',
+                            'title': 'Block Sparse KV Systems',
+                            'thesis': 'Entropy gating preserves sink tokens',
+                            'problem': {
+                                'statement': 'Eviction drops initial sinks',
+                                'why_hard': 'heavy-tailed sink mass across layers',
+                            },
+                        },
+                    ]}})
+                else:
+                    self._send(404, {'ok': False, 'error': 'unknown post route'})
+
+        class _V34ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _V34ThreadingServer(('127.0.0.1', 0), _V34MockHandler)
+        port = srv.server_address[1]
+        base_url = 'http://127.0.0.1:%d' % port
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        class _FakePaperSearch(object):
+            @staticmethod
+            def search_papers(q, limit=6, backend='auto'):
+                return {
+                    'backend': 'arxiv-mock',
+                    'results': [
+                        {
+                            'paper_id': '2501.00001',
+                            'title': 'Indexed Anchor Paper',
+                            'abstract': 'Heavy hitters in KV cache.',
+                            'date': '2025-01-01',
+                            'arxiv_url': 'https://arxiv.org/abs/2501.00001',
+                        },
+                        {
+                            'paper_id': '2612.99999',
+                            'title': 'Brand New Unindexed Preprint',
+                            'abstract': 'Fresh preprint not yet in InsightPro.',
+                            'date': '2026-12-01',
+                            'arxiv_url': 'https://arxiv.org/abs/2612.99999',
+                        },
+                    ][:limit],
+                    'errors': [],
+                }
+
+        d_scout = Path(tempfile.mkdtemp(prefix='lemvo-v34-scout-'))
+        d_boot = Path(tempfile.mkdtemp(prefix='lemvo-v34-boot-'))
+        d_work = Path(tempfile.mkdtemp(prefix='lemvo-v34-work-'))
+        d_fork_dst = Path(tempfile.mkdtemp(prefix='lemvo-v34-fork-'))
+        prev_cwd = os.getcwd()
+        try:
+            with mock.patch.dict(os.environ, {
+                'NO_PROXY': '127.0.0.1,localhost',
+                'no_proxy': '127.0.0.1,localhost',
+                'INSIGHTPRO_API_BASE_URL': base_url,
+            }):
+                # 1) insightpro-client.py scout + 404 preprint handling + --save + .lemvo-evidence + offline fallback
+                save_md = d_scout / 'literature/scout-initial.md'
+                import io
+                from contextlib import redirect_stdout
+                buf = io.StringIO()
+                with mock.patch.object(insightpro, '_load_paper_search_module', return_value=_FakePaperSearch()):
+                    with redirect_stdout(buf):
+                        rc = insightpro.main([
+                            'scout', 'long context kv cache',
+                            '--root', str(d_scout),
+                            '--base-url', base_url,
+                            '--save', str(save_md),
+                            '--json',
+                        ])
+                self.assertEqual(rc, 0)
+                scout_out = json.loads(buf.getvalue())
+                self.assertTrue(scout_out['ok'])
+                self.assertIn('2612.99999', scout_out['unindexed_arxiv_ids'])
+                self.assertEqual([int(p['paper_id']) for p in scout_out['enriched_paper_cards']], [900])
+                self.assertEqual([int(p['paper_id']) for p in scout_out['collision_paper_cards']], [901])
+                self.assertTrue(save_md.is_file())
+                self.assertTrue((d_scout / '.lemvo-evidence/ledger.jsonl').is_file())
+                snaps = list((d_scout / '.lemvo-evidence/snapshots').glob('*.json'))
+                self.assertGreaterEqual(len(snaps), 4)
+
+                # Offline degradation: unreachable InsightPro keeps paper_search results cleanly
+                d_off = d_scout / 'offline'
+                d_off.mkdir()
+                with mock.patch.object(insightpro, '_load_paper_search_module', return_value=_FakePaperSearch()):
+                    off_client = insightpro.InsightProClient(
+                        base_url='http://127.0.0.1:1', root=str(d_off), timeout=1, retries=0, use_cache=False,
+                    )
+                    off_res = off_client.scout('long context kv cache')
+                self.assertTrue(off_res['ok'])
+                self.assertEqual(len(off_res['recent_papers']), 2)
+                self.assertTrue(any('domains:' in e or 'collide:' in e or 'enrich(' in e for e in off_res['errors']))
+
+                # 2) Bootstrap OPEN-EXPLORATION SCOUTING WORKFLOW (suppressed on confirmation)
+                os.chdir(str(d_boot))
+                (d_boot / 'turns').mkdir()
+                (d_boot / 'logs').mkdir()
+                (d_boot / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (d_boot / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+                (d_boot / '.autoloop-session-id').write_text('sid-b', encoding='utf-8')
+                (d_boot / 'input.md').write_text('Explore high-value directions for long-context KV eviction.\n', encoding='utf-8')
+                with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1'}):
+                    td_b1 = d_boot / 'turns/t_b1'
+                    plan_b1 = work.prepare(td_b1, Path('input.md'), td_b1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                p_b1 = (td_b1 / 'prompt.md').read_text(encoding='utf-8')
+                self.assertIn('OPEN-EXPLORATION SCOUTING WORKFLOW', p_b1)
+                self.assertTrue(plan_b1['bootstrap_scout_suggested'])
+                self.assertFalse(plan_b1['literature_inspiration_surfaced'])
+
+                (d_boot / 'research-state.yaml').write_text(
+                    'project:\n  objective: Replicate fixed T0 baseline\nresearch_plan:\n  stage: confirmation\n',
+                    encoding='utf-8',
+                )
+                with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1'}):
+                    td_b2 = d_boot / 'turns/t_b2'
+                    plan_b2 = work.prepare(td_b2, Path('input.md'), td_b2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                self.assertNotIn('OPEN-EXPLORATION SCOUTING WORKFLOW', (td_b2 / 'prompt.md').read_text(encoding='utf-8'))
+                self.assertFalse(plan_b2['bootstrap_scout_suggested'])
+
+                # 3) Probe-first Direction Frontier: T0 baselines excluded, positive probe keeps pivot off
+                os.chdir(str(d_work))
+                (d_work / 'turns').mkdir()
+                (d_work / 'logs').mkdir()
+                (d_work / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (d_work / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+                (d_work / '.autoloop-session-id').write_text('sid-w', encoding='utf-8')
+                (d_work / 'CHARTER.md').write_text('# Long Context KV Charter\nImprove long-context recall.\n', encoding='utf-8')
+                (d_work / 'research-state.yaml').write_text(
+                    'project:\n  objective: Improve long-context KV recall\nresearch_plan:\n  stage: exploration\n',
+                    encoding='utf-8',
+                )
+                (d_work / 'input.md').write_text('Continue probe validation.\n', encoding='utf-8')
+
+                strategy.upsert_direction(
+                    d_work, 'D1', title='Sink Entropy Gate', priority=1, status='probing',
+                    core_hypothesis='Gate retains high-entropy sink blocks',
+                    entry_probe='Run 4k needle probe with sink protection',
+                    success_signal='KEEP or +2% recall',
+                    exit_criteria='Stop after 3 negative probes',
+                    probe_budget=3, linked_families=['f_probe1'],
+                    source_refs=['arxiv:2501.00001'], topic='Long Context KV', set_active=True,
+                )
+                strategy.upsert_direction(
+                    d_work, 'D2', title='Layerwise Budget Realloc', priority=2, status='queued',
+                    entry_probe='Measure token entropy skew across layers',
+                    exit_criteria='No layer variance improvement in 3 probes',
+                    probe_budget=3,
+                )
+                strategy.upsert_direction(
+                    d_work, 'D3', title='Cross-Head Low-Rank Merge', priority=3, status='queued',
+                    entry_probe='Singular value decay check on KV states',
+                    probe_budget=3,
+                )
+                exp_rows = [
+                    {'exp_id': 't0_baseline_%d' % i, 'family_id': 't0_base', 'tier': 'T0', 'status': 'completed', 'split': 'dev', 'metric': 0.65, 'outcome': 'baseline'}
+                    for i in range(3)
+                ]
+                exp_rows.append({
+                    'exp_id': 'd1_probe_0', 'direction_id': 'D1', 'family_id': 'f_probe1', 'tier': 'T2',
+                    'status': 'completed', 'split': 'dev', 'metric': 0.72, 'outcome': 'KEEP probe_validated',
+                })
+                (d_work / 'logs/experiments.jsonl').write_text(
+                    ''.join(json.dumps(r) + '\n' for r in exp_rows), encoding='utf-8',
+                )
+                snap3 = strategy.analyze(d_work)
+                act3 = snap3['direction_frontier']['active_direction']
+                self.assertEqual(act3['id'], 'D1')
+                self.assertEqual(act3['completed_runs'], 1)
+                self.assertEqual(act3['probe_positive_signals'], 1)
+                self.assertFalse(snap3['direction_pivot_suggested'])
+                with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1'}):
+                    td_w1 = d_work / 'turns/t_w1'
+                    plan_w1 = work.prepare(td_w1, Path('input.md'), td_w1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                self.assertFalse(plan_w1['direction_pivot_suggested'])
+                self.assertNotIn('DIRECTION FRONTIER & PIVOT CHECK', (td_w1 / 'prompt.md').read_text(encoding='utf-8'))
+
+                # 4) Probe budget exhaustion -> non-hijacking Pivot Brief + InsightPro prefetch
+                strategy.upsert_direction(
+                    d_work, 'D_fail', title='Uniform Token Pruning', priority=1, status='probing',
+                    core_hypothesis='Uniform dropout suffices without sink retention',
+                    entry_probe='Drop random 50% middle KV',
+                    exit_criteria='Pivot if 2 probes drop accuracy',
+                    probe_budget=2, linked_families=['fam_fail'], set_active=True,
+                )
+                for i in range(2):
+                    exp_rows.append({
+                        'exp_id': 'dfail_probe_%d' % i, 'direction_id': 'D_fail', 'family_id': 'fam_fail',
+                        'tier': 'T2', 'status': 'completed', 'split': 'dev',
+                        'metric': 0.50 - 0.01 * i, 'outcome': 'DISCARD no gain',
+                    })
+                (d_work / 'logs/experiments.jsonl').write_text(
+                    ''.join(json.dumps(r) + '\n' for r in exp_rows), encoding='utf-8',
+                )
+                snap4 = strategy.analyze(d_work)
+                self.assertTrue(snap4['direction_pivot_suggested'])
+                self.assertFalse(snap4['direction_pivot_escalation_armed'])
+                with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '0'}):
+                    td_w2 = d_work / 'turns/t_w2'
+                    plan_w2 = work.prepare(td_w2, Path('input.md'), td_w2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                p_w2 = (td_w2 / 'prompt.md').read_text(encoding='utf-8')
+                self.assertTrue(plan_w2['direction_pivot_suggested'])
+                self.assertIn('DIRECTION FRONTIER & PIVOT CHECK', p_w2)
+                self.assertIn('PREFETCHED INSIGHTPRO COLLISIONS', p_w2)
+                self.assertFalse((td_w2 / 'supervisor-verdict.json').is_file())
+                pref_path = td_w2 / 'pivot-prefetched-literature.json'
+                self.assertTrue(pref_path.is_file())
+                pref_doc = json.loads(pref_path.read_text(encoding='utf-8'))
+                self.assertTrue(pref_doc['entries'])
+                self.assertTrue(pref_doc['paper_cards'])
+
+                # 5) 2x over-budget -> Supervisor direction_pivot_review + dedup
+                for i in range(2, 5):
+                    exp_rows.append({
+                        'exp_id': 'dfail_probe_%d' % i, 'direction_id': 'D_fail', 'family_id': 'fam_fail',
+                        'tier': 'T2', 'status': 'completed', 'split': 'dev',
+                        'metric': 0.50 - 0.01 * i, 'outcome': 'DISCARD still failing',
+                    })
+                (d_work / 'logs/experiments.jsonl').write_text(
+                    ''.join(json.dumps(r) + '\n' for r in exp_rows), encoding='utf-8',
+                )
+                snap5 = strategy.analyze(d_work)
+                self.assertTrue(snap5['direction_pivot_escalation_armed'])
+                mock_verdict = json.dumps({
+                    'action': 'REASSIGN_ACTION',
+                    'target_constraint_id': '',
+                    'next_action': 'Run research-strategy.py direction-pivot --root . --from D_fail --to D2',
+                    'expected_deliverable': 'Pivot from D_fail to D2 and execute Measure token entropy skew across layers',
+                    'rationale': 'D_fail exhausted past 2x probe budget while D2 queued',
+                })
+                with mock.patch.dict(os.environ, {
+                    'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1',
+                    'LEMVO_SUPERVISOR_MOCK_JSON': mock_verdict,
+                }):
+                    td_s1 = d_work / 'turns/t_s1'
+                    plan_s1 = work.prepare(td_s1, Path('input.md'), td_s1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                    self.assertTrue(plan_s1['supervisor_invoked'])
+                    self.assertFalse(plan_s1['supervisor_reused_cached'])
+                    pkt_s1 = json.loads((td_s1 / 'supervisor-packet.json').read_text(encoding='utf-8'))
+                    self.assertIn('direction_pivot_review', pkt_s1['triggers'])
+                    self.assertIn('direction_frontier', pkt_s1)
+
+                    td_s2 = d_work / 'turns/t_s2'
+                    plan_s2 = work.prepare(td_s2, Path('input.md'), td_s2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                    self.assertTrue(plan_s2['supervisor_invoked'])
+                    self.assertTrue(plan_s2['supervisor_reused_cached'])
+
+                # 6) direction-pivot window isolation + create_clean_branch_workspace inheritance
+                piv_doc = strategy.pivot_direction(
+                    d_work,
+                    from_id='D_fail',
+                    to_id='D2',
+                    from_status='exhausted',
+                    to_status='probing',
+                    reason='sink collapse on long ctx',
+                    lessons=['sink collapse on long ctx'],
+                    reopen_when='only with oracle sink mask',
+                    insightpro_checked=True,
+                )
+                self.assertEqual(piv_doc['active_direction_id'], 'D2')
+                snap6 = strategy.analyze(d_work)
+                by_id6 = {d['id']: d for d in snap6['direction_frontier']['directions']}
+                self.assertEqual(by_id6['D_fail']['status'], 'exhausted')
+                self.assertIn('sink collapse on long ctx', by_id6['D_fail']['lessons'])
+                self.assertEqual(by_id6['D2']['status'], 'probing')
+                self.assertEqual(by_id6['D2']['exp_count_at_activation'], snap6['completed_experiments'])
+                self.assertEqual(by_id6['D2']['completed_runs'], 0)
+
+                work.create_clean_branch_workspace(
+                    d_work,
+                    target_dir=str(d_fork_dst),
+                    branch_name='d2-pivot',
+                    reason='Pivot from exhausted D_fail to D2',
+                    branch_question='Measure token entropy skew across layers',
+                    smod=strategy,
+                )
+                self.assertTrue((d_fork_dst / '.lemvo-directions.json').is_file())
+                handoff_txt = (d_fork_dst / 'BRANCH_HANDOFF.md').read_text(encoding='utf-8')
+                self.assertIn('## Research Directions Frontier', handoff_txt)
+                self.assertIn('sink collapse on long ctx', handoff_txt)
+                prov_doc = json.loads((d_fork_dst / work.BRANCH_PROVENANCE.name).read_text(encoding='utf-8'))
+                self.assertTrue(prov_doc['direction_frontier_inherited'])
+        finally:
+            os.chdir(prev_cwd)
+            srv.shutdown()
+            srv.server_close()
+            for tmpd in (d_scout, d_boot, d_work, d_fork_dst):
+                shutil.rmtree(str(tmpd), ignore_errors=True)
+
+    def test_v34_review_fixes_and_v331_residuals(self):
+        import http.server
+        import socketserver
+        import threading
+        import urllib.parse
+
+        insightpro = _load(TPL_DIR / 'insightpro-client.py', 'lemvo_v34_rev_ip_mod')
+        shipped_state = (TPL_DIR / 'research-state.yaml').read_text(encoding='utf-8').replace(
+            'question: ""', 'question: "Explore long-context efficiency"', 1
+        )
+        root_dir = Path(tempfile.mkdtemp(prefix='lemvo-v34-rev-'))
+        prev_cwd = os.getcwd()
+        try:
+            # A) stage: exploration (shipped research-state.yaml) opens scouting
+            d_exp = root_dir / 'expl_template'
+            (d_exp / 'turns').mkdir(parents=True)
+            (d_exp / 'logs').mkdir()
+            (d_exp / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (d_exp / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (d_exp / 'research-state.yaml').write_text(shipped_state, encoding='utf-8')
+            (d_exp / 'input.md').write_text('Explore directions for long-context efficiency.\n', encoding='utf-8')
+            os.chdir(str(d_exp))
+            with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1', 'LEMVO_MESSAGE_KIND': 'user'}):
+                td_e = d_exp / 'turns/t_exp'
+                plan_e = work.prepare(td_e, Path('input.md'), td_e / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            self.assertTrue(plan_e['bootstrap_scout_suggested'])
+            self.assertIn('OPEN-EXPLORATION SCOUTING WORKFLOW', (td_e / 'prompt.md').read_text(encoding='utf-8'))
+
+            # B) pending_receipts on result turn STILL delivers pivot brief and Supervisor direction_pivot_review
+            d_rcpt = root_dir / 'rcpt_pivot'
+            (d_rcpt / 'turns').mkdir(parents=True)
+            (d_rcpt / 'logs').mkdir()
+            (d_rcpt / '.lemvo-receipts').mkdir()
+            (d_rcpt / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (d_rcpt / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (d_rcpt / 'research-state.yaml').write_text(shipped_state, encoding='utf-8')
+            (d_rcpt / 'input.md').write_text('Process finished batch.\n', encoding='utf-8')
+            os.chdir(str(d_rcpt))
+            strategy.upsert_direction(d_rcpt, 'A', title='Dir A', status='probing', probe_budget=2, linked_families=['fam_a'], set_active=True)
+            strategy.upsert_direction(d_rcpt, 'B', title='Dir B', status='queued', entry_probe='Probe B', probe_budget=2)
+            rows_r = [
+                {'exp_id': 'a_%d' % i, 'direction_id': 'A', 'family_id': 'fam_a', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.50 - 0.01 * i, 'outcome': 'DISCARD'}
+                for i in range(5)
+            ]
+            (d_rcpt / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows_r), encoding='utf-8')
+            (d_rcpt / '.lemvo-receipts/r1.json').write_text(json.dumps({'run_id': 'job_1', 'status': 'succeeded', 'consumed': False}), encoding='utf-8')
+            sup_mock = json.dumps({
+                'action': 'REASSIGN_ACTION',
+                'target_constraint_id': '',
+                'next_action': 'Pivot A to B via direction-pivot',
+                'expected_deliverable': 'Executed B entry_probe',
+                'rationale': 'A reached 2x probe budget on finished batch',
+            })
+            with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1', 'LEMVO_SUPERVISOR_MOCK_JSON': sup_mock, 'LEMVO_MESSAGE_KIND': 'runtime'}):
+                td_r = d_rcpt / 'turns/t_rcpt'
+                plan_r = work.prepare(td_r, Path('input.md'), td_r / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            self.assertTrue(plan_r['direction_pivot_suggested'])
+            self.assertIn('DIRECTION FRONTIER & PIVOT CHECK', (td_r / 'prompt.md').read_text(encoding='utf-8'))
+            self.assertTrue(plan_r['supervisor_invoked'])
+            pkt_r = json.loads((td_r / 'supervisor-packet.json').read_text(encoding='utf-8'))
+            self.assertIn('direction_pivot_review', pkt_r['triggers'])
+
+            # C) Reopening A with explicit direction_id / linked_families resets current window count to 0
+            d_reopen = root_dir / 'reopen_win'
+            (d_reopen / 'logs').mkdir(parents=True)
+            strategy.upsert_direction(d_reopen, 'A', title='Dir A', status='probing', probe_budget=3, linked_families=['agroup'], set_active=True)
+            strategy.upsert_direction(d_reopen, 'B', title='Dir B', status='queued', probe_budget=3)
+            re_rows = [
+                {'exp_id': 'va_%d' % i, 'direction_id': 'A', 'family_id': 'agroup', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.50 - 0.01 * i, 'outcome': 'DISCARD'}
+                for i in range(5)
+            ]
+            (d_reopen / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in re_rows), encoding='utf-8')
+            strategy.pivot_direction(d_reopen, from_id='A', to_id='B', from_status='parked', lessons=['A failed without paired control'])
+            strategy.pivot_direction(d_reopen, from_id='B', to_id='A', from_status='parked', reason='Paired control ready')
+            snap_re = strategy.analyze(d_reopen)
+            act_re = snap_re['direction_frontier']['active_direction']
+            self.assertEqual(act_re['id'], 'A')
+            self.assertEqual(act_re['completed_runs'], 0)
+            self.assertEqual(act_re['prior_window_runs'], 5)
+            self.assertFalse(snap_re['direction_pivot_suggested'])
+
+            # D) Clean-branch fork rebases child exp_count_at_activation to 0 so untagged child runs count immediately
+            strategy.pivot_direction(d_reopen, from_id='A', to_id='B', from_status='parked')
+            d_child = root_dir / 'reopen_child'
+            work.create_clean_branch_workspace(d_reopen, target_dir=str(d_child), branch_name='b-child', smod=strategy)
+            child_rows = [
+                {'exp_id': 'c_%d' % i, 'family_id': 'untagged_child', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.45 - 0.01 * i, 'outcome': 'DISCARD'}
+                for i in range(4)
+            ]
+            (d_child / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in child_rows), encoding='utf-8')
+            snap_ch = strategy.analyze(d_child)
+            self.assertEqual(snap_ch['direction_frontier']['active_direction']['exp_count_at_activation'], 0)
+            self.assertEqual(snap_ch['direction_frontier']['active_direction']['completed_runs'], 4)
+            self.assertTrue(snap_ch['direction_pivot_suggested'])
+
+            # E) Early KEEP probe_validated then 5+ / 10+ DISCARDs triggers probing_post_positive_stalled
+            d_drift = root_dir / 'early_pos_drift'
+            (d_drift / 'logs').mkdir(parents=True)
+            strategy.upsert_direction(d_drift, 'A', title='Dir A', status='probing', probe_budget=3, set_active=True)
+            strategy.upsert_direction(d_drift, 'B', title='Dir B', status='queued', probe_budget=3)
+            drift_rows = [{'exp_id': 'dr_0', 'direction_id': 'A', 'family_id': 'fa', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.65, 'outcome': 'KEEP probe_validated'}]
+            for i in range(1, 12):
+                drift_rows.append({'exp_id': 'dr_%d' % i, 'direction_id': 'A', 'family_id': 'fa', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.50 - 0.005 * i, 'outcome': 'DISCARD'})
+            (d_drift / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in drift_rows), encoding='utf-8')
+            snap_dr = strategy.analyze(d_drift)
+            self.assertTrue(snap_dr['direction_pivot_suggested'])
+            self.assertTrue(snap_dr['direction_pivot_escalation_armed'])
+            self.assertTrue(any('probing_post_positive_stalled' in x for x in snap_dr['direction_pivot_reasons']))
+
+            # F) Standalone probe_validated (both with numeric metric and without metric) counts as probe_positive without unreadable error
+            d_qual = root_dir / 'qual_probe'
+            (d_qual / 'logs').mkdir(parents=True)
+            strategy.upsert_direction(d_qual, 'Q', title='Qualitative probe', status='probing', probe_budget=3, set_active=True)
+            qual_rows = [
+                {'exp_id': 'q_num', 'direction_id': 'Q', 'family_id': 'fq', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.52, 'outcome': 'probe_validated'},
+                {'exp_id': 'q_nom', 'direction_id': 'Q', 'family_id': 'fq', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'outcome': 'probe_validated'},
+            ]
+            (d_qual / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in qual_rows), encoding='utf-8')
+            snap_q = strategy.analyze(d_qual)
+            self.assertEqual(snap_q['unreadable_experiments'], 0)
+            self.assertEqual(snap_q['direction_frontier']['active_direction']['completed_runs'], 2)
+            self.assertEqual(snap_q['direction_frontier']['active_direction']['probe_positive_signals'], 2)
+
+            # G & H) Per-paper 400 isolation, collide error surfacing, domain tags, offline pivot prompt + ledger check + backoff cache
+            ip_hits = []
+
+            class _RevHandler(http.server.BaseHTTPRequestHandler):
+                mode = 'scout_edge'
+
+                def log_message(self, *args):
+                    return
+
+                def _send(self, code, payload):
+                    raw = json.dumps(payload).encode('utf-8')
+                    self.send_response(code)
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self):
+                    u = urllib.parse.urlparse(self.path)
+                    qs = urllib.parse.parse_qs(u.query)
+                    ip_hits.append(u.path)
+                    if self.mode == 'outage':
+                        return self._send(503, {'ok': False, 'error': 'service down'})
+                    if u.path == '/api/v1/papers/by-arxiv':
+                        ax = (qs.get('id') or [''])[0]
+                        if ax == '2501.00001':
+                            return self._send(400, {'ok': False, 'error': 'bad card'})
+                        return self._send(200, {'ok': True, 'data': {'paper_id': 902, 'arxiv': ax, 'title': 'Second Good Paper'}})
+                    if u.path == '/api/v1/domains/search':
+                        return self._send(200, {'ok': True, 'data': [{'id': 'local-dom', 'name': 'Local Dom'}]})
+                    if u.path == '/api/v1/search/semantic':
+                        return self._send(400, {'ok': False, 'error': 'semantic disabled'})
+                    if u.path == '/api/v1/search':
+                        return self._send(200, {'ok': True, 'data': [
+                            {'id': 'e_loc', 'kind': 'mechanism', 'unit': 'local-dom', 'statement': 'Same domain item', 'supporting_papers': ['903']},
+                            {'id': 'e_ext', 'kind': 'mechanism', 'unit': 'other-dom', 'statement': 'Cross domain item', 'supporting_papers': ['903']},
+                        ]})
+                    return self._send(404, {'ok': False})
+
+                def do_POST(self):
+                    cl = int(self.headers.get('Content-Length') or 0)
+                    if cl:
+                        self.rfile.read(cl)
+                    ip_hits.append(self.path)
+                    if self.mode == 'outage':
+                        return self._send(503, {'ok': False})
+                    return self._send(200, {'ok': True, 'data': {'papers': [{'paper_id': 903, 'arxiv': '2401.00903', 'title': 'Support'}]}})
+
+            class _TSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                daemon_threads = True
+
+            srv2 = _TSrv(('127.0.0.1', 0), _RevHandler)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            burl2 = 'http://127.0.0.1:%d' % srv2.server_address[1]
+            try:
+                class _PS2(object):
+                    @staticmethod
+                    def search_papers(q, limit=6, backend='auto'):
+                        return {
+                            'backend': 'arxiv-mock',
+                            'results': [
+                                {'paper_id': '2501.00001', 'title': 'First Bad Card Paper'},
+                                {'paper_id': '2501.00002', 'title': 'Second Good Paper'},
+                            ],
+                            'errors': [],
+                        }
+
+                d_g = root_dir / 'scout_edge'
+                d_g.mkdir(parents=True)
+                with mock.patch.dict(os.environ, {'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost'}):
+                    with mock.patch.object(insightpro, '_load_paper_search_module', return_value=_PS2()):
+                        c_g = insightpro.InsightProClient(base_url=burl2, root=str(d_g), timeout=2, retries=0, use_cache=False)
+                        res_g = c_g.scout('kv cache')
+                self.assertEqual([int(p['paper_id']) for p in res_g['enriched_paper_cards']], [902])
+                self.assertTrue(any('enrich(2501.00001)' in e for e in res_g['errors']))
+                self.assertTrue(any('collide(' in e and 'semantic' in e for e in res_g['errors']))
+                txt_g = insightpro._format_human('scout', res_g)
+                self.assertIn('[same-domain]', txt_g)
+                self.assertIn('[cross-domain]', txt_g)
+
+                # H) Pivot InsightPro outage + backoff cache + ledger status verification
+                _RevHandler.mode = 'outage'
+                d_out = root_dir / 'pivot_outage'
+                (d_out / 'turns').mkdir(parents=True)
+                (d_out / 'logs').mkdir()
+                (d_out / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+                (d_out / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+                (d_out / 'research-state.yaml').write_text(shipped_state, encoding='utf-8')
+                (d_out / 'input.md').write_text('Continue.\n', encoding='utf-8')
+                os.chdir(str(d_out))
+                strategy.upsert_direction(d_out, 'D1', title='D1', status='probing', probe_budget=1, set_active=True)
+                strategy.upsert_direction(d_out, 'D2', title='D2', status='queued', probe_budget=2)
+                (d_out / 'logs/experiments.jsonl').write_text(
+                    json.dumps({'exp_id': 'x0', 'direction_id': 'D1', 'family_id': 'f1', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.41, 'outcome': 'DISCARD'}) + '\n',
+                    encoding='utf-8',
+                )
+                ip_hits.clear()
+                with mock.patch.dict(os.environ, {'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost', 'INSIGHTPRO_API_BASE_URL': burl2}):
+                    td_o1 = d_out / 'turns/to1'
+                    work.prepare(td_o1, Path('input.md'), td_o1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                    calls_after_o1 = len(ip_hits)
+                    self.assertGreater(calls_after_o1, 0)
+                    p_o1 = (td_o1 / 'prompt.md').read_text(encoding='utf-8')
+                    self.assertIn('INSIGHTPRO PREFETCH UNAVAILABLE', p_o1)
+                    self.assertNotIn('--insightpro-checked', p_o1)
+                    self.assertIn('--insightpro-status unavailable', p_o1)
+
+                    td_o2 = d_out / 'turns/to2'
+                    work.prepare(td_o2, Path('input.md'), td_o2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+                    self.assertEqual(len(ip_hits), calls_after_o1)
+
+                piv_o = strategy.pivot_direction(d_out, from_id='D1', to_id='D2', reason='outage pivot', insightpro_checked=True)
+                last_piv = piv_o['pivot_history'][-1]
+                self.assertFalse(last_piv['insightpro_checked'])
+                self.assertEqual(last_piv['insightpro_status'], 'unavailable')
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+
+            # I) Three residual v3.3.1 accounting cases:
+            # I.1 cross-turn baseline B=0.95 vs candidate A=0.72 (KEEP) -> negative_or_inconclusive
+            d_acc = root_dir / 'res_accounting'
+            (d_acc / 'turns').mkdir(parents=True)
+            (d_acc / 'logs').mkdir()
+            (d_acc / '.lemvo-mode').write_text('unattended\n', encoding='utf-8')
+            (d_acc / '.lemvo-engine').write_text('codex\n', encoding='utf-8')
+            (d_acc / 'research-state.yaml').write_text(
+                'project:\n  question: Does mechanism A outperform B on dev dataset M?\n',
+                encoding='utf-8',
+            )
+            (d_acc / 'input.md').write_text('Evaluate Does mechanism A outperform B on dev dataset M?\n', encoding='utf-8')
+            os.chdir(str(d_acc))
+            (d_acc / 'logs/experiments.jsonl').write_text(
+                json.dumps({'exp_id': 'baseline_B_on_M', 'family_id': 'branch_a', 'status': 'completed', 'metric': 0.95, 'metric_name': 'accuracy', 'split': 'dev'}) + '\n',
+                encoding='utf-8',
+            )
+            td_a1 = d_acc / 'turns/ta1'
+            work.prepare(td_a1, Path('input.md'), td_a1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            work.atomic(td_a1 / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+            work.atomic(td_a1 / 'work-result.json', {'status': 'completed', 'summary': 'B completed. A runs tomorrow.'})
+            work.settle(td_a1, 0, '.autoloop-session-id')
+            with (d_acc / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps({'exp_id': 'candidate_A_on_M', 'family_id': 'branch_a', 'status': 'completed', 'metric': 0.72, 'metric_name': 'accuracy', 'split': 'dev', 'outcome': 'KEEP'}) + '\n')
+            td_a2 = d_acc / 'turns/ta2'
+            work.prepare(td_a2, Path('input.md'), td_a2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
+            work.atomic(td_a2 / 'result.json', {'status': 'succeeded', 'engine_rc': 0, 'next_action': 'continue'})
+            work.atomic(td_a2 / 'work-result.json', {'status': 'completed', 'summary': 'Recorded summary statistics.'})
+            work.settle(td_a2, 0, '.autoloop-session-id')
+            com_a = json.loads((d_acc / '.lemvo-commitment-state.json').read_text(encoding='utf-8'))
+            self.assertEqual(com_a['open_question_commitment']['status'], 'answered')
+            self.assertEqual(com_a['open_question_commitment']['answer_outcome'], 'negative_or_inconclusive')
+
+            # I.2 Slowdown + hypothetical 'would reduce latency' -> zero efficiency gains
+            d_eff = root_dir / 'res_eff'
+            (d_eff / 'logs').mkdir(parents=True)
+            (d_eff / 'logs/experiments.jsonl').write_text(
+                ''.join(json.dumps(r) + '\n' for r in (
+                    {'exp_id': 'b0', 'family_id': 'efam', 'tier': 'T0', 'status': 'completed', 'split': 'dev', 'metric': 0.80},
+                    {'exp_id': 'c1', 'family_id': 'efam', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.80,
+                     'metrics': {'baseline_latency_ms': 300, 'latency_ms': 2000},
+                     'summary': 'A fused implementation would reduce latency from 12 s to 6 s.'},
+                )),
+                encoding='utf-8',
+            )
+            snap_eff = strategy.analyze(d_eff)
+            self.assertEqual(snap_eff['families']['efam']['efficiency_gains'], [])
+
+            # I.3 Paper Matrix rejects losing_winner and accepts true_win_described_faithfully
+            d_pm = root_dir / 'res_pm'
+            (d_pm / 'logs').mkdir(parents=True)
+            (d_pm / 'paper').mkdir(parents=True)
+            (d_pm / 'notes.md').write_text('Empirical ablation note.', encoding='utf-8')
+            (d_pm / 'paper/EVIDENCE_MATRIX.md').write_text(
+                '# Evidence Matrix\n\n| Run | Accuracy | Latency |\n|---|---|---|\n| candidate_9 | 0.85 | 6.0s |\n\n'
+                'Comparative verification for candidate_9 against baseline across benchmark settings.\n',
+                encoding='utf-8',
+            )
+            pm_base = {
+                'schema_version': 1,
+                'decision': 'ENTER_PAPER_MATRIX',
+                'summary': 'Comparative efficiency gain verified on heldout dev set against parent baseline.',
+                'evidence_refs': {'literature_files': ['notes.md']},
+                'selected_candidate': {
+                    'candidate_id': 'c_pm', 'family_id': 'pm_fam', 'tier': 'T2',
+                    'operator_diff': 'Replace dense attention with block-sparse sink routing',
+                    'intervention_layer': 'internal_representation_or_attention',
+                    'minimum_viable_dose': {'eval_units_min': 200, 'rationale': 'Sufficient heldout comparison units'},
+                },
+                'paper_matrix': {
+                    'winning_comparator_runs': ['candidate_9'],
+                    'direct_parent_comparator': 'baseline_v1',
+                    'missing_critical_comparison': 'Full ablations across seeds and benchmarks',
+                },
+            }
+            pm_path = d_pm / 'idea-decision.json'
+            pm_path.write_text(json.dumps(pm_base), encoding='utf-8')
+            (d_pm / 'logs/experiments.jsonl').write_text(
+                json.dumps({'exp_id': 'candidate_9', 'run_id': 'attempt_94', 'split': 'dev', 'status': 'completed',
+                            'direction': 'maximize', 'metric_name': 'accuracy', 'baseline_metric': 0.85, 'metric': 0.1,
+                            'metrics': {'baseline_latency': 6.0, 'latency': 12.0}}) + '\n',
+                encoding='utf-8',
+            )
+            bad_pm = idea_gate.verify_idea_decision(pm_path, root=d_pm, mode='paper_matrix', allow_offline_fallback=True)
+            self.assertFalse(bad_pm['ok'])
+            self.assertTrue(any('degraded primary metric' in e for e in bad_pm['errors']), bad_pm['errors'])
+
+            (d_pm / 'logs/experiments.jsonl').write_text(
+                json.dumps({'exp_id': 'candidate_9', 'run_id': 'attempt_94', 'split': 'dev', 'status': 'completed',
+                            'direction': 'maximize', 'metric_name': 'accuracy', 'baseline_metric': 0.85, 'metric': 0.85,
+                            'metrics': {'baseline_latency': 12.0, 'latency': 6.0},
+                            'summary': 'No improvement in accuracy; measured latency fell from 12 s to 6 s.'}) + '\n',
+                encoding='utf-8',
+            )
+            good_pm = idea_gate.verify_idea_decision(pm_path, root=d_pm, mode='paper_matrix', allow_offline_fallback=True)
+            self.assertTrue(good_pm['ok'], good_pm['errors'])
+        finally:
+            os.chdir(prev_cwd)
+            shutil.rmtree(str(root_dir), ignore_errors=True)
 
 
 if __name__ == '__main__':

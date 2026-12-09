@@ -488,7 +488,12 @@ elif [ ! -f "$STATE" ]; then
 2. 按 research-orchestrator 模板创建 research-state.yaml（project/prep/total/
    budget/research_plan 区，目标与约束来源如实标注）；
 3. 创建 findings.md 与 research-log.md（模板结构即可）；
-4. 开始第一项有产物的实际工作（文献摸底、代码脚手架或最小实验），
+4. 区分任务类型并开始第一项有产物的实际工作：
+   - 开放探索课题：先用 `insightpro-client.py scout "<方向>" --save literature/scout-initial.md`
+     联合检索近期论文与 InsightPro 机理/踩坑卡片，用 `research-strategy.py direction-add`
+     在 `.lemvo-directions.json` 写入 3–5 个正交候选方向（附 `entry_probe` 与 `exit_criteria`），
+     随后启动最高价值方向的低成本踩坑探针实验（`status=probing`）；
+   - 受托基线复现或明确工程任务：直接进入代码脚手架、基线复现或最小探针实验。
    把产物路径写进 research-log.md。
 若连 CHARTER/任务书都不存在：写明"缺任务定义"并落 BLOCKED-USER 文件（含需要
 用户提供的具体内容），不要空转。
