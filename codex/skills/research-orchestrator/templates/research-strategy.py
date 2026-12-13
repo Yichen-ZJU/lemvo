@@ -103,9 +103,7 @@ _NON_COMPLETED_STATES = (
     'crash', 'timeout', 'metric-error', 'metric_error', 'eng_failure',
     'failed', 'dispatched', 'trained_unevaluated', 'no-op', 'blocked',
 )
-_LIFECYCLE_PENDING_STATES = frozenset((
-    'running', 'pending', 'dispatched', 'queued', 'active', 'in_progress', 'loading', 'training',
-))
+_LIFECYCLE_PENDING_STATES = _ev.PENDING_STATES
 _NULL_VERDICT_PATTERNS = (
     'discard', 'null', 'below gate', 'below_gate', 'rejected', 'saturating',
     'additive-neutral', 'not confirmed', 'acceptance gate missed',
@@ -972,14 +970,24 @@ def _exp_identifier(record):
 
 
 def _is_lifecycle_pending(record):
-    st = str(record.get('status') or record.get('outcome') or '').strip().lower()
-    if st in _LIFECYCLE_PENDING_STATES and _extract_metric(record) is None:
-        return True
-    return False
+    return _ev.pending(record)
 
 
 def _merge_lifecycle_pair(older, newer):
-    merged = dict(older)
+    # Carry the dispatch metadata, never the last progress measurement. A
+    # completion without a final value remains unscored, even if a partial
+    # update had a score, significance flag, or favorable confidence interval.
+    merged = {k: v for k, v in older.items() if k in (
+        '_source', 'exp_id', 'run_id', 'job_id', 'name', 'experiment_id', 'prediction_id',
+        'family_id', 'direction_id', 'activation_epoch', 'direction_epoch', 'branch',
+        'prediction_group', 'shared_assumption', 'hypothesis_id', 'logical_run_id',
+        'tier', 'intervention_tier', 'purpose', 'move', 'experiment_role', 'role',
+        'seed', 'eval_seed', 'config', 'params', 'requested_config', 'planned_config',
+        'split', 'eval_contract', 'metric_name', 'direction', 'higher_is_better',
+        'comparator', 'baseline_exp_id', 'baseline_run_id', 'comparator_exp_id',
+        'comparator_run_id', 'reference_exp_id', 'started_at', 'timestamp',
+        'artifact_refs', 'result_file', 'done_file', 'retracted') or
+        any(k in aliases for aliases in _ev.AXES)}
     for k, v in newer.items():
         if k == 'config' and isinstance(older.get('config'), dict) and isinstance(v, dict):
             comb = dict(older['config'])
@@ -1692,6 +1700,8 @@ def _extract_metric(record, declared_metrics=()):
 
 
 def is_completed(record):
+    if _ev.pending(record) or _ev.invalid(record):
+        return False
     status_text = ' '.join(
         str(record.get(k) or '') for k in ('status', 'outcome', 'verdict')
     ).strip().lower()
@@ -3003,11 +3013,10 @@ def _is_retracted(record):
 
 
 def _is_rejected_or_invalid_baseline(record):
-    if _is_retracted(record):
+    if _is_retracted(record) or _ev.invalid(record):
         return True
     for k in ('status', 'outcome', 'verdict'):
-        v = str(record.get(k) or '').strip().lower()
-        if re.match(r'^(?:rejected(?!\s+(?:the\s+)?null\b)|eng_failure|invalid(?:ated)?)(?:\b|_)', v):
+        if _ev.rejected_variant(_ev.field(record, k)):
             return True
     return False
 
@@ -3242,8 +3251,7 @@ def _extract_ci_info(record):
             else:
                 ci = _parse_ci_value(vv)
                 if ci is not None:
-                    base_comp = comp_name.split('_')[0]
-                    return ci[0], ci[1], base_comp
+                    return ci[0], ci[1], comp_name
 
     txt = ' '.join(
         str(record.get(k) or '')
@@ -3319,7 +3327,14 @@ def _is_explicit_family_reopen(record):
     return False
 
 
-def _comparator_matches_anchor(ci_comparator, anchor_exp_id, anchor_family):
+def _comparator_matches_anchor(ci_comparator, anchor_exp_id, anchor_family, record=None, anchor_row=None):
+    """A CI against another run may be useful, but cannot promote this anchor."""
+    if record and _ev.reference_id(record):
+        if anchor_row:
+            if not _ev.reference_matches(record, anchor_row):
+                return False
+        elif _ev.reference_id(record) != anchor_exp_id:
+            return False
     if not ci_comparator:
         return True
     comp = str(ci_comparator).strip().lower()
@@ -3329,14 +3344,16 @@ def _comparator_matches_anchor(ci_comparator, anchor_exp_id, anchor_family):
     ah_fam = str(anchor_family or '').strip().lower()
     if not ah_exp and not ah_fam:
         return True
-    if comp in ah_exp or comp in ah_fam or ah_exp in comp or (ah_fam and ah_fam in comp):
-        return True
-    return False
+    aliases = {ah_exp, ah_fam}
+    if anchor_row:
+        aliases.update(name.lower() for name in _ev.run_ids(anchor_row))
+        aliases.add(str(anchor_row.get('name') or '').strip().lower())
+    return comp in aliases
 
 
 def is_breakthrough(record, best_so_far, noise_band, direction='maximize',
-                    declared_metrics=(), anchor_exp_id=None, anchor_family=None):
-    if not is_completed(record) or _is_engineering_smoke(record) or _is_retracted(record):
+                    declared_metrics=(), anchor_exp_id=None, anchor_family=None, anchor_row=None):
+    if not is_completed(record) or _is_engineering_smoke(record) or _is_retracted(record) or _ev.invalid(record):
         return False
     if _has_duplicate_marker(record):
         return False
@@ -3355,14 +3372,15 @@ def is_breakthrough(record, best_so_far, noise_band, direction='maximize',
     if _is_explicit_false_flag(sig):
         return False
 
+    ci_info = _extract_ci_info(record)
+    if not _comparator_matches_anchor(ci_info[2] if ci_info else None, anchor_exp_id, anchor_family,
+                                      record, anchor_row):
+        return False
     if charter_cost['charter_pass'] and (delta is None or delta > 0.0):
         return True
 
-    ci_info = _extract_ci_info(record)
     if ci_info is not None:
         lo, hi, ci_comp = ci_info
-        if not _comparator_matches_anchor(ci_comp, anchor_exp_id, anchor_family):
-            return False
         if direction == 'minimize':
             return hi < 0.0
         return lo > 0.0
@@ -4736,7 +4754,7 @@ def analyze(root=Path('.')):
     declared_metrics = tuple(pol.get('declared_metrics') or ())
     dirs_by_metric_scope = {}
     for rec in records:
-        if _is_engineering_smoke(rec) or _ev.invalid(rec):
+        if _is_engineering_smoke(rec) or _ev.invalid(rec) or _ev.pending(rec):
             continue
         rdir = _normalize_direction(rec.get('direction'))
         if rdir is None and isinstance(rec.get('higher_is_better'), bool):
@@ -4795,8 +4813,10 @@ def analyze(root=Path('.')):
     noise_band = pol['noise_band']
 
     anchors_by_scope = {}
+    anchor_rows = {}
     observed_marks = {}
     implementation_issues = []
+    unassigned_reports = []
     scope_baselines = {}
     scope_endpoint_baselines = {}
     primary_scope_key = None
@@ -4825,7 +4845,7 @@ def analyze(root=Path('.')):
     smoke_fail_reasons_recent = []
     completed_run_events = []
 
-    def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None):
+    def _register_prediction_attempt(rec_obj, fam_name, tier_val, exp_name, split_val, m_val, m_name, bt_flag, diag_flag, charter_info, is_dup=False, anchor_val=None, anchor_exp=None, anchor_fam=None, anchor_row=None):
         pid, pclaim = infer_prediction_group(
             rec_obj, fam=fam_name, explicit_ledger=ledger_doc, existing_generic=generic_pred_registry
         )
@@ -4880,7 +4900,7 @@ def analyze(root=Path('.')):
         if ci_inf is not None and not _has_null_verdict(rec_obj) and not _is_explicit_false_flag(rec_obj.get('significant')) and not diag_flag and fid_c == 'real_or_standard':
             r_dir = _normalize_direction(rec_obj.get('direction')) or direction
             fav = (ci_inf[1] < 0.0) if r_dir == 'minimize' else (ci_inf[0] > 0.0)
-            comp_ok = _comparator_matches_anchor(ci_inf[2], anchor_exp, anchor_fam)
+            comp_ok = _comparator_matches_anchor(ci_inf[2], anchor_exp, anchor_fam, rec_obj, anchor_row)
             point_ok = True
             if anchor_val is not None and m_val is not None:
                 point_ok = (m_val < anchor_val - 1e-12) if r_dir == 'minimize' else (m_val > anchor_val + 1e-12)
@@ -4942,6 +4962,10 @@ def analyze(root=Path('.')):
         split = str(rec.get('split') or res_dict.get('split') or 'default')
 
         metric, metric_name, collected_endpoints = _extract_observations(rec, declared_metrics=declared_metrics)
+        if metric is None and not diag_smoke and not retracted:
+            note = _ev.unassigned_values(rec)
+            if note:
+                unassigned_reports.append(note)
         rec_explicit_dir = _normalize_direction(rec.get('direction'))
         if rec_explicit_dir is None and isinstance(rec.get('higher_is_better'), bool):
             rec_explicit_dir = 'maximize' if rec.get('higher_is_better') else 'minimize'
@@ -5027,6 +5051,12 @@ def analyze(root=Path('.')):
             finfo['retracted_runs'] += 1
             if exp_id not in retracted_ids:
                 retracted_ids.append(exp_id)
+            continue
+
+        if _ev.pending(rec):
+            if _is_pending_eval_milestone(rec) or rec.get('evaluation_pending') or rec.get('status') == 'evaluation_pending':
+                pending_eval_runs += 1
+                finfo['pending_eval_runs'] += 1
             continue
 
         if eng_smoke:
@@ -5221,6 +5251,7 @@ def analyze(root=Path('.')):
                 primary_scope_key = scope_key
 
             cur_anchor = anchors_by_scope.get(scope_key)
+            cur_row = anchor_rows.get(scope_key)
             cur_val = cur_anchor['value'] if cur_anchor else None
             cur_exp = cur_anchor['exp_id'] if cur_anchor else None
             cur_fam = cur_anchor['family_id'] if cur_anchor else None
@@ -5252,6 +5283,7 @@ def analyze(root=Path('.')):
                 declared_metrics=declared_metrics,
                 anchor_exp_id=cur_exp,
                 anchor_family=cur_fam,
+                anchor_row=cur_row,
             )
             dm_warn = _detect_dose_mismatch(
                 rec, exp_id, fam, bt, diag_rec, fid_cls,
@@ -5278,7 +5310,8 @@ def analyze(root=Path('.')):
                     finfo['has_observed_positive_delta'] = True
                 sig_false = _is_explicit_false_flag(rec.get('significant'))
                 ci_inf_fam = _extract_ci_info(rec)
-                ci_comp_ok = bool(ci_inf_fam is not None and _comparator_matches_anchor(ci_inf_fam[2], cur_exp, cur_fam))
+                ci_comp_ok = bool(ci_inf_fam is not None and _comparator_matches_anchor(
+                    ci_inf_fam[2], cur_exp, cur_fam, rec, cur_row))
                 ci_point_ok = True
                 if cur_val is not None:
                     ci_point_ok = (metric < cur_val - 1e-12) if rec_dir == 'minimize' else (metric > cur_val + 1e-12)
@@ -5295,7 +5328,7 @@ def analyze(root=Path('.')):
             is_dup_rec = any(d['exp_id'] == exp_id for d in duplicate_warnings)
             _register_prediction_attempt(
                 rec, fam, tier, exp_id, split, metric, m_key, bt, diag_rec, charter_cost,
-                is_dup=is_dup_rec, anchor_val=cur_val, anchor_exp=cur_exp, anchor_fam=cur_fam,
+                is_dup=is_dup_rec, anchor_val=cur_val, anchor_exp=cur_exp, anchor_fam=cur_fam, anchor_row=cur_row,
             )
             out_low_dir = str(rec.get('outcome') or rec.get('verdict') or '').strip().lower()
             is_baseline_row = bool(
@@ -5368,6 +5401,7 @@ def analyze(root=Path('.')):
             if cur_anchor is None:
                 if not _is_rejected_or_invalid_baseline(rec):
                     anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
+                    anchor_rows[scope_key] = rec
                 if tier in ('T2', 'T3') and bt:
                     if fid_cls == 'toy_or_micro' or diag_rec:
                         incremental_streak += 1
@@ -5391,6 +5425,7 @@ def analyze(root=Path('.')):
                 if bt:
                     finfo['breakthroughs'] += 1
                     anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
+                    anchor_rows[scope_key] = rec
                 incremental_streak = 0
             else:
                 if tier in ('T2', 'T3'):
@@ -6030,7 +6065,8 @@ def analyze(root=Path('.')):
         'repeated_blocker_armed': repeated_blocker_armed,
         'direction_events_count': len(completed_run_events),
         'evidence_brief': _ev.brief(completed_run_events, primary_scope_key,
-                                    direction_frontier.get('active_direction_id'), implementation_issues),
+                                    direction_frontier.get('active_direction_id'), implementation_issues,
+                                    unassigned_reports),
         'implementation_issues': implementation_issues[-20:],
         'direction_frontier': direction_frontier,
         'direction_pivot_suggested': bool(direction_frontier['pivot_suggested']),

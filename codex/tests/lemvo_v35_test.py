@@ -170,6 +170,48 @@ class ResearchTests(unittest.TestCase):
             self.assertTrue(gate._validate_winning_comparator_run(bad, records), bad)
         self.assertFalse(gate._validate_winning_comparator_run('new', records))
 
+    def test_interim_metrics_are_not_a_win_or_a_finished_experiment(self):
+        self.append(row('baseline', .5, tier='T0'))
+        for status in ('running', 'pending', 'queued', 'evaluating', 'evaluation_pending',
+                       'cancelled', 'error', 'dispatched', 'failed', 'withdrawn'):
+            self.append(row(status, .99, status=status, significant=True, baseline_metric=.5))
+        self.append(row('nested-running', .99, result={'status':'running'}, significant=True))
+        snap, _ = self.analyze()
+        self.assertEqual(1, snap['completed_experiments'])
+        self.assertEqual(.5, snap['anchor_best'])
+        self.assertEqual(['baseline', .5], snap['evidence_brief']['series'][0]['best_observed'])
+        records, _ = gate._load_exp_ledger_state(self.root)
+        for eid, rec in records.items():
+            if eid != 'baseline':
+                self.assertFalse(work._row_is_valid_completed(rec), eid)
+                self.assertTrue(gate._validate_winning_comparator_run(eid, records), eid)
+
+    def test_completion_does_not_inherit_partial_score_or_significance(self):
+        self.append(row('baseline', .50, tier='T0'))
+        self.append(row('partial', .99, status='running', significant=True, paired_ci=[.4,.5],
+                        run_id='run_partial', requested_config={'rate':1}),
+                    dict(run_id='run_partial', status='completed', metrics={'exact_match':.62},
+                         effective_config={'rate':1}))
+        self.append(row('no_eval', .97, status='running', significant=True, baseline_metric=.5),
+                    dict(exp_id='no_eval', status='completed'))
+        snap, _ = self.analyze()
+        self.assertEqual(.50, snap['anchor_best'])
+        self.assertEqual(['partial', .62], snap['evidence_brief']['series'][0]['best_observed'])
+        records, _ = gate._load_exp_ledger_state(self.root)
+        self.assertEqual('matched', ev.config_check(records['partial'])['status'])
+        self.assertEqual(.62, ev.primary_value(records['partial']))
+        self.assertIsNone(ev.primary_value(records['no_eval']))
+        self.assertTrue(gate._validate_winning_comparator_run('no_eval', records))
+
+    def test_erratum_revokes_the_named_run_and_its_alias_in_paper_table(self):
+        self.append(row('base', .5, tier='T0'), row('withdraw_this', .91, run_id='alias',
+                                                   significant=True, baseline_metric=.5),
+                    {'exp_id':'erratum', 'retracted':True, 'retracts':['withdraw_this']})
+        records, _ = gate._load_exp_ledger_state(self.root)
+        self.assertEqual(.5, self.analyze()[0]['anchor_best'])
+        for rid in ('withdraw_this', 'alias'):
+            self.assertTrue(gate._validate_winning_comparator_run(rid, records))
+
     def test_progress_is_relative_to_the_research_question(self):
         p = {}
         for i in range(16):
@@ -225,6 +267,85 @@ class ResearchTests(unittest.TestCase):
         with patch.dict(os.environ, {'LEMVO_KEEP_TURN_SOURCE':'0'}):
             self.assertIsNone(ev.implementation_record(other, settled))
 
+    def test_local_results_reach_a_new_worker_without_claiming_a_win(self):
+        Path('research-state.yaml').write_text('project:\n  objective: Lower distortion\nresearch_plan:\n  stage: exploration\n')
+        Path('.lemvo-mode').write_text('unattended\n')
+        Path('input').write_text('Improve the method.')
+        Path('method.py').write_text('original = 17')
+        for i in range(2):
+            td = Path('turns') / ('local%d' % i)
+            work.prepare(td, Path('input'), td/'prompt')
+            (td/'work-result.json').write_text(json.dumps({
+                'summary':'local attempt %s' % i, 'metrics': [
+                    {'name':'distortion','value':i+.03,'condition':'local fold %d' % i}],
+                'status':'done' if i else 'partial', 'artifact_refs':['method.py'],
+                'next_task':{'kind':'exploration','objective':'try a small retune'}}))
+            first = work.settle(td, 0)
+            self.assertEqual(first, work.settle(td, 0))
+        dest = Path('turns/later')
+        plan = work.prepare(dest, Path('input'), dest/'prompt')
+        prompt = (dest/'prompt').read_text(encoding='utf8')
+        self.assertEqual(['local0','local1'], plan['reported_work_turns'])
+        self.assertIn('local fold 0', prompt)
+        self.assertIn('local fold 1', prompt)
+        self.assertIn('same source at settlement', prompt)
+        self.assertNotIn('original = 17', prompt)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(0, self.analyze()[1]['completed_runs'])
+        Path('research-state.yaml').write_text('research_plan:\n  stage: confirmation\n')
+        dest = Path('turns/fixed')
+        work.prepare(dest, Path('input'), dest/'prompt')
+        fixed = (dest/'prompt').read_text(encoding='utf8')
+        self.assertNotIn('same source at settlement', fixed)
+        self.assertNotIn('Derive a competing explanation', fixed)
+
+    def test_worker_reports_are_bounded_provisional_and_retractable(self):
+        prev = {}
+        def remember(i, **opts):
+            info = dict(source='explicit-work-result', summary='x'*10000, turn_id=str(i), status='completed')
+            info.update(opts)
+            data = [{'name':'error','value':i}, {'name':'discarded','value':.72,'retracted':True},
+                    {'name':'not_ready','status':'running','value':.83}, {'name':'bad','value':'NaN'}]
+            prev['reported_work'] = ev.reported_work(prev,info,data,[],True)
+            return prev['reported_work']
+        for i in range(18):
+            trail = remember(i)
+        self.assertEqual(['14','15','16','17'], [v['turn'] for v in trail])
+        self.assertEqual([{'name':'error','value':17.}], trail[-1]['observations'])
+        self.assertEqual(220,len(trail[-1]['reported']))
+        self.assertEqual(trail,remember(17))
+        self.assertEqual(trail,remember(18,status='waiting'))
+        context = work._supervision_context({}, prev, [])
+        remember(19)
+        self.assertNotEqual(context,work._supervision_context({}, prev, []))
+        self.assertEqual([], remember(20,retracted=True))
+        self.assertEqual([],remember(21,status='failed'))
+        invalid = work.clean_result(dict(status='retracted', metrics={'error': 10}),Path('turns/a'),0)
+        self.assertEqual([], invalid['metrics'])
+        self.assertEqual({'error':10}, invalid['excluded_metrics'])
+        self.assertTrue(json.loads(work.bounded_handoff(invalid))['invalid_observation'])
+
+    def test_custom_local_table_survives_restart_without_promoting_partial_score(self):
+        Path('.lemvo-directions.json').unlink()
+        Path('research-state.yaml').write_text('research_plan:\n  stage: exploration\n')
+        Path('.lemvo-mode').write_text('unattended\n')
+        Path('input').write_text('Continue.')
+        run = dict(run_id='m1', kind='local evaluation', conditions={'split':'dev','metric':'response error'},
+                   reference_err=.31, fitted_err=.24, tail_err=.39, seed=16)
+        self.append(run, dict(run, run_id='m2',status='running',fitted_err=.01),
+                    dict(run, run_id='m3',status='failed'), dict(run, run_id='m4',retracted=True))
+        dest = Path('turns/restart')
+        p = work.prepare(dest, Path('input'), dest/'prompt')
+        self.assertFalse(p['bootstrap_scout_suggested'])
+        snap = strategy.analyze(self.root)
+        brief = snap['evidence_brief']
+        self.assertFalse(brief['series'])
+        self.assertEqual(0,snap['completed_experiments'])
+        self.assertEqual(['m1'],[r['id'] for r in brief['unassigned_reports']])
+        self.assertEqual({'reference_err':.31,'fitted_err':.24,'tail_err':.39},
+                         brief['unassigned_reports'][0]['reported_values'])
+        self.assertIn('no unique primary comparison',(dest/'prompt').read_text(encoding='utf8'))
+
     def test_side_comparison_does_not_reset_goal(self):
         for name in ('metadata_coverage', 'act', 'dev_coverage'):
             progress = ev.project_progress({}, 'Improve dev exact match', 'exact_match',
@@ -237,6 +358,68 @@ class ResearchTests(unittest.TestCase):
         for text in ('We would reduce latency from 12s to 6s.',
                      'No speedup was observed.', 'Timeout was reduced from 12s to 6s.'):
             self.assertFalse(strategy._extract_charter_and_cost({'summary':text})['efficiency_desc'], text)
+
+    def test_loss_and_error_narratives_do_not_reverse_a_measured_gain(self):
+        base = row('baseline_1', .56, metric_name='loss', direction='minimize',
+                   tier='T0', outcome='baseline', run_id='control-arm')
+        for text in ('Loss decreased from .56 to .23', 'Error rate decreased from .56 to .23',
+                     'Rejected H0 for the primary effect', 'Rejected the null hypothesis of no improvement.',
+                     'Discarded no samples. Loss decreased.', 'Loss: 0.23', 'Error: 0.23'):
+            with self.subTest(text=text):
+                self.path.write_text('')
+                candidate = row('candidate', .23, outcome=text, significant=True,
+                                metric_name='loss', direction='minimize', baseline_run_id='control-arm')
+                self.append(base, candidate)
+                series = self.analyze()[0]['evidence_brief']['series'][0]
+                self.assertEqual((1, 1), (series['observed_advances'], series['breakthroughs']))
+                records, _ = gate._load_exp_ledger_state(self.root)
+                self.assertIsNone(gate._validate_winning_comparator_run('candidate', records))
+                self.assertEqual('positive', work._adjudicate_attributed_outcome(
+                    [candidate], sum_txt=text, target_texts=['A vs B'], all_exps=[base, candidate]))
+        for text in ('Failed to reject H0', 'DISCARD', 'rejected', 'NULL', 'loss'):
+            neg = dict(candidate, outcome=text)
+            self.assertFalse(strategy.is_breakthrough(neg, .56, .01, 'minimize',
+                anchor_exp_id='baseline_1', anchor_row=base), text)
+            self.assertTrue(gate._validate_winning_comparator_run(
+                'candidate', {'candidate':neg, 'control-arm':base}), text)
+
+    def test_comparison_is_exact_and_preserves_the_observation(self):
+        base = row('baseline_1', .5, tier='T0', run_id='run1')
+        cand = row('candidate', .7, paired_ci=[.05,.3], baseline_exp_id='baseline_1')
+        self.append(base, dict(cand, comparator='baseline_10'))
+        snap = self.analyze()[0]
+        self.assertEqual(.5, snap['anchor_best'])
+        self.assertEqual(['candidate', .7], snap['evidence_brief']['series'][0]['best_observed'])
+        for changes in ({'baseline_exp_id':'baseline_10'}, {'comparator':'baseline_10'},
+                        {'baseline_exp_id':'run10', 'paired_ci':None, 'significant':True}):
+            wrong = dict(cand, **changes)
+            self.assertFalse(strategy.is_breakthrough(wrong, .5, .01,
+                anchor_exp_id='baseline_1', anchor_row=base))
+            self.assertEqual('awaiting_comparator', work._adjudicate_attributed_outcome(
+                [wrong], target_texts=['A vs B'], all_exps=[base, wrong]))
+            self.assertTrue(gate._validate_winning_comparator_run(
+                'candidate', {'candidate':wrong, 'baseline_1':base, 'run1':base}))
+        # The same nested metric is valid on either side.
+        nested = dict(base, metric=None, metrics={'exact_match':.5})
+        self.assertFalse(gate._validate_winning_comparator_run(
+            'candidate', {'candidate':cand, 'baseline_1':nested}))
+        self.assertEqual('positive', work._adjudicate_attributed_outcome(
+            [cand], target_texts=['A vs B'], all_exps=[nested, cand]))
+
+    def test_branch_preserves_evidence_without_inventing_wins_or_negatives(self):
+        self.append(row('baseline_1', .55, tier='T0'),
+                    row('signal', .69, baseline_exp_id='baseline_1',
+                        outcome='Rejected the null hypothesis vs baseline. No samples were discarded.'),
+                    row('retained', .55, outcome='KEEP'),
+                    row('bad_config', .99, requested_config={'rate':1}, effective_config={'rate':2}),
+                    row('weak', .45, baseline_exp_id='baseline_1', outcome='completed'),
+                    row('pending_ref', .82, baseline_exp_id='absent', outcome='completed'))
+        result = work.create_clean_branch_workspace(self.root, self.root/'branch', smod=strategy)
+        ids = lambda key:[r['exp_id'] for r in result[key]]
+        self.assertEqual(['signal'], ids('conditioned_positives'))
+        self.assertEqual(['weak'], ids('conditioned_negatives'))
+        self.assertEqual(['bad_config'], ids('implementation_or_runtime_failures'))
+        self.assertEqual(['retained', 'pending_ref'], ids('unadjudicated_observations'))
 
     def test_service_backoff_survives_replay_and_distinguishes_account(self):
         self.assertEqual('temporary', support.service_kind('API error: 503'))

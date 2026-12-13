@@ -305,7 +305,12 @@ class Liveness(unittest.TestCase):
         (self.p/'.lemvo-jobs.json').write_text(json.dumps([{'name':'wrong-identity','run_id':'r1',
             'pid':os.getpid(),'pid_start':'impossible','done_file':'missing.json'}]))
         proc=self.start('--engine','claude','--mode','unattended',FAKE_DONE='1')
-        self.assertTrue(self.until(lambda:proc.poll() is not None))
+        # Bound recognition itself. Settling the CLI response and final accounting
+        # after the event can legitimately take longer on a shared CPU.
+        paths = lambda: list((self.p/'.lemvo-receipts').glob('*.json'))
+        self.assertTrue(self.until(lambda: bool(paths())))
+        self.assertEqual(['ended'], [json.loads(p.read_text())['status'] for p in paths()])
+        self.assertEqual(0, proc.wait(timeout=20))
         self.assertEqual(len(self.calls()),1)
 
     def test_long_turn_steer_retained_then_delivered_next_turn(self):

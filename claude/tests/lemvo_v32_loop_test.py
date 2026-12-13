@@ -2023,16 +2023,17 @@ class LemvoV32LoopTests(unittest.TestCase):
             {'exp_id': 'e_noimp', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.5, 'outcome': 'no improvement'},
             {'exp_id': 'e_mix', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.6, 'outcome': 'EXPLORATORY_NUMERICAL_PASS_QUALITY_FAIL'},
             {'exp_id': 'e_keep', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.7, 'outcome': 'KEEP'},
+            {'exp_id': 'e_gain', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.7, 'baseline_metric': 0.5, 'outcome': 'KEEP'},
             {'exp_id': 'e_oom', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': None, 'outcome': 'OOM'},
             {'exp_id': 'e_comp', 'family_id': 'f1', 'intervention_tier': 'T2', 'metric': 0.93, 'status': 'completed'},
         ]
         (fork_src / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in f_rows) + '\n', encoding='utf-8')
         prov = work.create_clean_branch_workspace(fork_src, branch_name='clean')
-        self.assertEqual([x['exp_id'] for x in prov['conditioned_positives']], ['e_keep'])
+        self.assertEqual([x['exp_id'] for x in prov['conditioned_positives']], ['e_gain'])
         self.assertEqual([x['exp_id'] for x in prov['conditioned_negatives']], ['e_noimp'])
         self.assertEqual([x['exp_id'] for x in prov['mixed_or_tradeoff_observations']], ['e_mix'])
         self.assertEqual([x['exp_id'] for x in prov['implementation_or_runtime_failures']], ['e_oom'])
-        self.assertEqual([x['exp_id'] for x in prov['unadjudicated_observations']], ['e_comp'])
+        self.assertEqual([x['exp_id'] for x in prov['unadjudicated_observations']], ['e_keep', 'e_comp'])
         self.assertEqual(prov['dispatch_owner'], 'child')
 
         # Interim stop rejects placeholder authorization_source='unknown' and stale unattributed retry progress

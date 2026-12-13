@@ -185,27 +185,95 @@ def implementation_record(td, result):
     return target, {'turn_id': dst.name, 'basis': 'source_at_settlement', 'files': files}
 
 
+def verdict_code(text):
+    """Read a label, not the first word of an arbitrary sentence.
+
+    In a result narrative, 'loss', 'error', and 'rejected' may introduce
+    measurements or a statistical test. A standalone code or a delimited
+    decision is different from that prose.
+    """
+    t = re.sub(r'^(?:primary|main)(?:\s+(?:metric|endpoint|outcome|result|verdict))?'
+               r'\s*[:=-]\s*', '', str(text or '').strip(), flags=re.I)
+    head = re.split(r'\s*(?:[:;|,]|\s[-–—]\s)\s*', t, 1)[0].strip().rstrip('.!')
+    if head.lower() in ('loss', 'error') and re.match(r'^(?:loss|error)\s*:\s*[-+.\d]', t, re.I):
+        return ''
+    if re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_-]*', head):
+        return head.lower()
+    # Legacy shorthand, e.g. "DISCARD below the matched baseline".
+    match = re.match(r'^(discard|fail|abort|oom|keep)\s+', t, re.I)
+    return match.group(1).lower() if match else ''
+
+
+def rejected_variant(text):
+    return verdict_code(text) in ('discard', 'discarded', 'reject', 'rejected',
+                                  'reject_variant', 'discard_variant')
+
+
 def explicit_negative(text):
-    """Terminal verdicts, not incidental words such as 'rejected the null'."""
-    t = str(text or '').strip().lower()
+    code = verdict_code(text)
+    if rejected_variant(text) or code in (
+            'fail', 'failed', 'failure', 'loss', 'losing', 'lost', 'null',
+            'regressed', 'worse', 'negative_or_inconclusive', 'no_gain',
+            'negative', 'no_improvement', 'inconclusive', 'not_significant'):
+        return True
     return bool(re.match(
         r'^(?:(?:primary|main)(?:\s+(?:metric|endpoint|outcome|result))?\s*[:=-]?\s*)?'
-        r'(?:discard(?:ed)?|fail(?:ed|ure)?|rejected(?!\s+(?:the\s+)?null\b)|loss|losing|'
-        r'null(?!\s+hypothesis\b)|regressed|worse|no improvement|negative_or_inconclusive)'
-        r'(?:\b|[_:])', t))
+        r'(?:no improvement|no gain|failed to reject|did not improve|lost to|worse than|'
+        r'null (?:on primary|hypothesis_\d+ eliminated)|'
+        r'reject(?:ed)? (?:this |the )?(?:run|variant|method)|'
+        r'(?:rejected|discarded) (?:the )?(?:variant|candidate|method|proposal))\b',
+        str(text or '').strip(), re.I))
+
+
+def primary_negative(row):
+    """A verdict has a subject. Do not transfer a side result to the primary."""
+    for k in ('primary_verdict', 'verdict', 'outcome'):
+        for clause in re.split(r'[;|]|\.\s+', str(field(row, k) or '')):
+            if k != 'primary_verdict' and re.search(
+                    r'\b(?:secondary|auxiliary|sub-?metric|guard metric|unchanged subset|invariant subset)\b',
+                    clause, re.I):
+                continue
+            if explicit_negative(clause):
+                return True
+    return False
+
+
+PENDING_STATES = frozenset(('running', 'pending', 'dispatched', 'queued', 'active', 'in_progress',
+                            'loading', 'training', 'evaluating', 'evaluation_pending',
+                            'planned', 'unstarted', 'draft', 'trained_unevaluated'))
+
+
+def pending(row):
+    """A partial scalar in a progress message is never a finished measurement."""
+    for src in (row, obj(row.get('result')), obj(row.get('measurement'))):
+        st = str(src.get('status') or src.get('outcome') or '').strip().lower()
+        if (st in PENDING_STATES or st.partition(':')[0] in PENDING_STATES or
+                str(src.get('evaluation_pending') or '').lower().strip() in ('true', '1', 'yes') or
+                str(src.get('evaluation_status') or '').lower().strip() in PENDING_STATES):
+            return True
+    return False
 
 
 def invalid(row):
     if not isinstance(row, dict):
         return True
-    for src in (row, obj(row.get('result'))):
+    for src in (row, obj(row.get('result')), obj(row.get('measurement'))):
         if any(str(src.get(k, '')).lower().strip() in ('true', '1', 'yes') for k in
                ('retracted', 'withdrawn', 'superseded', 'implementation_invalid', 'invalidated')):
             return True
         for k in ('status', 'verdict', 'outcome'):
-            if re.match(r'^(?:retracted|withdrawn|superseded|invalid(?:ated)?|implementation_invalid|eng_failure|'
-                        r'cancelled|canceled|failed|error|crashed|aborted)(?:$|[\s:;_-])',
-                        str(src.get(k) or '').strip().lower()):
+            text = str(src.get(k) or '').strip().lower()
+            if k == 'status':
+                text = re.split(r'[\s:;]', text, 1)[0]
+            else:
+                text = verdict_code(src.get(k))
+            if (text in ('retracted', 'withdrawn', 'superseded', 'invalid', 'invalidated',
+                        'implementation_invalid', 'eng_failure', 'cancelled', 'canceled',
+                        'failed', 'error', 'crash', 'crashed', 'oom', 'aborted', 'abort',
+                        'metric_error', 'metric-error', 'timeout', 'timed_out')
+                    or re.match(r'^(?:retracted|withdrawn|superseded|invalidated|implementation_invalid|'
+                                r'eng_failure|cancelled|canceled|crashed|aborted)[_-]', text)
+                    or (k == 'status' and re.match(r'^(?:failed|error|invalid)[_-]', text))):
                 return True
     return disputed(row)
 
@@ -241,6 +309,31 @@ def compatible(a, b):
 def reference_id(row):
     return str(field(row, 'baseline_exp_id', 'comparator_exp_id', 'baseline_run_id',
                      'reference_exp_id', 'comparator_run_id') or '').strip()
+
+
+def primary_value(row):
+    """Use the same finite scalar for a candidate and its named reference."""
+    val = field(row, 'metric')
+    if val is not None:
+        return finite(val)
+    name = field(row, 'metric_name') or 'primary'
+    return finite(obj(field(row, 'metrics')).get(str(name)))
+
+
+def reference_matches(row, other):
+    """Exact aliases only. Never borrow the CI of e.g. ref_10 for ref_1."""
+    if not other or pending(other) or invalid(other) or other.get('_retracted') or not compatible(row, other):
+        return False
+    rid = reference_id(row)
+    aliases = run_ids(other)
+    if not aliases or rid not in aliases or run_ids(row) & aliases:
+        return False
+    name = field(row, 'comparator')
+    if isinstance(name, str) and re.fullmatch(r'[\w.-]+', name.strip()):
+        labels = aliases | {str(field(other, 'family_id') or ''), str(other.get('name') or '')}
+        if name.strip().lower() not in ('anchor', 'best', 'champion', 'matched_comparator', 'baseline') and name.strip() not in labels:
+            return False
+    return primary_value(other) is not None
 
 
 def run_ids(row):
@@ -293,7 +386,33 @@ def mini(row, contract, split, metric_name, direction, noise, ci, endpoints, cos
             'run_ids': sorted(run_ids(row)), 'diagnostic': bool(diagnostic)}
 
 
-def brief(events, primary=None, active=None, issues=()):
+def unassigned_values(row):
+    """Retain multi-arm values from older/local logs without choosing a winner.
+
+    The metric name inside 'conditions' describes the experiment. It does not
+    identify which of several numbers is the primary result or its direction.
+    """
+    scope = obj(row.get('conditions'))
+    label = scope.get('metric_name') or scope.get('metric')
+    if (not isinstance(label, str) or not label.strip() or pending(row) or invalid(row)
+            or pending(scope) or obj(scope.get('config_check')).get('status') == 'mismatch'):
+        return None
+    fields = {}
+    for key, val in row.items():
+        if (key.startswith('_') or key in ('seed', 'id', 'step', 'iteration', 'fold', 'n', 'round',
+                                             'index', 'epoch', 'time', 'timestamp', 'run_id', 'exp_id')
+                or len(key) > 64 or not isinstance(val, (int, float)) or finite(val) is None):
+            continue
+        fields[key] = val
+        if len(fields) == 6:
+            break
+    if fields:
+        return {'id': str(row.get('run_id') or row.get('exp_id') or '')[:100],
+                'split': str(scope.get('split') or row.get('split') or '')[:60],
+                'measure': label[:96], 'reported_values': fields}
+
+
+def brief(events, primary=None, active=None, issues=(), unassigned=()):
     """Bound model context, retain a full semantic fingerprint for replay invalidation."""
     groups = {}
     for pos, event in enumerate(events):
@@ -333,10 +452,12 @@ def brief(events, primary=None, active=None, issues=()):
                          observed_advances=sum(bool(ev.get('observed_advance')) for ev in series),
                          noise_band=series[-1].get('noise_band'),
                          breakthroughs=sum(bool(ev.get('bt')) for ev in series)))
+    local = list(unassigned[-4:])
     return {'series': rows, 'other_scopes': max(0, len(groups) - len(rows)),
+            'unassigned_reports': local,
             'latest_qualitative': [short(e) for e in events if e.get('qualitative')][-2:],
             'implementation_issues': list(issues)[-3:],
-            'evidence_id': digest([events, issues])}
+            'evidence_id': digest([events, issues, local] if local else [events, issues])}
 
 
 def row_key(row):
@@ -365,6 +486,56 @@ def metric_values(metrics):
     return sorted(values)
 
 
+def reported_work(previous, result, metrics, new_rows, work):
+    """Bounded recall of local observations not represented in the experiment table.
+
+    A worker can evaluate in process and never submit a job. Keep those reports
+    visible across handoffs, separate from the authoritative comparison ledger.
+    This buffer cannot award credit, reset a stall, authorize or close a branch.
+    """
+    tid = str(result.get('turn_id') or '')
+    earlier = previous.get('reported_work')
+    trail = [v for v in earlier[-4:] if isinstance(v, dict) and v.get('turn') != tid
+             and isinstance(v.get('observations'), list)] if isinstance(earlier, list) else []
+    if not work or not tid:
+        return trail
+    # Only keep evidence from this recent run of local work. Do not let stale
+    # summaries outlive a correction in the actual ledger.
+    if new_rows or result.get('invalid_observation') or invalid(result):
+        return []
+    if result.get('status') == 'waiting' or result.get('source') != 'explicit-work-result':
+        return trail
+    def short(value, limit):
+        return ' '.join(str(value or '').split())[:limit]
+    items = []
+    for m in (metrics if isinstance(metrics, list) else [metrics])[:64]:
+        if not isinstance(m, dict) or invalid(m) or pending(m):
+            continue
+        pairs = [(m['name'], m.get('value'))] if m.get('name') else metric_values(m)
+        for name, value in pairs:
+            number = finite(value)
+            if number is None:
+                continue
+            item = {'name': short(name, 64), 'value': number}
+            cond = short(m.get('condition') or m.get('conditions') or m.get('split'), 128)
+            if cond:
+                item['condition'] = cond
+            items.append(item)
+        if len(items) >= 64:
+            break
+    if not items:
+        return trail
+    # Keep both ends of a multi-arm report. The complete source stays on disk.
+    sample = items if len(items) <= 4 else items[:2] + items[-2:]
+    rec = {'turn': tid[:100], 'work_status': result.get('status'),
+           'observations': sample, 'reported': short(result.get('summary'), 220)}
+    if result.get('limitations'):
+        rec['caveat'] = short(result['limitations'], 140)
+    if result.get('settled_source_id'):
+        rec['source_id'] = result['settled_source_id']
+    return trail[-3:] + [rec]
+
+
 def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
                      local_change, implementation, current_turn):
     """A rolling view of the parent question, independent of worker subtask names.
@@ -389,7 +560,7 @@ def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
     new_values = bool(token and token not in (prior.get('value_keys') or []))
     named_hit = new_values and any(relevant(name) for name, val in values)
     def addresses_target(r):
-        if invalid(r):
+        if invalid(r) or pending(r):
             return False
         if any(relevant(k) for k, v in metric_values(field(r, 'metrics'))):
             return True

@@ -235,22 +235,11 @@ def _load_exp_ledger_state(root):
     if not exp_path.is_file():
         return {}, False
     records = {}
-    has_rows = False
-    try:
-        lines = exp_path.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
-        return {}, False
-    for line in lines:
-        s = line.strip()
-        if not s or not s.startswith('{'):
-            continue
-        try:
-            row = json.loads(s)
-        except ValueError:
-            continue
-        if not isinstance(row, dict):
-            continue
-        has_rows = True
+    # Apply exactly the same dispatch/final and erratum semantics as the
+    # strategy engine, while restricting a paper claim to the primary ledger.
+    strategy = _lc.load_sibling(__file__, 'research-strategy.py')
+    rows = strategy._consolidate_records(strategy._parse_jsonl_records(exp_path))
+    for row in rows:
         row_keys = []
         for k in ('exp_id', 'run_id', 'name'):
             v = str(row.get(k) or '').strip().lower()
@@ -264,18 +253,16 @@ def _load_exp_ledger_state(root):
         # the matching exp_id, without merging unrelated runs by display name.
         if row.get('run_id') or row.get('exp_id'):
             row_keys = [str(row[k]).strip().lower() for k in ('exp_id', 'run_id') if row.get(k)]
-        merged = {}
+        merged = dict(row)
         for rk in row_keys:
             prev = records.get(rk)
             if prev is not None:
-                merged.update(prev)
                 is_ret = is_ret or bool(prev.get('_retracted'))
-        merged.update(row)
         if is_ret:
             merged['_retracted'] = True
         for rk in row_keys + [str(merged[k]).strip().lower() for k in ('exp_id', 'run_id') if merged.get(k)]:
             records[rk] = merged
-    return records, has_rows
+    return records, bool(rows)
 
 
 def _validate_winning_comparator_run(run_id, ledger_records):
@@ -286,26 +273,21 @@ def _validate_winning_comparator_run(run_id, ledger_records):
     if rec.get('_retracted') or _ev.invalid(rec):
         return 'paper_matrix.winning_comparator_runs cites retracted/invalidated run: %s' % run_id
     st = str(rec.get('status') or '').strip().lower()
-    if st in _BAD_WINNING_RUN_STATUSES or any(t in st for t in ('retract', 'invalidat', 'supersed', 'running', 'pending', 'fail', 'crash', 'timeout')):
+    if _ev.pending(rec) or st in _BAD_WINNING_RUN_STATUSES or any(t in st for t in ('retract', 'invalidat', 'supersed', 'running', 'pending', 'fail', 'crash', 'timeout')):
         return 'paper_matrix.winning_comparator_runs run %s has non-winning status=%r' % (run_id, rec.get('status'))
     outcome = str(rec.get('outcome') or rec.get('verdict') or '').strip()
-    if any(re.match(r'^(?:discard(?:ed)?|reject(?:ed)?(?!\s+(?:the\s+)?null\b)|failed|abort(?:ed)?|oom)(?:$|[\s_:-])',
-                    str(rec.get(k) or '').strip(), re.I) for k in ('verdict', 'outcome')):
+    if any(_ev.rejected_variant(_ev.field(rec, k)) for k in ('verdict', 'outcome')):
         return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, outcome)
-    m_val = _ev.finite(_ev.field(rec, 'metric'))
-    if m_val is None and _ev.field(rec, 'metric') is None:
-        m_val = _ev.finite(_ev.obj(_ev.field(rec, 'metrics')).get(_ev.field(rec, 'metric_name') or 'primary'))
+    m_val = _ev.primary_value(rec)
     b_val = _ev.finite(_ev.field(rec, 'baseline_metric', 'comparator_metric'))
-    r_dir = str(rec.get('direction') or 'maximize').strip().lower()
+    r_dir = str(_ev.field(rec, 'direction') or 'maximize').strip().lower()
     ref_id = _ev.reference_id(rec).lower()
     if ref_id:
         ref = ledger_records.get(ref_id)
-        if (not ref or ref is rec or ref.get('_retracted') or _ev.invalid(ref) or not _ev.compatible(rec, ref)
+        if (not _ev.reference_matches(rec, ref)
                 or str(ref.get('status') or '').strip().lower() in _BAD_WINNING_RUN_STATUSES):
             return 'run %s cites a missing, withdrawn, incomplete or incompatible comparator' % run_id
-        b_val = _ev.finite(_ev.field(ref, 'metric'))
-        if b_val is None:
-            return 'run %s comparator has no finite measurement' % run_id
+        b_val = _ev.primary_value(ref)
     delta = _ev.finite(_ev.field(rec, 'delta'))
     if m_val is not None and b_val is not None:
         delta = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
@@ -316,7 +298,7 @@ def _validate_winning_comparator_run(run_id, ledger_records):
         return 'paper_matrix.winning_comparator_runs run %s degraded primary metric without efficiency win (delta=%.4g)' % (run_id, delta)
     # A standalone observation belongs in the results table. Only the
     # specific "winning comparator" label requires evidence of a difference.
-    if not has_eff_win and (delta is None or delta <= 0 or _ev.explicit_negative(outcome)):
+    if not has_eff_win and (delta is None or delta <= 0 or _ev.primary_negative(rec)):
         return 'run %s has no measured comparator gain. Keep the observation in the results table.' % run_id
     return None
 
