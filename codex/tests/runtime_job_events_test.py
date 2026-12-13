@@ -22,6 +22,7 @@ class JobEvents(unittest.TestCase):
     setUp = base.Liveness.setUp
     state = base.Liveness.state
     call = base.Liveness.call
+    launch = base.Liveness.launch
     start = base.Liveness.start
     until = base.Liveness.until
     calls = base.Liveness.calls

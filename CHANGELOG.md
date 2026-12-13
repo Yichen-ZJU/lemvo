@@ -1,3 +1,10 @@
+## 2026-12-13 (v3.5.0) — Autonomous research and recovery
+
+- Compare observed development trends, baselines, costs and open questions within their evaluation conditions. Keep confirmation claims separate. Track work on the parent question across changing local tasks. Preserve working hypotheses when one implementation fails.
+- Carry a short evidence summary into both execution and event-driven advice. Refresh stale advice on changes of evidence or direction. Associate late results with known dispatch windows. Add an optional atomic measurement writer for effective parameters. Retain small, explicitly referenced local source files in the turn directory for recovery when later experiments reuse a path.
+- Deliver eligible guidance and new resource events once, wait for branch ownership, detect repeated warning-only streams and back off transient service failures across restarts. Add an optional Linux `supervise` parent for controller crashes. Explicit turn limits are preserved. Runs without an explicit turn cap no longer stop at 500 turns.
+- Separate read-only desktop reviews from the execution session and reconcile native receipts after successful CLI completion. Existing project modes, authorization boundaries and experiment logs remain in place.
+
 ## 2026-12-10 (v3.4.0) — Paper x InsightPro Joint Scout, Probe-First Direction Frontier & Non-Hijacking Pivot Loop
 
 - **`insightpro-client.py` (Joint `scout` Workflow & Error Isolation)**: added `scout` subcommand combining `paper-search.py` arXiv/alphaXiv retrieval, `paper(by-arxiv)` enrichment (isolating per-paper 4xx errors vs service outages and treating 404 unindexed preprints gracefully), `domains` landscape hits, `collide` (propagating partial-channel errors) + `papers_batch`, explicit `[same-domain]`/`[cross-domain]` collision labels, `.lemvo-evidence/` SHA-256 snapshots, and `--save` output with graceful offline fallback.

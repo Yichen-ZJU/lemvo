@@ -681,6 +681,9 @@ else:
         owner.spawn('lemvo_job_milestone', receipts=recs)
         owner.child.wait(timeout=12)
         owner.consume_stream()
+        # An apparent success in stdout is insufficient until exit is checked.
+        self.assertFalse(json.loads(rp.read_text(encoding='utf-8')).get('consumed'))
+        self.assertTrue(owner.settle_exit())
         prompt_txt = json.loads((batch_root / 'prompts.jsonl').read_text(encoding='utf-8').splitlines()[0])['prompt']
         for mid in ids:
             self.assertIn(mid, prompt_txt)

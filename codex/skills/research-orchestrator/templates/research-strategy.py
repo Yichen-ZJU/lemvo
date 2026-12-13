@@ -29,7 +29,12 @@ import sys
 import tempfile
 
 
-VERSION = '3.4.0'
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lemvo_common as _lc
+_ev = _lc.load_sibling(__file__, 'research-evidence.py')
+
+VERSION = '3.5.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -1951,7 +1956,9 @@ def _extract_charter_and_cost(record):
     )
     planned_eff_re = re.compile(
         r'\b(?:next\s+target|target(?:ed|ing)?|goal|plan(?:ned|ning)?|'
-        r'projected|proposed|aim(?:s|ing)?)\b|'
+        r'projected|proposed|aim(?:s|ing)?|forecast|anticipated|predicted|hypothetical|expected\s+to)\b|'
+        r'\b(?:did|does|do|was|were|is|has|have)\s+not\s+(?:observe|measure|see|reduce|change|fall|cut|speed)|'
+        r'\b(?:not\s+observed|no\s+(?:fall|change|decrease|reduction|speedup|improvement)|expected\s+latency)\b|'
         r'\b(?:would|could|should|might|may)\s+(?:reduce|cut|save|speed|improve|lower|halve|decrease|yield|achieve|drop|bring)\b|'
         r'目标|计划|预计',
         re.I,
@@ -1980,7 +1987,7 @@ def _extract_charter_and_cost(record):
                 c_v = _to_float(src.get(c_key))
                 if b_v is not None and c_v is not None and b_v > 0 and c_v > 0:
                     structured_latency_observed = True
-                if b_v and c_v and b_v > 0 and c_v < b_v:
+                if b_v and c_v and b_v > c_v > 0:
                     pct = (b_v - c_v) / b_v * 100.0
                     if pct >= 15.0:
                         eff_pct = round(pct, 1)
@@ -1994,7 +2001,7 @@ def _extract_charter_and_cost(record):
                     eff_pct = round(red, 1)
                     eff_desc = 'cost/latency -%.1f%%' % eff_pct
                     break
-    if not skip_eff and eff_pct is None and not structured_latency_observed and txt and not unmeasured_eff_re.search(txt):
+    if not skip_eff and eff_pct is None and not structured_latency_observed and txt:
         u_pat = '(us|usec|ms|msec|seconds?|secs?|sec|mins?|minutes?|s|\u03bcs|\u00b5s)'
         for sent in re.split(r'(?<!\d)\.(?!\d)|[;\n!?]+', txt):
             sc = sent.strip()
@@ -2002,7 +2009,8 @@ def _extract_charter_and_cost(record):
                 continue
             mt1 = re.search(r'global\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b.*?\bselective\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
             mt2 = re.search(r'selective\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b.*?\bglobal\s+(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
-            mt3 = re.search(r'(\d+(?:\.\d+)?)\s*' + u_pat + r'\s*(?:->|to|down\s+to)\s*(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
+            timing = re.search(r'\b(?:latency|p99|runtime|inference time|wall time|elapsed|time per|seconds per)\b|耗时|时延|延迟', sc, re.I)
+            mt3 = timing and re.search(r'(\d+(?:\.\d+)?)\s*' + u_pat + r'\s*(?:->|to|down\s+to)\s*(\d+(?:\.\d+)?)\s*' + u_pat + r'\b', sc, re.I)
             if mt1:
                 g_num, g_u, s_num, s_u = float(mt1.group(1)), mt1.group(2), float(mt1.group(3)), mt1.group(4)
                 g_sec = g_num * unit_to_sec.get(g_u.lower(), 1.0)
@@ -2983,15 +2991,15 @@ def _is_retracted(record):
     ):
         return True
     st = str(record.get('status') or '').strip().lower()
-    if st in ('retracted', 'invalidated', 'implementation_invalid'):
+    if (st in ('retracted', 'invalidated', 'implementation_invalid', 'superseded', 'withdrawn')
+            or _is_truthy_flag(record.get('withdrawn')) or _is_truthy_flag(record.get('superseded'))
+            or _is_truthy_flag(_ev.obj(record.get('result')).get('retracted'))):
         return True
     verdicts = [str(record.get('verdict') or ''), str(record.get('outcome') or '')]
     if isinstance(record.get('result'), dict):
         verdicts.append(str(record['result'].get('verdict') or ''))
-    txt = ' '.join(verdicts).lower()
-    return any(tok in txt for tok in (
-        'optimization-crippled', 're-scoped', 'implementation_invalid', 'retracted',
-    ))
+    return any(re.match(r'^(optimization-crippled|re-scoped|implementation_invalid|retracted|withdrawn)(?:\b|_)',
+                        v.strip().lower()) for v in verdicts)
 
 
 def _is_rejected_or_invalid_baseline(record):
@@ -2999,7 +3007,7 @@ def _is_rejected_or_invalid_baseline(record):
         return True
     for k in ('status', 'outcome', 'verdict'):
         v = str(record.get(k) or '').strip().lower()
-        if v == 'rejected' or v.startswith('rejected ') or v.startswith('rejected:') or 'eng_failure' in v or 'invalid' in v:
+        if re.match(r'^(?:rejected(?!\s+(?:the\s+)?null\b)|eng_failure|invalid(?:ated)?)(?:\b|_)', v):
             return True
     return False
 
@@ -3257,25 +3265,19 @@ def _extract_ci(record):
 
 
 def _has_null_verdict(record):
-    clauses = []
-    for k in ('outcome', 'verdict', 'detail', 'notes', 'description'):
-        v = record.get(k)
-        if v:
-            clauses.extend(re.split(r'[;|]|\.\s+', str(v)))
-    res = record.get('result')
-    if isinstance(res, dict) and res.get('verdict'):
-        clauses.extend(re.split(r'[;|]|\.\s+', str(res.get('verdict'))))
-    for clause in clauses:
-        low = clause.strip().lower()
-        if not low:
-            continue
-        if any(sec in low for sec in _SECONDARY_ENDPOINT_MARKERS):
-            continue
-        for pat in _NULL_VERDICT_PATTERNS:
-            if pat in low:
-                if pat == 'null on primary' and 'excludes 0' in low and 'significant' in low:
+    # Explicit primary verdicts count. A statistical explanation, sample
+    # exclusion or secondary endpoint in the narrative cannot undo an effect.
+    for src in (record, _ev.obj(record.get('result'))):
+        for key in ('outcome', 'verdict', 'primary_verdict', 'detail', 'notes', 'description'):
+            for clause in re.split(r'[;|]|\.\s+', str(src.get(key) or '')):
+                low = clause.strip().lower()
+                if not low or any(sec in low for sec in _SECONDARY_ENDPOINT_MARKERS):
                     continue
-                return True
+                if key in ('detail', 'notes', 'description') and not re.search(r'\bprimary\b', low):
+                    continue
+                if _ev.explicit_negative(low) or any(low.startswith(p) for p in _NULL_VERDICT_PATTERNS
+                                                      if p not in ('rejected', 'null', 'discard')):
+                    return True
     return False
 
 
@@ -3303,8 +3305,8 @@ def _is_explicit_family_closure(record):
         return True
     if not is_completed(record):
         return False
-    txt = ' '.join(str(record.get(k) or '') for k in ('outcome', 'verdict'))
-    return bool(re.search(r'\[(?:close_family|family_closed)\]', txt, re.I))
+    return any(re.fullmatch(r'\[(?:close_family|family_closed)\]', str(record.get(k) or '').strip(), re.I)
+               for k in ('outcome', 'verdict'))
 
 
 def _is_explicit_family_reopen(record):
@@ -4122,56 +4124,65 @@ def load_supervisor_state(root=Path('.')):
 
 
 def _is_probe_positive_text(rec, out_low_dir):
-    if not out_low_dir:
-        return False
     if _has_null_verdict(rec) or _is_rejected_or_invalid_baseline(rec):
         return False
-    if re.search(r'(?:^|[\s_,;:/-])(?:not|never|un|non)[\s_-]+(?:validated|confirmed|passed|keep)(?:$|[\s_,;:/-])', out_low_dir):
-        return False
-    return bool(re.search(
-        r'(?:^|[\s_,;:/-])(?:keep|pass(?:ed)?|validated|confirmed|promot\w*|success)(?:$|[\s_,;:/-])',
-        out_low_dir,
-    ))
+    # KEEP is a code retention decision. Input integrity is not an empirical claim.
+    if rec.get('probe_validated') is True:
+        return True
+    return bool(re.match(r'^(?:keep[\s,:;-]+)?(?:probe|hypothesis|mechanism)[ _-]+(?:validated|confirmed)'
+                         r'(?:$|[\s,;:/.-])', out_low_dir or '', re.I))
 
 
 def _inspect_insightpro_ledger_status(root):
-    ledger_p = Path(root) / '.lemvo-evidence' / 'ledger.jsonl'
-    if not ledger_p.is_file():
-        return None
-    has_ok = False
-    has_hits = False
-    has_err = False
+    """Only the latest lookup batch can support a legacy --insightpro-checked."""
+    path = Path(root) / '.lemvo-evidence' / 'ledger.jsonl'
     try:
-        lines = ledger_p.read_text(encoding='utf-8', errors='replace').splitlines()
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return None
-    for line in lines:
-        s = line.strip()
-        if not s or not s.startswith('{'):
-            continue
+    query = None
+    channels = set()
+    checked = False
+    for line in reversed(lines):
         try:
-            row = json.loads(s)
+            row = json.loads(line)
         except ValueError:
             continue
         if not isinstance(row, dict):
             continue
-        st = row.get('status')
-        if st == 'error' or str(st or '').startswith('err'):
-            has_err = True
-        elif st == 200 or st == '200' or st == 'ok':
-            has_ok = True
-            for k in ('entry_ids_returned', 'paper_ids_returned', 'domain_ids_returned', 'arxiv_ids_returned'):
-                vals = row.get(k)
-                if isinstance(vals, list) and vals:
-                    has_hits = True
-                    break
-    if has_hits:
-        return 'checked_hits'
-    if has_ok:
+        cmd = row.get('cmd')
+        if cmd not in ('search', 'semantic'):
+            continue
+        q = _ev.obj(row.get('params')).get('q')
+        if query is not None and (q != query or cmd in channels):
+            break
+        channels.add(cmd)
+        query = q or ''
+        if str(row.get('status')) not in ('200', 'ok'):
+            continue
+        sha = str(row.get('sha256') or '')
+        if not re.fullmatch('[a-f0-9]{64}', sha):
+            continue
+        try:
+            data = (path.parent / 'snapshots' / (sha + '.json')).read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(data).hexdigest() != sha:
+            continue
+        checked = True
+        if row.get('entry_ids_returned') or row.get('paper_ids_returned'):
+            return 'checked_hits'
+    if checked:
         return 'checked_empty'
-    if has_err:
-        return 'unavailable'
-    return None
+    return 'unavailable' if channels else None
+
+
+def frontier_revision(doc):
+    if not doc:
+        return ''
+    return _ev.digest([doc.get('active_direction_id'), doc.get('epoch'), doc.get('topic'),
+                       [{k: v for k, v in d.items() if k not in ('created_utc', 'updated_utc')}
+                        for d in doc.get('directions', [])]])[:20]
 
 
 def _clean_str_list(val, limit=24):
@@ -4234,6 +4245,8 @@ def _normalize_direction_entry(raw, default_priority=1, default_probe_budget=3):
         'source_refs': _clean_str_list(raw.get('source_refs'), limit=24),
         'lessons': _clean_str_list(raw.get('lessons'), limit=24),
         'reopen_when': str(raw.get('reopen_when') or '').strip(),
+        'activation_epoch': raw.get('activation_epoch'),
+        'deactivation_epoch': raw.get('deactivation_epoch'),
         'exp_count_at_activation': exp_act,
         'exp_count_at_deactivation': exp_deact,
         'created_utc': str(raw.get('created_utc') or ts_now),
@@ -4268,9 +4281,22 @@ def load_directions(root=Path('.')):
         'topic': str(raw.get('topic') or '').strip(),
         'active_direction_id': active_id,
         'directions': entries,
+        'dispatch_epochs': _ev.obj(raw.get('dispatch_epochs')),
+        'epoch': max(0, int(_to_float(raw.get('epoch')) or 0)),
         'pivot_history': [p for p in piv_hist if isinstance(p, dict)],
         'updated_utc': str(raw.get('updated_utc') or now_utc()),
     }
+
+
+def _next_epoch(root, doc):
+    # The caller holds the direction lock. Keep one first-seen index for the
+    # entire frontier, including launches still waiting on their first result.
+    before = int(doc.get('epoch') or 0)
+    known = doc.setdefault('dispatch_epochs', {})
+    for key in _ev.seen_at_boundary(root, load_experiments(root)):
+        known.setdefault(key, before)
+    doc['epoch'] = before + 1
+    return doc['epoch']
 
 
 def upsert_direction(root, direction_id, title=None, priority=None, status=None,
@@ -4373,9 +4399,19 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
         if (new_st in ('probing', 'active') and prev_st not in ('probing', 'active')) or (
             set_active and new_st in ('probing', 'active') and doc.get('active_direction_id') != entry['id']
         ):
+            entry['activation_epoch'] = _next_epoch(root, doc)
+            entry['deactivation_epoch'] = None
+            if set_active:
+                for old in dirs:
+                    if old['id'] != entry['id'] and old['id'] == doc.get('active_direction_id'):
+                        old['deactivation_epoch'] = entry['activation_epoch']
+                        old['exp_count_at_deactivation'] = cur_completed
+                        if old['status'] in ('active', 'probing'):
+                            old['status'] = 'parked'
             entry['exp_count_at_activation'] = cur_completed
             entry['exp_count_at_deactivation'] = None
         elif new_st in ('exhausted', 'parked') and prev_st not in ('exhausted', 'parked'):
+            entry['deactivation_epoch'] = _next_epoch(root, doc)
             entry['exp_count_at_deactivation'] = cur_completed
 
         entry['updated_utc'] = ts_now
@@ -4397,7 +4433,7 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
 
 def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
                     to_status='probing', reason='', lessons=None,
-                    reopen_when='', insightpro_checked=False, insightpro_status=None):
+                    reopen_when='', insightpro_checked=False, insightpro_status=None, expected_revision=None):
     root = Path(root)
     f_st = str(from_status or 'exhausted').strip().lower()
     t_st = str(to_status or 'probing').strip().lower()
@@ -4417,6 +4453,8 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
         doc = load_directions(root)
         if doc is None or not doc.get('directions'):
             raise ValueError('No direction frontier found in %s' % (root / DIRECTIONS_FILE))
+        if expected_revision and frontier_revision(doc) != expected_revision:
+            raise ValueError('Stale pivot suggestion. The registry changed. Read direction-list for current alternatives.')
         dirs = list(doc['directions'])
 
         from_entry = None
@@ -4429,6 +4467,8 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
             if from_id and from_entry is None:
                 raise ValueError('Source direction not found: %s' % from_id)
 
+        if from_id and doc.get('active_direction_id') and from_entry['id'] != doc['active_direction_id']:
+            raise ValueError('Stale pivot: active direction has changed since this suggestion')
         to_entry = None
         to_raw = str(to_id or '').strip()
         if not to_raw or to_raw.lower() in ('next', 'auto'):
@@ -4436,11 +4476,6 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
                 d for d in dirs
                 if d.get('status') == 'queued' and (from_entry is None or d['id'] != from_entry['id'])
             ]
-            if not cands:
-                cands = [
-                    d for d in dirs
-                    if d.get('status') == 'parked' and (from_entry is None or d['id'] != from_entry['id'])
-                ]
             if cands:
                 cands.sort(key=lambda d: (int(d.get('priority') or 99), d['id']))
                 to_entry = cands[0]
@@ -4451,11 +4486,15 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
                     break
 
         if to_entry is None:
-            raise ValueError('No target queued/parked direction available for pivot (to=%r)' % to_id)
+            raise ValueError('No queued target for auto pivot. Name a parked target explicitly to reopen (to=%r)' % to_id)
         if from_entry is not None and to_entry['id'] == from_entry['id']:
             raise ValueError('Cannot pivot direction %s to itself' % to_entry['id'])
+        if (to_entry.get('status') in ('parked', 'exhausted') and not expected_revision
+                and not to_entry.get('reopen_when') and any(d.get('status') == 'queued' for d in dirs)):
+            raise ValueError('Target is no longer queued. To revisit it explicitly, use the current frontier revision or direction-upsert.')
 
         ts_now = now_utc()
+        epoch = _next_epoch(root, doc)
         scoped_lessons = _clean_str_list(lessons or [], limit=24)
         if from_entry is not None:
             from_entry['status'] = f_st
@@ -4463,9 +4502,12 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
                 from_entry['lessons'] = _clean_str_list(list(from_entry.get('lessons') or []) + scoped_lessons, limit=24)
             if str(reopen_when or '').strip():
                 from_entry['reopen_when'] = str(reopen_when).strip()
+            from_entry['deactivation_epoch'] = epoch
             from_entry['exp_count_at_deactivation'] = cur_completed
             from_entry['updated_utc'] = ts_now
 
+        to_entry['activation_epoch'] = epoch
+        to_entry['deactivation_epoch'] = None
         to_entry['status'] = t_st
         to_entry['exp_count_at_activation'] = cur_completed
         to_entry['exp_count_at_deactivation'] = None
@@ -4475,23 +4517,16 @@ def pivot_direction(root, from_id=None, to_id=None, from_status='exhausted',
         doc['updated_utc'] = ts_now
         allowed_ip_st = ('checked_hits', 'checked_empty', 'unavailable', 'not_checked')
         raw_ip_st = str(insightpro_status or '').strip().lower()
-        if raw_ip_st in allowed_ip_st:
+        if raw_ip_st in ('not_checked', 'unavailable'):
             eff_ip_status = raw_ip_st
-            eff_ip_checked = eff_ip_status in ('checked_hits', 'checked_empty')
-        elif bool(insightpro_checked):
-            ledger_st = _inspect_insightpro_ledger_status(root)
-            if ledger_st == 'unavailable':
-                eff_ip_status = 'unavailable'
-                eff_ip_checked = False
-            elif ledger_st in ('checked_hits', 'checked_empty'):
-                eff_ip_status = ledger_st
-                eff_ip_checked = True
-            else:
-                eff_ip_status = 'claimed_no_ledger'
-                eff_ip_checked = True
+        elif insightpro_checked or raw_ip_st in allowed_ip_st:
+            reported = _inspect_insightpro_ledger_status(root)
+            eff_ip_status = reported or 'not_checked'
+            if raw_ip_st == 'checked_empty' and reported == 'checked_hits':
+                eff_ip_status = 'not_checked'
         else:
             eff_ip_status = 'not_checked'
-            eff_ip_checked = False
+        eff_ip_checked = eff_ip_status in ('checked_hits', 'checked_empty')
         piv_hist = list(doc.get('pivot_history') or [])
         piv_hist.append({
             'ts': ts_now,
@@ -4555,7 +4590,16 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
                 belongs = True
             if not belongs:
                 continue
-            if ev['seq_idx'] >= exp_act and (exp_deact is None or ev['seq_idx'] < int(exp_deact)):
+            keys = ev.get('run_ids') or []
+            index = doc.get('dispatch_epochs') or {}
+            generation = min([index[k] for k in keys if type(index.get(k)) is int] or [doc.get('epoch', 0)])
+            # Counts are retained only for legacy windows and rows without identity.
+            start = d.get('activation_epoch')
+            stop = d.get('deactivation_epoch')
+            began = generation >= start if keys and type(start) is int else ev['seq_idx'] >= exp_act
+            ended = generation >= stop if keys and type(stop) is int else (
+                exp_deact is not None and ev['seq_idx'] >= int(exp_deact))
+            if began and not ended:
                 matched_evs.append(ev)
             else:
                 prior_evs.append(ev)
@@ -4577,7 +4621,9 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
             if fid.lower() in linked_low and finfo.get('completed_runs', 0) > 0
         ]
         all_fams_sat = bool(
-            linked_low and matched_fams and all(
+            len(nb_evs) >= int(pol.get('family_saturation_runs') or 5)
+            and non_bt_streak >= int(pol.get('family_saturation_runs') or 5)
+            and linked_low and matched_fams and all(
                 finfo.get('status') in ('SATURATED', 'CLOSED') for finfo in matched_fams
             )
         )
@@ -4589,6 +4635,7 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
             'breakthroughs': bts,
             'efficiency_gains': eff_wins,
             'positive_signals': pos_sigs,
+            'observed_advances': sum(bool(ev.get('observed_advance')) for ev in nb_evs),
             'probe_positive_signals': probe_pos,
             'non_breakthrough_streak': non_bt_streak,
             'all_linked_families_saturated': all_fams_sat,
@@ -4612,7 +4659,7 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
     exhausted = sorted([d for d in enriched if d.get('status') == 'exhausted'], key=lambda x: (int(x.get('priority') or 99), x['id']))
     promoted = sorted([d for d in enriched if d.get('status') == 'promoted'], key=lambda x: (int(x.get('priority') or 99), x['id']))
 
-    has_backup = bool(queued or parked)
+    has_backup = bool(queued)
     pivot_suggested = False
     pivot_reasons = []
     pivot_escalation_armed = False
@@ -4647,6 +4694,7 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
 
     return {
         'exists': True,
+        'revision': frontier_revision(doc),
         'topic': doc.get('topic') or '',
         'active_direction_id': active_id,
         'active_direction': active_dir,
@@ -4654,11 +4702,15 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
         'parked_directions': parked,
         'exhausted_directions': exhausted,
         'promoted_directions': promoted,
-        'next_queued_direction': queued[0] if queued else (parked[0] if parked else None),
+        'next_queued_direction': queued[0] if queued else None,
         'pivot_count': len(doc.get('pivot_history') or ()),
         'pivot_suggested': pivot_suggested,
         'pivot_reasons': pivot_reasons,
         'pivot_escalation_armed': pivot_escalation_armed,
+        'evidence_review_due': bool(active_dir and active_dir.get('observed_advances')
+                                    and not active_dir.get('breakthroughs')
+                                    and active_dir.get('non_breakthrough_streak', 0) < piv_thr
+                                    and active_dir['completed_runs'] >= 2 * piv_thr),
         'directions': enriched,
         'pivot_history': (doc.get('pivot_history') or [])[-10:],
     }
@@ -4684,7 +4736,7 @@ def analyze(root=Path('.')):
     declared_metrics = tuple(pol.get('declared_metrics') or ())
     dirs_by_metric_scope = {}
     for rec in records:
-        if _is_engineering_smoke(rec):
+        if _is_engineering_smoke(rec) or _ev.invalid(rec):
             continue
         rdir = _normalize_direction(rec.get('direction'))
         if rdir is None and isinstance(rec.get('higher_is_better'), bool):
@@ -4692,7 +4744,7 @@ def analyze(root=Path('.')):
         if not rdir:
             continue
         res_d = rec.get('result') if isinstance(rec.get('result'), dict) else {}
-        ec = str(rec.get('eval_contract') or res_d.get('eval_contract') or 'default')
+        ec = _ev.scope_contract(rec)
         sp = str(rec.get('split') or res_d.get('split') or 'default')
         _, mk, _ = _extract_observations(rec, declared_metrics=declared_metrics)
         if mk:
@@ -4743,6 +4795,8 @@ def analyze(root=Path('.')):
     noise_band = pol['noise_band']
 
     anchors_by_scope = {}
+    observed_marks = {}
+    implementation_issues = []
     scope_baselines = {}
     scope_endpoint_baselines = {}
     primary_scope_key = None
@@ -4862,6 +4916,10 @@ def analyze(root=Path('.')):
                     logged_result_stems.add(app.stem.lower())
                     if app.name.lower() == 'summary.json' and app.parent.name:
                         logged_result_stems.add(app.parent.name.lower())
+        if _ev.disputed(rec):
+            implementation_issues.append({'exp_id': exp_id, 'reason': 'effective_config_mismatch',
+                                          'keys': _ev.config_check(rec).get('conflicts', [])})
+            continue
         tier, tier_src = infer_tier(rec)
         fam, _ = infer_family(rec)
         eng_smoke = _is_engineering_smoke(rec)
@@ -4880,7 +4938,7 @@ def analyze(root=Path('.')):
                 })
 
         res_dict = rec.get('result') if isinstance(rec.get('result'), dict) else {}
-        eval_contract = str(rec.get('eval_contract') or res_dict.get('eval_contract') or 'default')
+        eval_contract = _ev.scope_contract(rec)
         split = str(rec.get('split') or res_dict.get('split') or 'default')
 
         metric, metric_name, collected_endpoints = _extract_observations(rec, declared_metrics=declared_metrics)
@@ -4959,9 +5017,9 @@ def analyze(root=Path('.')):
             if tier not in finfo['tiers']:
                 finfo['tiers'].append(tier)
 
-        if _is_explicit_family_closure(rec):
+        if not retracted and _is_explicit_family_closure(rec):
             finfo['explicit_family_closed'] = True
-        elif _is_explicit_family_reopen(rec):
+        elif not retracted and _is_explicit_family_reopen(rec):
             finfo['explicit_family_closed'] = False
 
         if retracted:
@@ -5034,7 +5092,7 @@ def analyze(root=Path('.')):
                             'direction_id': str(rec.get('direction_id') or '').strip(),
                             'tier': tier,
                             'metric': None,
-                            'qualitative': True,
+                            'qualitative': True, 'run_ids': sorted(_ev.run_ids(rec)),
                             'is_baseline': q_is_base,
                             'bt': False,
                             'efficiency_win': bool(charter_cost['efficiency_desc']),
@@ -5245,10 +5303,26 @@ def analyze(root=Path('.')):
                     'baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_dir
                 )
             )
-            probe_pos = bool(
-                bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos
-                or _is_probe_positive_text(rec, out_low_dir)
-            )
+            # An improving measured series can merit another experiment even
+            # before a confirmatory claim is warranted. Keep a separate high-water
+            # mark so repeating a value cannot reset stagnation indefinitely.
+            comparable = bool(fid_cls == 'real_or_standard' and not diag_rec
+                              and not is_dup_rec and not _has_duplicate_marker(rec)
+                              and not _is_rejected_or_invalid_baseline(rec)
+                              and not _has_null_verdict(rec) and not _ev.invalid(rec))
+            prior_mark = observed_marks.get(scope_key)
+            if prior_mark is None:
+                prior_mark = _to_float(_ev.field(rec, 'baseline_metric'))
+            gain = None if prior_mark is None else (prior_mark - metric if rec_dir == 'minimize' else metric - prior_mark)
+            row_band = _to_float(rec.get('noise_band'))
+            band = max(0.0, row_band if row_band is not None else noise_band or 0)
+            advanced = bool(comparable and not is_baseline_row and gain is not None and gain > band + 1e-12)
+            if comparable and (prior_mark is None or advanced or (is_baseline_row and gain and gain > 0)):
+                observed_marks[scope_key] = metric
+            elif prior_mark is not None:
+                observed_marks.setdefault(scope_key, prior_mark)
+            positive = bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos or advanced)
+            probe_pos = bool(positive or _is_probe_positive_text(rec, out_low_dir))
             completed_run_events.append({
                 'seq_idx': len(completed_run_events),
                 'exp_id': exp_id,
@@ -5261,7 +5335,10 @@ def analyze(root=Path('.')):
                 'bt': bool(bt),
                 'efficiency_win': bool(has_efficiency_win),
                 'charter_pass': bool(charter_cost['charter_pass']),
-                'positive_signal': bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos),
+                'positive_signal': positive,
+                'observed_advance': advanced,
+                **_ev.mini(rec, eval_contract, split, m_key, rec_dir, band,
+                           _extract_ci(rec), merged_endpoints, charter_cost, diag_rec),
                 'probe_positive': probe_pos,
                 'outcome': str(rec.get('outcome') or rec.get('verdict') or ''),
             })
@@ -5270,7 +5347,7 @@ def analyze(root=Path('.')):
             if (
                 not diag_smoke
                 and tier == 'T2'
-                and not bt
+                and not positive
                 and finfo['breakthroughs'] == 0
                 and finfo['completed_runs'] > (audit_inc_budget + pol['family_saturation_runs'])
             ):
@@ -5286,7 +5363,7 @@ def analyze(root=Path('.')):
                     'family_id': fam,
                     'reason': 'same_family_post_saturation_churn',
                 })
-            finfo['recent_outcomes'].append({'bt': bt})
+            finfo['recent_outcomes'].append({'bt': bt, 'progress': positive})
 
             if cur_anchor is None:
                 if not _is_rejected_or_invalid_baseline(rec):
@@ -5310,7 +5387,7 @@ def analyze(root=Path('.')):
                 elif not (tier == 'T0' and ('baseline' in exp_id.lower() or exp_id == 'base') and completed_experiments <= 2):
                     if _is_rejected_or_invalid_baseline(rec) or (len(anchors_by_scope) > 1 and (fid_cls == 'toy_or_micro' or diag_rec)):
                         incremental_streak += 1
-            elif bt or has_efficiency_win:
+            elif bt or has_efficiency_win or advanced:
                 if bt:
                     finfo['breakthroughs'] += 1
                     anchors_by_scope[scope_key] = {'value': metric, 'exp_id': exp_id, 'family_id': fam}
@@ -5433,7 +5510,7 @@ def analyze(root=Path('.')):
         elif has_t2_t3 and 0 < cruns < inc_budget:
             finfo['status'] = 'INCUBATING'
             finfo['incubation_remaining'] = max(0, inc_budget - cruns)
-        elif cruns >= sat_runs and not any(x['bt'] for x in recent):
+        elif cruns >= sat_runs and not any(x['progress'] for x in recent):
             finfo['status'] = 'SATURATED'
             finfo['incubation_remaining'] = 0
         else:
@@ -5952,6 +6029,9 @@ def analyze(root=Path('.')):
         'repeated_blocker_detected': repeated_blocker_detected,
         'repeated_blocker_armed': repeated_blocker_armed,
         'direction_events_count': len(completed_run_events),
+        'evidence_brief': _ev.brief(completed_run_events, primary_scope_key,
+                                    direction_frontier.get('active_direction_id'), implementation_issues),
+        'implementation_issues': implementation_issues[-20:],
         'direction_frontier': direction_frontier,
         'direction_pivot_suggested': bool(direction_frontier['pivot_suggested']),
         'direction_pivot_escalation_armed': bool(direction_frontier['pivot_escalation_armed']),
@@ -6737,6 +6817,7 @@ def main(argv=None):
     p.add_argument('--lesson', action='append', default=[])
     p.add_argument('--reopen-when', default='')
     p.add_argument('--insightpro-checked', action='store_true')
+    p.add_argument('--frontier-revision', default=None, help='Ignore outdated automatic proposals after a direction edit')
     p.add_argument('--insightpro-status', choices=('checked_hits', 'checked_empty', 'unavailable', 'not_checked'), default=None)
 
     p = sub.add_parser('direction-list')
@@ -6868,6 +6949,7 @@ def main(argv=None):
             reopen_when=a.reopen_when,
             insightpro_checked=bool(a.insightpro_checked),
             insightpro_status=a.insightpro_status,
+            expected_revision=a.frontier_revision,
         )
         print(json.dumps(doc, ensure_ascii=False))
         return 0

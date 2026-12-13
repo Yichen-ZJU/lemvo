@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -139,11 +140,15 @@ def _atomic_write_bytes(path, raw_bytes):
     p.parent.mkdir(parents=True, exist_ok=True)
     if p.is_file():
         return
-    tmp = p.parent / ('.tmp-%s-%d' % (p.name, os.getpid()))
-    with tmp.open('wb') as fh:
-        fh.write(raw_bytes)
-        fh.flush()
-    os.replace(str(tmp), str(p))
+    fd, tmp = tempfile.mkstemp(prefix='.ip-', dir=str(p.parent))
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+        os.replace(tmp, str(p))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _locked_append_jsonl(path, obj):
@@ -825,7 +830,8 @@ def _format_human(cmd, res):
         if cols:
             for item in cols:
                 unit_low = str(item.get('unit') or '').strip().lower() if isinstance(item, dict) else ''
-                dom_tag = '[same-domain]' if (unit_low and unit_low in local_dom_ids) else '[cross-domain]'
+                dom_tag = ('[unknown-domain]' if not unit_low or not local_dom_ids else
+                           '[same-domain]' if unit_low in local_dom_ids else '[cross-domain]')
                 lines.append(dom_tag + ' ' + _format_entry_short(item))
         if col_p:
             lines.append('')

@@ -107,6 +107,26 @@ class BridgeTests(unittest.TestCase):
             self.p.rpc({'op': 'put', 'request_id': rid, 'token': 'wrong', 'path': 'candidate.py', 'content_b64': 'YQ=='})
         self.assertFalse((self.project / 'candidate.py').exists())
 
+    def test_review_claim_cannot_write_or_replace_main_session(self):
+        cfg = self.p.config()
+        cfg.setdefault('sessions', {})['windows'] = 'research-session'
+        bridge.atomic(self.p.root / 'config.json', cfg)
+        rid, d, r = self.request(True)
+        request = bridge.read(d / 'request.json')
+        request['read_only'] = True
+        bridge.atomic(d / 'request.json', request)
+        claim = {'request_id': rid, 'token': r['token']}
+        with self.assertRaises(ValueError):
+            self.p.rpc(dict(claim, op='put', path='candidate.py', content_b64='YQ=='))
+        with self.assertRaises(ValueError):
+            self.p.rpc(dict(claim, op='exec', argv=['echo','no']))
+        self.assertFalse((self.project / 'candidate.py').exists())
+        output = b'{"type":"thread.started","thread_id":"review-session"}\n'
+        (d / 'stdout.jsonl').write_bytes(output)
+        self.p.rpc(dict(claim, op='complete', rc=0, hashes={
+            'stdout.jsonl':hashlib.sha256(output).hexdigest(), 'stderr.log':hashlib.sha256(b'').hexdigest()}))
+        self.assertEqual('research-session', self.p.config()['sessions']['windows'])
+
     def test_put_atomic_get_and_path_scope(self):
         self.p.rpc({'op': 'put', 'path': 'sub/result.txt', 'content_b64': base64.b64encode('结果'.encode()).decode()})
         r = self.p.rpc({'op': 'get', 'path': 'sub/result.txt'})
@@ -134,8 +154,11 @@ class BridgeTests(unittest.TestCase):
         self.assertIn('--approve-for-me',approved)
         self.assertNotIn('-s',approved)
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',approved)
+        for flags in (['-s', 'read-only'], ['--sandbox=read-only']):
+            review = bridge.server_arguments(['exec'] + flags + ['resume', 'A', 'prompt'], 'B', 'new', 'auto-review')
+            self.assertEqual(review, ['exec'] + flags + ['new'])
         with self.assertRaises(ValueError):
-            bridge.server_arguments(['exec','-s','read-only','prompt'],None,'new','auto-review')
+            bridge.server_arguments(['exec','-s','read-only','--approve-for-me','prompt'],None,'new','auto-review')
         self.assertNotIn('--approve-for-me',bridge.server_arguments(['exec','-s','read-only','prompt'],None,'new'))
 
     def test_registration_cannot_silently_expand_existing_policy(self):

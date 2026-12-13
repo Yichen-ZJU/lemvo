@@ -32,6 +32,28 @@
 
 进程退出码、运行结果、科学判断分开处理。`rc=0` 不能把未完成训练写成成功；`rc!=0` 不能自动把方向判为负。不存在或截断的结果继续按原有运行恢复处理，不伪造完整结果。
 
+### 让实际运行的参数随结果返回
+
+在实验进程解析默认值、构建实际模型或算法之后，可以用模板中的 `research-evidence.py` 发布结果。示例里的 `actual` 来自实际执行对象，`requested` 来自任务参数。让作业的 `result_file` 指向这个独立文件，每个运行使用自己的路径。
+
+```python
+import runpy
+from pathlib import Path
+
+writer = runpy.run_path(str(Path(templates) / "research-evidence.py"))["write_measurement"]
+writer(result_file, exp_id=run_id, metrics={"accuracy": measured_accuracy},
+       requested_config=requested, effective_config=actual, split="dev",
+       metric_name="accuracy", baseline_exp_id=matched_control)
+```
+
+已知的配置冲突按实现问题处理，修好后可重测同一想法。缺参数的旧作业仍可读取，未记录的设置无法据此证明。用稳定的 `run_id` 关联派发和回执。跨轮对照可用 `baseline_exp_id` 指向实际对照，保留数据、划分、指标、单位与评测口径。结果缺失、已撤回或不同口径时，保留问题待解。
+
+### 留住有用的实现
+
+若本轮显式 `work-result.json` 的 `artifact_refs` 指向项目内的小型源码，控制器会在交接时尝试把它们保存在 `turns/<轮次>/implementation.json`，用 `source_at_settlement` 指向这个文件。可按 `files[相对路径].source` 恢复，并通过对应的 `sha256` 核对内容。下一轮只接收路径。此副本记录结算当时的代码，同一轮里已被覆盖的版本无法还原。需要精确复现时仍应在运行时保存实际参数和版本。
+
+只保留受支持的源码，单个文件最多 256 KiB，每轮最多 12 个、合计 512 KiB。不会归档模型权重、数据集或环境。保留文件与项目同样私密，敏感路径写在 `.lemvo-snapshot-exclude`，或用 `LEMVO_KEEP_TURN_SOURCE=0` 关闭该功能。该设置只影响恢复副本，不改变实验规模、执行或结果。
+
 ## 少读重复材料，保留深入能力
 
 完整训练日志、文献与代码保留在磁盘；默认交接当前配置差异、相关测量、必要错误摘要和原件路径。稳定角色说明与已读规则不需要每轮全文重读；新任务需要或证据不足时，仍读取相应章节和完整原件。

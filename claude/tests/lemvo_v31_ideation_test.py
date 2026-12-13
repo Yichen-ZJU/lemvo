@@ -357,7 +357,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
         self.assertFalse(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
         (self.root / 'logs').mkdir(exist_ok=True)
         (self.root / 'logs/experiments.jsonl').write_text(
-            json.dumps({'exp_id': 'dg-tkd-only', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'status': 'completed', 'charter_target_met': True}) + '\n',
+            json.dumps({'exp_id': 'dg-tkd-only', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'baseline_metric': 50, 'status': 'completed', 'charter_target_met': True}) + '\n',
             encoding='utf-8',
         )
         self.assertTrue(idea_gate.verify_idea_decision(p_pm, root=self.root, mode='paper_matrix')['ok'])
@@ -492,6 +492,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
         with (self.root / 'logs/experiments.jsonl').open('a', encoding='utf-8') as fh:
             fh.write(json.dumps({
                 'exp_id': 'region_zoom_v1_eval',
+                'baseline_metric': 0.60,
                 'family_id': 'region_zoom_v1',
                 'intervention_tier': 'T3',
                 'metric': 0.85,
@@ -731,7 +732,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
             self.assertTrue(res_local['ok'], res_local['errors'])
 
             (self.root / 'logs').mkdir()
-            (self.root / 'logs/experiments.jsonl').write_text(json.dumps({'exp_id': 'prefix_cache_test', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'charter_target_met': True}) + '\n', encoding='utf-8')
+            (self.root / 'logs/experiments.jsonl').write_text(json.dumps({'exp_id': 'prefix_cache_test', 'family_id': 'dg', 'intervention_tier': 'T2', 'metric': 51.13, 'baseline_metric': 50.90, 'charter_target_met': True}) + '\n', encoding='utf-8')
             (self.root / 'paper').mkdir()
             (self.root / 'paper/EVIDENCE_MATRIX.md').write_text('# Matrix\n\n| Method | Score |\n| prefix_cache_test | 51.13 |\n' + ('| x | y |\n' * 8), encoding='utf-8')
 

@@ -21,6 +21,7 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as _lc
+_ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
 
 SENTINEL_KEYS = ('done_file', 'done_path', 'terminal_receipt', 'wait_file')
@@ -391,7 +392,23 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     )
 
     result = {k: obj[k] for k in ('run_id', 'job_id', 'status', 'state', 'exit_code', 'settings',
+                                  'exp_id', 'direction_id', 'dataset', 'metric_name', 'direction', 'baseline_metric',
                                   'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract') if k in obj}
+    effective = _ev.field(obj, 'effective_config', 'resolved_config', 'observed_config')
+    if isinstance(effective, dict):
+        result['config_sha256'] = _ev.digest(effective)
+    requested = _ev.field(job, 'requested_config', 'planned_config')
+    observed_config = dict(obj, requested_config=requested) if isinstance(requested, dict) else obj
+    check = _ev.config_check(observed_config)
+    if check['status'] != 'unknown':
+        result['config_check'] = check
+    if _ev.disputed(observed_config) or _ev.disputed(obj) or str(obj.get('status') or '').lower() == 'implementation_invalid':
+        result['config_check'] = dict(check, status='mismatch')
+        result['reason'] = 'effective_config_mismatch'
+        result['implementation_invalid'] = True
+        if state not in ('running', 'non-terminal'):
+            state = 'failed'
+        metrics_payload = {}
     return {
         'state': state,
         'exit_code': code if is_int_code else None,

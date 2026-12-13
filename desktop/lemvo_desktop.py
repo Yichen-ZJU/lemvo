@@ -175,6 +175,9 @@ class Desktop:
         return p
 
     def model_prompt(self, name, c, r):
+        if r.get('read_only'):
+            return ('Independent read-only review. Use the supplied evidence only. '
+                    'Do not execute tools, modify files, or dispatch work.\n\n' + r['prompt'])
         cli = '%s %s --registry %s' % (psquote(sys.executable), psquote(Path(__file__).resolve()), psquote(self.registry))
         auth = '--request %s --token %s' % (r['id'], r['token'])
         return '''You are the Windows Codex decision worker for a Lemvo research project.
@@ -218,10 +221,11 @@ CURRENT CONTROLLER MESSAGE:
         executable=discover_codex() if c.get('codex_auto') else c['codex']
         if not executable:raise ValueError('Local Codex CLI unavailable')
         prefix = executable if isinstance(executable, list) else [executable]
-        command = prefix + ['exec', '--approve-for-me', '--skip-git-repo-check', '--json']
+        scope = ['-s', 'read-only'] if request.get('read_only') else ['--approve-for-me']
+        command = prefix + ['exec'] + scope + ['--skip-git-repo-check', '--json']
         if c.get('model'):
             command += ['--model', c['model']]
-        if request.get('sid'):
+        if request.get('sid') and not request.get('read_only'):
             command += ['resume', request['sid']]
         command += ['-']
         spec = {'command': command, 'cwd': str(self.workspace(name)), 'request_id': request['id'],

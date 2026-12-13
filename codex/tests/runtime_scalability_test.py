@@ -174,6 +174,8 @@ class Integration(previous.Liveness):
         self.state(); adapter=self.root/'rc7.sh'
         adapter.write_text('#!/bin/bash\necho LEMVO_RC_REASON=WAITING_RESOURCE\nexit 7\n'); adapter.chmod(0o700)
         proc=self.start('--mode','unattended',AUTOLOOP_SCRIPT=str(adapter),LEMVO_WAIT_RECHECK_SEC='30')
+        self.assertTrue(self.until(lambda:bool(list((self.p/'.lemvo-turn-archive').glob('*/*/manifest.json'))), timeout=15))
+        # Observe a settled interval after archival, even on busy machines.
         time.sleep(1.5)
         self.assertEqual(len(list((self.p/'turns').glob('*/manifest.json'))),0)
         self.assertEqual(len(list((self.p/'.lemvo-turn-archive').glob('*/*/manifest.json'))),1)

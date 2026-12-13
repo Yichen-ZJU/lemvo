@@ -131,8 +131,33 @@ def _contract_state(root):
     return kind, reason
 
 
+def _guidance(root, activate=False):
+    """Share eligibility, supersession and activation with the Bash controller."""
+    if not _lc.has_pending_steer(root):
+        return ([], []) if activate else False
+    contract = _lc.load_sibling(__file__, 'runtime-contract.py', _SUPPORT_MOD_CACHE)
+    previous = Path.cwd()
+    try:
+        os.chdir(str(root))
+        return contract.active_batch() if activate else contract.has_guidance()
+    finally:
+        os.chdir(str(previous))
+
+
 def _has_eligible_guidance(root):
-    return _lc.has_pending_steer(root)
+    return _guidance(root)
+
+
+def _advances(root):
+    return [name for name in ('.lemvo-advance-once', '.lemvo-advance-request')
+            if (root / name).is_file()]
+
+
+def _wait_intent(message):
+    # Prefer actual dependencies. This hint only controls inline continuation.
+    text = re.sub(r"\b(?:no need to|need not|do not|don't|without|not)\s+(?:await|wait)(?:ing)?\b"
+                  r"|(?:不必|不需要|无需|不用|不要)等待", '', message.lower())
+    return bool(re.search(r'\b(?:waiting|awaiting|parked|in.flight|wait|await)\b|等待|待.{0,16}完成', text))
 
 
 def terminal(job):
@@ -245,6 +270,7 @@ class Owner:
         self.cli_last_output_mono = now_m
         self.cli_stdout_size = 0
         self.cli_stderr_size = 0
+        self.cli_diagnostics = []
         self.cli_idle_warned = False
         self.cli_protected_logged = False
         self.cli_term_sent_mono = None
@@ -263,7 +289,8 @@ class Owner:
                 sz = p.stat().st_size
             except OSError:
                 sz = 0
-            if sz > getattr(self, attr, 0):
+            if _lc.output_activity(p, getattr(self, attr, 0), sz, self.cli_diagnostics,
+                                   stderr=attr == 'cli_stderr_size'):
                 self.cli_last_output_mono = now_m
             setattr(self, attr, sz)
 
@@ -339,9 +366,8 @@ class Owner:
         kind, reason = _contract_state(self.root)
         if kind in ('hard', 'done'):
             return 'owner_paused_no_further_dispatch', reason
-        adv_file = self.root / '.lemvo-advance-once'
         user_wake = (
-            adv_file.is_file()
+            bool(_advances(self.root))
             or _has_eligible_guidance(self.root)
             or (isinstance(wake, dict) and str(wake.get('reason') or '') in ('user-advance', 'advance'))
         )
@@ -504,7 +530,7 @@ class Owner:
         tel_paths, has_registered = self._registered_telemetry_paths()
         paths = []
         for name in ['TASK.md', 'CLAUDE.md', 'AGENTS.md', 'CHARTER.md', 'START.md',
-                     'runbook.md', 'RUNBOOK.md', '.claude/settings.local.json']:
+                     'runbook.md', 'RUNBOOK.md']:
             p = self.root / name
             if p.is_file():
                 paths.append(p)
@@ -691,7 +717,7 @@ class Owner:
         if not isinstance(event, dict):
             return None
         event_id = event.get('event_id')
-        if event_id and event_id not in self.state.get('consumed_wakes', []):
+        if event_id and str(event_id) not in self.state.get('consumed_wakes', []):
             return dict(event_id=str(event_id), reason=str(event.get('reason', 'runtime event')))
         return None
 
@@ -834,6 +860,18 @@ class Owner:
         delivery = self.state.pop('pending_delivery', {})
         if not delivery:
             return
+        for name, modified in delivery.get('advances', {}).items():
+            path = self.root / name
+            if name in _advances(self.root) and path.stat().st_mtime_ns == modified:
+                path.unlink()
+        for name, digest in delivery.get('instructions', {}).items():
+            if Path(name).name != name or not name.startswith('q-') or not name.endswith('.md'):
+                continue
+            path = self.root / '.lemvo-steer-queue' / name
+            if path.is_file() and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                archive = self.root / '.lemvo-steer-archive'
+                archive.mkdir(exist_ok=True)
+                path.replace(archive / name)
         for event in delivery.get('events', []):
             self.state['consumed'][event['job_id']] = event['signature']
         if delivery.get('wake'):
@@ -873,6 +911,17 @@ class Owner:
         if not isinstance(entry, dict):
             entry = {}
         if not alive(entry):
+            # A dead CLI whose controller was interrupted may still have unread
+            # final output. Reconcile this exact stream before retrying its wake.
+            saved = self.state.get('offset_cli') or {}
+            if (saved and not saved.get('exited') and self.state.get('pending_delivery')
+                    and saved.get('pid') and saved.get('start') is not None
+                    and all(saved.get(k) == entry.get(k) for k in ('pid', 'start', 'stdout'))
+                    and saved.get('stdout') == str(self.root / 'native-stdout.jsonl')):
+                self.cli = dict(saved)
+                self.last_result = dict(self.state.get('last_result') or {})
+                self.event('cli_recover_tail', cli=self.cli)
+                return True
             for path in Path('/proc').iterdir():
                 if not path.name.isdigit():
                     continue
@@ -1020,14 +1069,12 @@ class Owner:
                         result=self.last_result.get('result', '') if typ == 'turn.completed' else str(j.get('error', '')))
                     self.state['last_result'] = dict(self.last_result)
                     self.event('cli_result_observed_not_exit', subtype=typ, cli=self.cli)
-                    if typ == 'turn.completed':
-                        self.acknowledge_delivery()
                 item = j.get('item', {})
                 if typ == 'item.completed' and isinstance(item, dict):
                     if item.get('type') == 'agent_message':
                         self.last_result['result'] = str(item.get('text', ''))
                         self.state['last_result'] = dict(self.last_result)
-                    if item.get('type') in ('file_change', 'mcp_tool_call') and item.get('status') == 'completed':
+                    if item.get('type') == 'file_change' and item.get('status') == 'completed':
                         self.useful = True
             if j.get('type') == 'result' and not j.get('parent_tool_use_id'):
                 self.last_result = j
@@ -1035,9 +1082,6 @@ class Owner:
                 self.event('cli_result_observed_not_exit',
                            subtype=j.get('subtype'), is_error=j.get('is_error'),
                            cli=self.cli)
-                if (j.get('subtype') == 'success' and not j.get('is_error') and
-                        not j.get('parent_tool_use_id')):
-                    self.acknowledge_delivery()
             message = j.get('message', {})
             if not isinstance(message, dict):
                 continue
@@ -1048,8 +1092,46 @@ class Owner:
                     self.tools[item.get('id')] = item.get('name')
                 elif item.get('type') == 'tool_result' and not item.get('is_error'):
                     if self.tools.get(item.get('tool_use_id')) in (
-                            'Write', 'Edit', 'NotebookEdit', 'Agent', 'Task', 'SendMessage'):
+                            'Write', 'Edit', 'NotebookEdit'):
                         self.useful = True
+
+    def settle_exit(self):
+        """Read the *last* protocol event and persist delivery before announcing exit."""
+        if not self.cli or alive(self.cli) or (self.child is not None and self.child.poll() is None):
+            return None
+        while True:
+            before = self.state.get('offset')
+            self.consume_stream()
+            if before == self.state.get('offset'):
+                break
+        rc = self.child.poll() if self.child else None
+        result, exited = self.last_result, self.cli
+        self.state['offset_cli'] = dict(exited, exited=True)
+        self.cli = self.child = self.state['cli'] = None
+        last = str(result.get('result', ''))
+        ok = (not result.get('is_error') and rc in (None, 0)
+              and result.get('type') == 'result' and result.get('subtype') == 'success')
+        # Do not infer provider quota errors from research text in a successful response.
+        reset = self.quota(last) if not ok else None
+        if reset:
+            self.state['retry_not_before'] = reset
+            self.state['retry_reason'] = 'provider_quota'
+        elif not ok:
+            self.state['failure_retries'] = self.state.get('failure_retries', 0) + 1
+            if self.state['failure_retries'] <= 3:
+                self.state['retry_not_before'] = time.time() + 60
+                self.state['retry_reason'] = 'bounded_runtime_recovery'
+        else:
+            self.state.update(failure_retries=0, retry_not_before=0)
+            self.acknowledge_delivery()
+        save(self.path, self.state)
+        self.event('cli_os_exit', cli=exited, returncode=rc,
+                   result_subtype=result.get('subtype'), result_error=result.get('is_error'),
+                   watchdog_timeout_reason=self.cli_timeout_reason,
+                   result_usage_snapshot=result.get('usage'),
+                   cumulative_model_usage_do_not_sum=result.get('modelUsage'))
+        self._reset_cli_watchdog()
+        return ok
 
     def spawn(self, reason, events=None, wake=None, receipts=None):
         blocked = self.dispatch_blocked(wake=wake)
@@ -1068,8 +1150,15 @@ class Owner:
         delivery_plan = {'fully_delivered_keys': [], 'fully_delivered_paths': [], 'partial_ids': {}}
         if receipt_items:
             receipt_summary_text, delivery_plan = self._format_receipt_summaries(receipt_items)
-        if events or wake or receipt_items:
+        selected, superseded = _guidance(self.root, activate=True)
+        instructions = {}
+        for msg in selected + superseded:
+            path = self.root / msg['file']
+            instructions[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        advances = {n: (self.root / n).stat().st_mtime_ns for n in _advances(self.root)}
+        if events or wake or receipt_items or instructions or advances:
             self.state['pending_delivery'] = dict(
+                instructions=instructions, advances=advances,
                 reason=reason,
                 events=events or [],
                 wake=wake,
@@ -1098,6 +1187,9 @@ class Owner:
             prompt += '\nRuntime milestone/advisory receipts: ' + receipt_summary_text
         if wake:
             prompt += '\nExplicit operational wake event: ' + json.dumps(wake, ensure_ascii=False)
+        if selected:
+            prompt += '\nUser guidance for this turn (respect scope and supersession):\n'
+            prompt += '\n\n'.join('[%s, %s] %s' % (i['instruction_id'], i['scope'], i['body']) for i in selected)
         if not sid:
             files = ([self.initial_prompt_file] if self.initial_prompt_file else
                      [self.root / name for name in ('START.md', 'runbook.md', 'RUNBOOK.md')])
@@ -1169,12 +1261,6 @@ class Owner:
             self.status('cpu_backoff' if retries <= 3 else 'runtime_fault',
                         fault='cli_launch_failed')
             return
-        adv_file = self.root / '.lemvo-advance-once'
-        if adv_file.is_file():
-            try:
-                adv_file.unlink()
-            except OSError:
-                pass
         x = identity(self.child.pid)
         self.cli = dict(pid=self.child.pid, start=x['start'] if x else None, stdout=str(stdout))
         self.state['offset_cli'] = dict(self.cli)
@@ -1256,50 +1342,24 @@ class Owner:
                                     idle_sec=wd_idle, elapsed_sec=wd_elapsed, pending_steer=pend_steer)
                         time.sleep(min(self.poll, wd_cfg['POLL_SEC']) if wd_cfg.get('POLL_SEC') else self.poll)
                         continue
-                    self.consume_stream()
-                    rc = self.child.poll() if self.child else None
-                    result = self.last_result
-                    self.event('cli_os_exit', cli=self.cli, returncode=rc,
-                               result_subtype=result.get('subtype'),
-                               result_error=result.get('is_error'),
-                               watchdog_timeout_reason=self.cli_timeout_reason,
-                               result_usage_snapshot=result.get('usage'),
-                               cumulative_model_usage_do_not_sum=result.get('modelUsage'))
-                    self._reset_cli_watchdog()
-                    last = str(result.get('result', ''))
-                    reset = self.quota(last)
-                    changed = self.science_fingerprint() != self.fingerprint_before
-                    self.state['offset_cli'] = dict(self.cli, exited=True)
-                    self.cli = None
-                    self.child = None
-                    self.state['cli'] = None
-                    if reset:
-                        self.state['retry_not_before'] = reset
-                        self.state['retry_reason'] = 'provider_quota'
-                    elif (result.get('is_error') or rc not in (None, 0) or
-                          result.get('type') != 'result' or result.get('subtype') != 'success'):
-                        self.state['failure_retries'] += 1
-                        if self.state['failure_retries'] <= 3:
-                            self.state['retry_not_before'] = time.time() + 60
-                            self.state['retry_reason'] = 'bounded_runtime_recovery'
-                        else:
-                            self.status('runtime_fault', fault='repeated_runtime_error')
-                    else:
-                        self.state['failure_retries'] = 0
-                        self.acknowledge_delivery()
-                        wait_intent = bool(re.search(
-                            r'quiet|wait|await|turn ended|ending turn|in.flight|等待|待.*完成',
-                            last.lower()))
+                    if self.settle_exit():
+                        last = str(self.last_result.get('result', ''))
+                        changed = self.science_fingerprint() != self.fingerprint_before
+                        wait_intent = _wait_intent(last)
                         event_pending = bool(
                             self.pending_terminals(jobs)
                             or self.pending_wake()
                             or self.pending_lemvo_receipts()
+                            or _has_eligible_guidance(self.root) or _advances(self.root)
                         )
                         if (self.useful or changed) and not wait_intent and not event_pending:
                             self.state['handoff_repair_used'] = False
                             self.spawn('native_work_handoff')
                             continue
-                        self.state['handoff_repair_used'] = True
+                        # Only an actual repair dispatch spends the one repair.
+                        # A watch-only job turn parks without a second model call.
+                        if any(terminal(j) is None for j in jobs):
+                            self.state['handoff_repair_used'] = False
                     idle_fp = self.science_fingerprint()
                     self.status('waiting_event', idle_fingerprint=idle_fp)
                 wake = self.pending_wake()
@@ -1311,13 +1371,17 @@ class Owner:
                 retry = float(self.state.get('retry_not_before', 0))
                 if self.state.get('failure_retries', 0) > 3:
                     changed = self.science_fingerprint() != idle_fp
-                    if not wake and not changed:
+                    prior = self.state.get('pending_delivery') or {}
+                    same_wake = not wake or wake == prior.get('wake')
+                    new_input = any(p.name not in (prior.get('instructions') or {}) for p in
+                                    (self.root / '.lemvo-steer-queue').glob('q-*.md')) and _has_eligible_guidance(self.root)
+                    if same_wake and not changed and not new_input:
                         self.status('runtime_fault', fault='bounded_runtime_retries_exhausted')
                         time.sleep(self.poll)
                         continue
                     self.state['failure_retries'] = 0
                     self.state['retry_not_before'] = 0
-                    if wake:
+                    if not same_wake:
                         self.spawn('explicit_runtime_repair_wake', wake=wake)
                         continue
                     idle_fp = self.science_fingerprint()
@@ -1338,10 +1402,13 @@ class Owner:
                     continue
                 events = self.pending_terminals(jobs)
                 lemvo_recs = self.pending_lemvo_receipts()
-                if events or wake or lemvo_recs:
+                guided_input = _has_eligible_guidance(self.root) or _advances(self.root)
+                if events or wake or lemvo_recs or guided_input:
                     self.state['handoff_repair_used'] = False
                     self.state['retry_not_before'] = 0
-                    if wake:
+                    if guided_input:
+                        spawn_reason = 'user_guidance'
+                    elif wake:
                         spawn_reason = 'explicit_operational_wake'
                     elif events:
                         spawn_reason = 'registered_producer_terminal'

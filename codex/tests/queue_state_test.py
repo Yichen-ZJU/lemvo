@@ -92,7 +92,7 @@ for name, inner, expect in [
     ("h3a", "( true; exit 0 ); ec=$?; echo $ec > {t}.tmp; mv -f {t}.tmp {t}.exit; exit $ec", "0"),
     ("h3b", "( false ); ec=$?; echo $ec > {t}.tmp; mv -f {t}.tmp {t}.exit; exit $ec", "1")]:
     p = os.path.join(tmp, name)
-    sp.run(["bash", "-c", inner.format(t=p)], capture_output=True)
+    sp.run(["bash", "-c", inner.format(t=p)], stdout=sp.PIPE, stderr=sp.PIPE)
     check(f"H3 marker {name}={expect}", open(p + ".exit").read().strip() == expect)
 
 # ---- H2: fast task ----
@@ -113,8 +113,9 @@ check("M02 accept normal", qm.sanitize_name("exp01_N64") == "exp01_N64")
 
 # ---- M01a: watchdog session exact match ----
 class R: stdout = "There is a screen on:\n\t111.exp10\t(Detached)\n"
-wdog.subprocess.run = lambda *a, **k: R()
-check("M01a exp1 not confused by exp10", wdog.session_alive("exp10") and not wdog.session_alive("exp1"))
+from unittest.mock import patch
+with patch.object(wdog.subprocess, 'run', return_value=R()):
+    check("M01a exp1 not confused by exp10", wdog.session_alive("exp10") and not wdog.session_alive("exp1"))
 
 # ---- Q05: build_manifest ----
 sys.path.insert(0, str(REPO / "skills/experiment-queue/scripts"))

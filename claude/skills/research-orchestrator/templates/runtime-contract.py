@@ -197,24 +197,31 @@ def enqueue(argv):
     print(path)
 
 
-def snapshot():
+def active_batch():
     """Activate at the turn boundary; failed delivery preserves immutable queue."""
     with instruction_lock():
         r, st = registry(), state()
         items = [i for i in pending() if eligible(i, st)]
         if not items:
-            return
+            return [], []
         for item in items:
             incorporate(r, item)
         atomic('.lemvo-instructions.json', r)
         selected = [i for i in items if r['entries'][i['instruction_id']]['status']=='active']
         obsolete = [i for i in items if r['entries'][i['instruction_id']]['status']=='superseded']
-        fd, name = tempfile.mkstemp(prefix='lemvo-instructions-')
-        os.close(fd)
-        atomic(name, '\n\n'.join(Path(i['file']).read_text() for i in selected))
-        atomic(name+'.list', ''.join(i['file']+'\n' for i in selected))
-        atomic(name+'.superseded.list', ''.join(i['file']+'\n' for i in obsolete))
-        print(name)
+        return selected, obsolete
+
+
+def snapshot():
+    selected, obsolete = active_batch()
+    if not selected and not obsolete:
+        return
+    fd, name = tempfile.mkstemp(prefix='lemvo-instructions-')
+    os.close(fd)
+    atomic(name, '\n\n'.join(Path(i['file']).read_text() for i in selected))
+    atomic(name+'.list', ''.join(i['file']+'\n' for i in selected))
+    atomic(name+'.superseded.list', ''.join(i['file']+'\n' for i in obsolete))
+    print(name)
 
 
 def context():

@@ -30,7 +30,9 @@ Give Lemvo a paper and ask: “Develop implementable research ideas from this wo
 
 The runtime dispatches a concrete research task and carries its useful results into the next one. Local debugging can keep its session; stage or method-branch handoffs can start a fresh session from saved project state, relevant findings, current guidance and artifact paths. Existing authorization, cumulative records and running experiments remain attached to the same project. Old projects can continue without filling a new form, and no additional idea-review gate is introduced.
 
-Full logs and source material stay on disk for targeted reading. This controls repeated context rather than reducing the experiments needed by the research. See [work units and handoffs](claude/skills/research-orchestrator/references/work-units.md). The implementation passed isolated runtime regressions and a real Claude CPU handoff test; real Codex tool execution remains environment-blocked; no fixed token-saving percentage is claimed.
+Lemvo 3.5 brings matched results, trade-offs and unresolved questions into the next decision. A promising trend can merit further testing before it supports a paper. A faulty run stays separate from evidence about the method. The [handoff guide](claude/skills/research-orchestrator/references/work-units.md) explains how to record the configuration that actually ran.
+
+On Linux, use the optional [`supervise` launcher](claude/skills/research-orchestrator/references/runtime-recovery.md#optional-controller-recovery-on-linux) to recover from controller crashes while the parent remains alive. Waiting for events runs locally without model polling. Keep your existing controller for any project already running.
 
 ## Core capabilities
 

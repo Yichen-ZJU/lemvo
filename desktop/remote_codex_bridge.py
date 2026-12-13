@@ -175,7 +175,9 @@ class Project:
 
     def check_agent(self, data):
         if data.get('request_id'):
-            self.owned_request(data)
+            _, request = self.owned_request(data)
+            if request.get('read_only') and data.get('op') != 'get':
+                raise ValueError('A read-only review cannot execute commands or upload files')
 
     def file_path(self, name):
         path = (self.project / name).resolve()
@@ -321,7 +323,7 @@ class Project:
                 for line in (d / 'stdout.jsonl').read_text(errors='replace').splitlines() if (d / 'stdout.jsonl').exists() else []:
                     try:
                         event = json.loads(line)
-                        if event.get('type') == 'thread.started' and event.get('thread_id'):
+                        if not r.get('read_only') and event.get('type') == 'thread.started' and event.get('thread_id'):
                             c.setdefault('sessions', {})['windows'] = event['thread_id']
                     except ValueError:
                         pass
@@ -389,8 +391,20 @@ def arguments(argv, sid, prompt):
     return argv + [prompt]
 
 
+def _read_only(argv):
+    flags = argv[:-1]
+    return any(arg in ('--sandbox=read-only', '-s=read-only', '-sread-only')
+               or (arg in ('--sandbox', '-s') and flags[i+1:i+2] == ['read-only'])
+               for i, arg in enumerate(flags))
+
+
 def server_arguments(argv, sid, prompt, approval='preserve'):
     argv=list(argv)
+    if _read_only(argv):
+        # An independent review must never inherit the writer's flags or SID.
+        if any(a in argv[:-1] for a in ('--approve-for-me', '--dangerously-bypass-approvals-and-sandbox')):
+            raise ValueError('Conflicting flags on a read-only review')
+        return arguments(argv, None, prompt)
     # Explicit per-project opt-in only; never change server/global configuration.
     if approval=='auto-review':
         for i,arg in enumerate(argv[:-1]):
@@ -437,7 +451,8 @@ def engine(argv):
     rid = uuid.uuid4().hex
     my = {'pid': os.getpid(), 'start': identity(os.getpid()), 'request_id': None}
     prompt = argv[-1]
-    wants_fresh = _wants_fresh_session(argv)
+    read_only = _read_only(argv)
+    wants_fresh = read_only or _wants_fresh_session(argv)
     with p.lock():
         if p.pending(p.active()):
             raise RuntimeError('service unavailable: another desktop/server model invocation is still in flight')
@@ -455,6 +470,7 @@ def engine(argv):
                 my['request_id'] = rid
                 atomic(p.root / 'active.json', my)
                 r = {'id': rid, 'status': 'queued', 'prompt': prompt,
+                     'read_only': read_only,
                      'sid': None if wants_fresh else c.get('sessions', {}).get('windows'),
                      'created_at': time.time(),
                      'project': str(p.project)}
@@ -493,7 +509,7 @@ def engine(argv):
                     for line in (d / 'stdout.jsonl').read_text(errors='replace').splitlines():
                         try:
                             ev = json.loads(line)
-                            if ev.get('type') == 'thread.started' and ev.get('thread_id'):
+                            if not read_only and ev.get('type') == 'thread.started' and ev.get('thread_id'):
                                 with p.lock():
                                     c = p.config()
                                     c.setdefault('sessions', {})['windows'] = ev['thread_id']
@@ -527,7 +543,7 @@ def engine(argv):
             sys.stdout.buffer.flush()
             try:
                 ev = json.loads(line)
-                if ev.get('type') == 'thread.started' and ev.get('thread_id'):
+                if not read_only and ev.get('type') == 'thread.started' and ev.get('thread_id'):
                     with p.lock():
                         c = p.config()
                         c.setdefault('sessions', {})['server'] = ev['thread_id']

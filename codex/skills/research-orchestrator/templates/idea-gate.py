@@ -16,6 +16,11 @@ from pathlib import Path
 import re
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lemvo_common as _lc
+_ev = _lc.load_sibling(__file__, 'research-evidence.py')
+
 VALID_DECISIONS = (
     'EXPLOIT_BOUNDED',
     'INCUBATE_T2_T3',
@@ -167,14 +172,7 @@ def _check_anti_reskinned_t1(cand, bottleneck_layer, errors):
 
 
 def _to_float_num(val):
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    try:
-        return float(str(val).strip())
-    except (ValueError, TypeError):
-        return None
+    return _ev.finite(val)
 
 
 def _is_truthy(val):
@@ -191,15 +189,6 @@ _BAD_WINNING_RUN_STATUSES = frozenset((
     'metric_error', 'metric-error', 'eng_failure', 'blocked', 'no-op', 'evaluation_pending',
     'retracted', 'invalidated', 'superseded',
 ))
-_HARD_DISCARD_RE = re.compile(
-    r'\b(?:discard|reject(?:ed)?|fail(?:ed|ure)?|below[-_ ]?gate|regress(?:ion|ed)?|worse|inferior|abort(?:ed)?|oom)\b',
-    re.I,
-)
-_NO_GAIN_TEXT_RE = re.compile(
-    r'(?:\b(?:null|no[-_ ]?gain|no[-_ ]?improvement|not[-_ ]?confirmed)\b|'
-    r'\b(?:did|does|do)\s+not\s+(?:outperform|improve|beat|exceed|pass|win)\b)',
-    re.I,
-)
 _EFF_PAIR_KEYS = (
     ('baseline_latency', 'latency'),
     ('baseline_latency_ms', 'latency_ms'),
@@ -233,12 +222,11 @@ def _inspect_efficiency_delta(rec):
             rv = _to_float_num(src.get(rk))
             if rv is not None and rv >= 15.0:
                 has_eff_win = True
-    txt = ' '.join(str(rec.get(k) or '') for k in ('summary', 'detail', 'outcome', 'verdict') if rec.get(k))
-    for m in re.finditer(r'\bmeasured\b[^.\n]{0,60}?\b(?:fell|dropped|reduced|decreased)\s+from\s+(\d+(?:\.\d+)?)\s*(?:us|ms|s|min)?\s*(?:->|to)\s*(\d+(?:\.\d+)?)', txt, re.I):
-        b_v = float(m.group(1))
-        c_v = float(m.group(2))
-        if b_v > 0 and c_v <= b_v * 0.85:
-            has_eff_win = True
+    # Share timing interpretation with strategy, including unit conversions
+    # and projections. A measured slowdown takes precedence over a prose claim.
+    if not has_eff_reg and not has_eff_win:
+        strategy = _lc.load_sibling(__file__, 'research-strategy.py')
+        has_eff_win = bool(strategy._extract_charter_and_cost(rec).get('efficiency_desc'))
     return has_eff_win, has_eff_reg
 
 
@@ -271,13 +259,21 @@ def _load_exp_ledger_state(root):
         if not row_keys:
             continue
         raw_st = str(row.get('status') or '').strip().lower()
-        is_ret = _is_truthy(row.get('retracted')) or raw_st in ('retracted', 'invalidated', 'superseded')
+        is_ret = _is_truthy(row.get('retracted')) or raw_st in ('retracted', 'invalidated', 'superseded', 'withdrawn')
+        # Aliases share a lifecycle. A later withdrawal by run_id also retracts
+        # the matching exp_id, without merging unrelated runs by display name.
+        if row.get('run_id') or row.get('exp_id'):
+            row_keys = [str(row[k]).strip().lower() for k in ('exp_id', 'run_id') if row.get(k)]
+        merged = {}
         for rk in row_keys:
-            prev = dict(records.get(rk) or {})
-            merged = dict(prev)
-            merged.update(row)
-            if is_ret or prev.get('_retracted'):
-                merged['_retracted'] = True
+            prev = records.get(rk)
+            if prev is not None:
+                merged.update(prev)
+                is_ret = is_ret or bool(prev.get('_retracted'))
+        merged.update(row)
+        if is_ret:
+            merged['_retracted'] = True
+        for rk in row_keys + [str(merged[k]).strip().lower() for k in ('exp_id', 'run_id') if merged.get(k)]:
             records[rk] = merged
     return records, has_rows
 
@@ -287,34 +283,41 @@ def _validate_winning_comparator_run(run_id, ledger_records):
     rec = ledger_records.get(key)
     if rec is None:
         return 'paper_matrix.winning_comparator_runs cites unknown run absent from logs/experiments.jsonl: %s' % run_id
-    if rec.get('_retracted') or _is_truthy(rec.get('retracted')):
+    if rec.get('_retracted') or _ev.invalid(rec):
         return 'paper_matrix.winning_comparator_runs cites retracted/invalidated run: %s' % run_id
     st = str(rec.get('status') or '').strip().lower()
     if st in _BAD_WINNING_RUN_STATUSES or any(t in st for t in ('retract', 'invalidat', 'supersed', 'running', 'pending', 'fail', 'crash', 'timeout')):
         return 'paper_matrix.winning_comparator_runs run %s has non-winning status=%r' % (run_id, rec.get('status'))
-    out_txt = ' '.join(str(rec.get(k) or '') for k in ('outcome', 'verdict', 'detail', 'summary') if rec.get(k)).strip()
-    if _HARD_DISCARD_RE.search(out_txt):
-        return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, rec.get('outcome') or rec.get('verdict'))
-    ch_pass = _is_truthy(rec.get('charter_target_met')) or _is_truthy(rec.get('target_met'))
-    m_val = _to_float_num(rec.get('metric'))
-    b_val = _to_float_num(rec.get('baseline_metric') if rec.get('baseline_metric') is not None else rec.get('comparator_metric'))
+    outcome = str(rec.get('outcome') or rec.get('verdict') or '').strip()
+    if any(re.match(r'^(?:discard(?:ed)?|reject(?:ed)?(?!\s+(?:the\s+)?null\b)|failed|abort(?:ed)?|oom)(?:$|[\s_:-])',
+                    str(rec.get(k) or '').strip(), re.I) for k in ('verdict', 'outcome')):
+        return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, outcome)
+    m_val = _ev.finite(_ev.field(rec, 'metric'))
+    if m_val is None and _ev.field(rec, 'metric') is None:
+        m_val = _ev.finite(_ev.obj(_ev.field(rec, 'metrics')).get(_ev.field(rec, 'metric_name') or 'primary'))
+    b_val = _ev.finite(_ev.field(rec, 'baseline_metric', 'comparator_metric'))
     r_dir = str(rec.get('direction') or 'maximize').strip().lower()
-    delta = _to_float_num(rec.get('delta'))
-    if delta is None and m_val is not None and b_val is not None:
+    ref_id = _ev.reference_id(rec).lower()
+    if ref_id:
+        ref = ledger_records.get(ref_id)
+        if (not ref or ref is rec or ref.get('_retracted') or _ev.invalid(ref) or not _ev.compatible(rec, ref)
+                or str(ref.get('status') or '').strip().lower() in _BAD_WINNING_RUN_STATUSES):
+            return 'run %s cites a missing, withdrawn, incomplete or incompatible comparator' % run_id
+        b_val = _ev.finite(_ev.field(ref, 'metric'))
+        if b_val is None:
+            return 'run %s comparator has no finite measurement' % run_id
+    delta = _ev.finite(_ev.field(rec, 'delta'))
+    if m_val is not None and b_val is not None:
         delta = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
     has_eff_win, has_eff_reg = _inspect_efficiency_delta(rec)
-    if delta is not None and delta < 0.0 and not has_eff_win and not ch_pass:
-        return 'paper_matrix.winning_comparator_runs run %s degraded primary metric without efficiency win (delta=%.4g)' % (run_id, delta)
-    if delta is not None and delta == 0.0 and has_eff_reg and not has_eff_win and not ch_pass:
-        return 'paper_matrix.winning_comparator_runs run %s had efficiency regression with zero primary gain' % run_id
-    if _NO_GAIN_TEXT_RE.search(out_txt) and not has_eff_win and not ch_pass:
-        return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, rec.get('outcome') or rec.get('verdict'))
-    met_d = rec.get('metrics')
-    has_num = m_val is not None or (
-        isinstance(met_d, dict) and any(_to_float_num(v) is not None for v in met_d.values())
-    )
-    if not has_num and not ch_pass:
+    if m_val is None and (_ev.field(rec, 'metric') is not None or not has_eff_win):
         return 'paper_matrix.winning_comparator_runs run %s lacks measured numeric metric' % run_id
+    if delta is not None and delta < 0 and not has_eff_win:
+        return 'paper_matrix.winning_comparator_runs run %s degraded primary metric without efficiency win (delta=%.4g)' % (run_id, delta)
+    # A standalone observation belongs in the results table. Only the
+    # specific "winning comparator" label requires evidence of a difference.
+    if not has_eff_win and (delta is None or delta <= 0 or _ev.explicit_negative(outcome)):
+        return 'run %s has no measured comparator gain. Keep the observation in the results table.' % run_id
     return None
 
 

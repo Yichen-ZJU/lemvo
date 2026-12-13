@@ -242,7 +242,8 @@ def wait_check(reason):
     first = previous.get('since', now) if previous.get('reason') == reason else now
     last = previous.get('checked', first) if previous.get('reason') == reason else first
     suppressed_rechecks = int(previous.get('suppressed_rechecks', 0)) if previous.get('reason') == reason else 0
-    pending = any(Path('.lemvo-steer-queue').glob('q-*.md'))
+    pending = (any(Path('.lemvo-steer-queue').glob('q-*.md')) and
+               _lc.load_sibling(__file__, 'runtime-contract.py').has_guidance())
     receipts = any(not load(p, {}).get('consumed', True) for p in Path('.lemvo-receipts').glob('*.json'))
     condition, identity = wait_condition(now)
     changed = identity != previous.get('condition_identity') or condition != previous.get('condition_state')
@@ -326,6 +327,245 @@ def register_wait():
 
 
 process_identity = _lc.process_start_ticks
+
+
+RETRY_FILE = Path('.lemvo-service-retry.json')
+
+
+def service_kind(message):
+    """Only an identified transient transport failure may retry unattended."""
+    # In the absence of a terminal protocol event, the CLI tail can contain
+    # tool messages about model architectures, sample counts, etc.
+    lines = []
+    for line in message.strip().splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        if isinstance(event, dict):
+            if event.get('type') in ('error', 'turn.failed') or event.get('is_error') or 'error' in event:
+                lines.append(str(event.get('error') or event.get('message') or event.get('result') or ''))
+            continue
+        lines.append(line)
+    msg = '\n'.join(lines).lower()
+    http = r'(?m)(?:^\s*|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|api|response|code)\s*[:=]?\s*)'
+    if (re.search(http + r'(?:401|403)\b', msg)
+            or re.search(r'\b(?:unauthorized|forbidden|billing|payment|quota|insufficient_quota)\b'
+                         r'|refresh.token|invalid.api.key|usage limit|credit balance|sign in|log in', msg)):
+        return 'account'
+    if (re.search(http + r'(?:429|500|502|503|504)\b', msg)
+            or re.search(r'\b(?:overloaded|econnreset|etimedout|eai_again)\b'
+                         r'|rate.?limit|reconnect|network (?:error|failure|unreachable)|too many requests'
+                         r'|timed.?out|(?:gateway|connect|read|request) timeout|temporarily unavailable|service unavailable'
+                         r'|internal server error|connection (?:reset|refused)|stream disconnected', msg)):
+        return 'temporary'
+    return 'unknown'
+
+
+def service_retry(action, td=None):
+    """Keep retry state across restarts without persisting any provider text."""
+    now = time.time()
+    prior = load(RETRY_FILE, {}) or {}
+    if not isinstance(prior, dict) or prior.get('epoch') != epoch():
+        prior = {}
+    if action == 'count':
+        print(int(prior.get('consecutive', 0)))
+        return
+    if action == 'record' and prior.get('turn_id') != Path(td).name:
+        count = min(int(prior.get('consecutive', 0)) + 1, 1000000)
+        base = float(os.environ.get('LEMVO_RETRY_BASE_SEC', '120'))
+        limit = float(os.environ.get('LEMVO_RETRY_MAX_SEC', '3600'))
+        if not all(math.isfinite(v) and v > 0 for v in (base, limit)):
+            raise ValueError('service backoff intervals must be finite and positive')
+        delay = min(limit, base * (2 ** min(count - 1, 15)))
+        prior = dict(epoch=epoch(), consecutive=count, turn_id=Path(td).name,
+                     retry_epoch=now + delay, delay_sec=delay)
+        atomic(RETRY_FILE, prior)
+    if action == 'clear':
+        try:
+            RETRY_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    print(max(0, int(math.ceil(float(prior.get('retry_epoch', 0)) - now))))
+
+
+def branch_pair(parent, child):
+    """Authenticate the two ends of a local branch transfer before dispatch."""
+    parent, child = Path(parent).resolve(), Path(child).resolve()
+    handoff = load(parent / '.lemvo-branch-handoff.json')
+    provenance = load(child / '.lemvo-branch-provenance.json')
+    if parent == child or not all(
+            isinstance(row, dict) and row.get('schema') == schema and
+            row.get('dispatch_owner') == 'child' and
+            Path(row.get('parent_workspace') or '/').resolve() == parent and
+            Path(row.get('workspace') or '/').resolve() == child
+            for row, schema in ((handoff, 'lemvo-branch-handoff'),
+                                (provenance, 'lemvo-branch-provenance'))):
+        return None, None
+    if handoff.get('created_utc') != provenance.get('created_utc'):
+        return None, None
+    return handoff, provenance
+
+
+def branch_owner(child):
+    """A shell PID alone is not an acquired execution lease."""
+    try:
+        pid = int((child / '.lemvo-owner.lock/pid').read_text())
+        start = (child / '.lemvo-owner.lock/starttime').read_text().strip()
+        lease = load(child / '.runtime-events/execution-lease.json', {})
+        if (start and _lc.pid_alive(pid, start, require_same_uid=True)
+                and isinstance(lease, dict) and lease.get('owner_pid') == pid
+                and lease.get('owner_start') == start and lease.get('lease_start')
+                and _lc.pid_alive(lease.get('lease_pid'), lease['lease_start'], require_same_uid=True)):
+            return pid, start
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def branch_accept(pid):
+    child = Path.cwd()
+    prov = load(child / '.lemvo-branch-provenance.json')
+    if not isinstance(prov, dict) or not prov.get('parent_workspace'):
+        return
+    parent = Path(prov['parent_workspace']).resolve()
+    hh, prov = branch_pair(parent, child)
+    owner = branch_owner(child)
+    if not hh or not owner or owner[0] != int(pid):
+        return  # Standalone or superseded branch: never overwrite another transfer.
+    for path, record in ((child / '.lemvo-branch-provenance.json', prov),
+                         (parent / '.lemvo-branch-handoff.json', hh)):
+        if record.get('handoff_status') != 'active_first_turn_dispatched':
+            record['handoff_status'] = 'owner_accepted'
+        record.update(child_controller_pid=owner[0], child_controller_start=owner[1],
+                      accepted_epoch=time.time())
+        if path.parent == parent and not branch_pair(parent, child)[0]:
+            return
+        atomic(path, record)
+
+
+def branch_state(child):
+    """Resolve missing ACK, genuine ownership, explicit stop and a dead starter."""
+    child = Path(child).resolve()
+    hh, prov = branch_pair(Path.cwd(), child)
+    if not hh:
+        return 'invalid'
+    owner = branch_owner(child)
+    if owner:
+        return ('accepted' if (prov.get('child_controller_pid'), prov.get('child_controller_start')) == owner
+                and prov.get('handoff_status') in ('owner_accepted', 'active_first_turn_dispatched')
+                else 'starting')
+    if (child / 'CAMPAIGN-DONE').exists():
+        return 'finished'
+    try:
+        state = (child / '.lemvo-status').read_text().split('|')[0]
+    except OSError:
+        state = ''
+    if state == 'COMPLETED':
+        return 'finished'
+    if state in ('BLOCKED', 'PAUSED', 'STALLED', 'WAITING_USER') or (child / 'STOP').exists():
+        return 'stopped'
+    if (child / '.lemvo-mode').is_file() and (child / '.lemvo-mode').read_text().strip() == 'guided':
+        return 'stopped'
+    return 'retry'
+
+
+def await_branch(child, pid):
+    deadline = time.monotonic() + 10
+    while True:
+        state = branch_state(child)
+        if state in ('accepted', 'finished'):
+            return 0
+        if state == 'invalid' or time.monotonic() >= deadline or not _lc.pid_alive(pid):
+            return 1
+        time.sleep(.1)
+
+
+GUARD_FILE = Path('.runtime-events/controller-guard.json')
+
+
+def supervise(script, argv):
+    """Optional foreground parent for one controller. No daemon, cron or model."""
+    import fcntl
+    root = str(Path.cwd().resolve())
+    GUARD_FILE.parent.mkdir(exist_ok=True)
+    guard = uuid.uuid4().hex
+    env = dict(os.environ, LEMVO_GUARD_ID=guard, LEMVO_GUARD_ROOT=root)
+    remaining = env.get('MAX_TURNS', 'unlimited')
+    for i, arg in enumerate(argv[:-1]):
+        if arg == '--max-turns':
+            remaining = argv[i+1]
+    failures = 0
+    stopping = []
+    child = None
+
+    def request_stop(sig, frame):
+        stopping.append(sig)
+        if child is not None and child.poll() is None:
+            # Only our immediate Bash child. Never signal a process group.
+            child.terminate()
+
+    def authorized():
+        try:
+            mode = Path('.lemvo-mode').read_text().strip()
+        except OSError:
+            return False
+        state = _lc.contract_gate_state('.', include_resource=True, check_pause_files=True)[0]
+        return (not stopping and mode == 'unattended' and state not in ('human', 'hard', 'done')
+                and not any(Path(n).exists() for n in
+                            ('STOP', 'HOLD', 'BLOCKED-USER', 'PAUSE', 'CAMPAIGN-DONE')))
+
+    with (GUARD_FILE.parent / 'controller-guard.lock').open('a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('Controller supervisor already present. No dispatch.')
+            return 0
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, request_stop)
+        initial_epoch = epoch()
+        while not stopping:
+            started = time.monotonic()
+            atomic(GUARD_FILE, dict(guard=guard, pid=os.getpid(), remaining=remaining,
+                                    state='starting', restarts=failures))
+            child = subprocess.Popen(['bash', script, 'start', root] + argv, env=env)
+            if stopping:
+                child.terminate()
+            rc = child.wait()
+            saved = load(GUARD_FILE, {})
+            if not isinstance(saved, dict) or saved.get('guard') != guard:
+                return 4
+            remaining = saved.get('remaining', remaining)
+            saved.update(rc=rc, state='exited', exited_at=time.time())
+            atomic(GUARD_FILE, saved)
+            # An explicit exit (including a stall, error, authorization request
+            # or finished handoff) and normal operator signals always win.
+            if (rc not in (-signal.SIGKILL, -signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
+                    or stopping or not authorized() or epoch() != initial_epoch):
+                return rc if rc >= 0 else 128 - rc
+            if time.monotonic() - started > 600:
+                failures = 0
+            failures += 1
+            if failures > 3:
+                print('Repeated controller crashes. Preserving project for operator recovery.', file=sys.stderr)
+                return 4
+            # The remaining allowance was recorded before dispatch. Re-run
+            # start even for zero turns to recover an orphan before pausing.
+            argv = ['--resume', '--max-turns', str(remaining)]
+            delay = 2 ** failures
+            saved.update(state='backoff', retry_epoch=time.time()+delay)
+            atomic(GUARD_FILE, saved)
+            print('Controller crashed. Recovering at the next safe boundary in %ds.' % delay, flush=True)
+            for _ in range(delay):
+                if stopping:
+                    return 0
+                time.sleep(1)
+            if not authorized() or epoch() != initial_epoch:
+                saved.update(state='cancelled')
+                atomic(GUARD_FILE, saved)
+                return 0
+        return 0
 
 
 def execution_lease(owner_pid, owner_start, ready_path, token):
@@ -746,7 +986,7 @@ def doctor(controller, invoked=''):
     bundle=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
-            'native-event-owner.py','paper-search.py','research-strategy.py')
+            'native-event-owner.py','paper-search.py','research-strategy.py','research-evidence.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())
@@ -806,6 +1046,7 @@ def watch_turn(td, tid, pid, identity):
     cfg = watchdog_config(); pid = int(pid); td = Path(td)
     started = last = time.monotonic(); last_epoch = time.time()
     sizes = {}; state = ''; sent = None; reason = None
+    diagnostic_window = []
     session_epoch = epoch()
     def current():
         try:
@@ -820,7 +1061,7 @@ def watch_turn(td, tid, pid, identity):
                   elapsed_sec=round(time.monotonic()-started, 3), policy=cfg,
                   pending_steer=sum(1 for _ in Path('.lemvo-steer-queue').glob('q-*.md')),
                   protected_jobs=protected or [], reason=reason,
-                  activity_basis='stdout/stderr byte growth; not proof of useful progress')
+                  activity_basis='CLI events or new diagnostics; repeated warnings do not renew idle time')
         atomic(td/'heartbeat.json', hb)
         if current():
             atomic('.lemvo-inflight.json', hb)
@@ -842,7 +1083,9 @@ def watch_turn(td, tid, pid, identity):
         for name in ('engine-stdout.jsonl', 'engine-stderr.log'):
             try: size = (td/name).stat().st_size
             except OSError: size = 0
-            if size > sizes.get(name, 0): last = now; last_epoch = time.time()
+            if _lc.output_activity(td/name, sizes.get(name, 0), size, diagnostic_window,
+                                   stderr=name == 'engine-stderr.log'):
+                last = now; last_epoch = time.time()
             sizes[name] = size
         if process_identity(pid) != identity:
             publish('timed-out' if sent is not None else 'ended')
@@ -981,6 +1224,13 @@ def receipts_consume(list_file):
 
 
 def turn_manifest_begin(td, tid, proj, cpid, engine=''):
+    if (os.environ.get('LEMVO_GUARD_ID') and os.environ.get('LEMVO_GUARD_REMAINING')
+            and os.environ.get('LEMVO_GUARD_ROOT') == str(Path(proj).resolve())):
+        guard = load(GUARD_FILE, {})
+        if guard.get('guard') == os.environ['LEMVO_GUARD_ID']:
+            guard.update(state='dispatched', controller_pid=int(cpid), last_turn=tid,
+                         remaining=os.environ['LEMVO_GUARD_REMAINING'])
+            atomic(GUARD_FILE, guard)
     td_path = Path(td)
     td_path.mkdir(parents=True, exist_ok=True)
     host = socket.gethostname()
@@ -1234,8 +1484,14 @@ def resource_wait_poll(default_poll='15'):
 if __name__ == '__main__':
     cmd = sys.argv[1]
     if cmd == 'bootstrap': bootstrap()
+    elif cmd == 'supervise': raise SystemExit(supervise(sys.argv[2], sys.argv[3:]))
     elif cmd == 'prompt': prompt(*sys.argv[2:4])
     elif cmd == 'wait-check': wait_check(sys.argv[2])
+    elif cmd == 'service-kind': print(service_kind(sys.stdin.read()))
+    elif cmd == 'service-retry': service_retry(*sys.argv[2:4])
+    elif cmd == 'branch-accept': branch_accept(sys.argv[2])
+    elif cmd == 'branch-state': print(branch_state(sys.argv[2]))
+    elif cmd == 'await-branch': raise SystemExit(await_branch(*sys.argv[2:4]))
     elif cmd == 'wait-register': register_wait()
     elif cmd == 'epoch': print(epoch())
     elif cmd == 'new-epoch': atomic('.lemvo-session-epoch', uuid.uuid4().hex+'\n')

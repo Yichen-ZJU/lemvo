@@ -27,7 +27,11 @@ if kind=='active':
  for i in range(12):
   print(json.dumps({'type':'stream_event','event':{'type':'content_block_delta','delta':{'text':'thinking'}}}),flush=True)
   time.sleep(.1)
-if kind=='lease': time.sleep(1.5)
+if kind=='lease':
+ until=time.monotonic()+20
+ while not Path('.fixture-finish-lease').exists():
+  if time.monotonic()>=until: sys.exit(9)
+  time.sleep(.03)
 print(json.dumps({'type':'assistant','message':{'usage':{'input_tokens':999,'output_tokens':888}}}),flush=True)
 print(json.dumps({'type':'result','session_id':'11111111-2222-4333-8444-555555555555',
  'is_error':False,'usage':{'input_tokens':10,'output_tokens':2},'total_cost_usd':1}),flush=True)
@@ -95,12 +99,17 @@ class Inflight(previous.Liveness):
         marker=list((self.p/'turns').glob('*/timeout.json'))[0]
         self.assertEqual(json.loads(marker.read_text())['reason'],'wall-timeout')
     def test_renew_is_turn_scoped_and_no_fake_heartbeat(self):
-        proc=self.spawn_adapter(FAKE_KIND='lease')
+        # Do not race a second Python process launch against a 450 ms deadline.
+        # Release the fake engine only after the renewal actually carries it
+        # past the original expiry. The next turn must still time out.
+        proc=self.spawn_adapter(FAKE_KIND='lease', LEMVO_TURN_HARD_IDLE_SEC='3')
         self.assertTrue(self.until(lambda:self.hb().get('state')=='idle-warning'))
         original=self.hb()['last_activity_epoch']
-        renewal=self.call('renew','2'); self.assertEqual(renewal.returncode,0,renewal.stdout)
-        self.assertTrue(self.until(lambda:self.hb().get('state')=='lease-active'))
+        renewal=self.call('renew','10'); self.assertEqual(renewal.returncode,0,renewal.stdout)
+        self.assertTrue(self.until(lambda:self.hb().get('state')=='lease-active'
+                                   and self.hb().get('idle_sec', 0)>3))
         self.assertEqual(self.hb()['last_activity_epoch'],original)
+        (self.p/'.fixture-finish-lease').touch()
         self.assertEqual(proc.wait(timeout=8),0)
         self.assertEqual(self.adapter().returncode,124)  # prior lease does not leak
     def test_ignoring_sigterm_gets_bounded_kill(self):
@@ -184,7 +193,13 @@ class Inflight(previous.Liveness):
         self.assertEqual(self.call('steer',msg).returncode,0)
         proc=self.start('--engine','claude','--mode','unattended',FAKE_KIND='hang-once',
                         PATH=str(bindir)+os.pathsep+os.environ['PATH'])
-        self.assertTrue(self.until(lambda:proc.poll() is not None,timeout=12))
+        # Observe both handoffs separately. Two full adapter starts and
+        # settlements can exceed a single 12 s timeout on a loaded CPU.
+        self.assertTrue(self.until(lambda:bool(list((self.p/'turns').glob('*/timeout.json'))),
+                                   timeout=20), 'first hung CLI was not timed out')
+        self.assertTrue(self.until(lambda:(self.p/'CAMPAIGN-DONE').is_file(),timeout=20),
+                        'second CLI never completed the interrupted task')
+        self.assertTrue(self.until(lambda:proc.poll() is not None,timeout=15))
         self.assertEqual(proc.returncode,0)
         calls=self.calls(); self.assertEqual(len(calls),2)
         self.assertIn('--resume',calls[1]['args'])

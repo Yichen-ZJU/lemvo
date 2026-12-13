@@ -26,7 +26,8 @@
 # 架构不变：控制器（零模型调用）→ autoloop 单轮原语 → 引擎。
 # 状态机：RUNNING / WAITING_JOB / WAITING_USER / BLOCKED / COMPLETED
 # 用法：
-#   lemvo-run.sh start   <projdir> [--engine codex|claude] [--max-turns N]
+#   lemvo-run.sh start   <projdir> [--engine codex|claude] [--max-turns N|unlimited]
+#   lemvo-run.sh supervise <projdir> [start options]  # foreground crash recovery for unattended projects
 #   lemvo-run.sh advance <projdir> [steer文件]     # owner 活跃=提交请求；无 owner=锁下单轮
 #   lemvo-run.sh switch  <projdir> guided|unattended  # 双向；切 unattended 时无 owner 自动拉起
 #   lemvo-run.sh steer   <projdir> <消息文件>       # 入不可变队列（原子发布）
@@ -73,7 +74,8 @@ JOBS=.lemvo-jobs.json; JOBS_HIST=.lemvo-jobs-history.jsonl; RECEIPTS=.lemvo-rece
 REQ_ADV=.lemvo-advance-request; RUNLOG=.lemvo-run.log; CONTROL_LOG=.lemvo-control.jsonl
 TURNSD=turns
 POLL="${LEMVO_POLL_SEC:-15}"; TURN_GAP_SEC="${TURN_GAP_SEC:-5}"
-MAX_TURNS_DEFAULT="${MAX_TURNS:-500}"; ENGINE_FAIL_MAX="${ENGINE_FAIL_MAX:-3}"
+MAX_TURNS_DEFAULT="${MAX_TURNS:-unlimited}"
+TRANSIENT_MAX="${ENGINE_FAIL_MAX:-0}"; ENGINE_FAIL_MAX="${ENGINE_FAIL_MAX:-3}"
 LOCK_GRACE="${LEMVO_LOCK_GRACE:-60}"
 
 say() { echo "[$(date +%F\ %H:%M:%S)] $*"; }
@@ -91,6 +93,7 @@ set_status() {  # $1=状态[|细节]（或 $1=状态 $2=细节）；中央解析
   case "$st" in
     RUNNING) act=continue;;
     WAITING_JOB) act=waiting_jobs;;
+    HANDED_OFF) act=handed_off;;
     WAITING_USER|BLOCKED|STALLED) act=needs_user;;
     COMPLETED) act=completed;;
     PAUSED) act=paused;;   # r29-fix2：运行器暂停（如 max-turns）——非课题完成
@@ -110,7 +113,7 @@ set_status() {  # $1=状态[|细节]（或 $1=状态 $2=细节）；中央解析
   fi
 }
 
-usage() { sed -n '2,26p' "$SELF" | sed 's/^# \{0,1\}//'; exit 64; }
+usage() { sed -n '2,/^set -uo pipefail/{/^#/p;}' "$SELF" | sed 's/^# \{0,1\}//'; exit 64; }
 [ -n "$CMD" ] && [ -n "$PROJ" ] || usage
 cd "$PROJ" || { echo "项目目录不存在: $PROJ"; exit 64; }
 PROJ="$(pwd -P)"
@@ -239,6 +242,9 @@ enqueue_steer() {  # $1=内容来源文件（只读复制） $2=标签；输出�
 
 # ── 子命令 ──
 case "$CMD" in
+  supervise)
+    shift 2
+    exec python3 "$RUNTIME_SUPPORT" supervise "$SELF" "$@";;
   track)
     shift 2
     python3 "$RUNTIME_CONTRACT" track "$@"; exit $?;;
@@ -403,6 +409,10 @@ begin_turn() {  # 设置全局 TD/TURN_ID，写 manifest 骨架；导出给 adap
   mkdir -p "$TD"
   export LEMVO_TURN_DIR="$TD" LEMVO_TURN_ID="$TURN_ID" LEMVO_OWNER_PID=$$
   export LEMVO_ENGINE_TAG="$(engine_now)"
+  if [ "$CMD" = start ] && [ -n "${LEMVO_GUARD_ID:-}" ]; then
+    LEMVO_GUARD_REMAINING=$(remaining_turns "$TURN")
+    export LEMVO_GUARD_REMAINING
+  fi
   python3 "$RUNTIME_SUPPORT" turn-manifest-begin "$TD" "$TURN_ID" "$PROJ" "$$" "$LEMVO_ENGINE_TAG" || return 4
 }
 confirm_turn() {  # 本批成功后：归档 steer、确认回执、合并 job/steer 引用、settled
@@ -536,7 +546,7 @@ if [ "$CMD" = "purge" ]; then
   done
   if [ "$WRITERS_ALIVE" -ne 0 ]; then echo "Runtime writer still alive; reset fenced but evidence not moved."; exit 1; fi
   mkdir -p "$ARC"
-  for X in turns .lemvo-context.json .lemvo-last-work-result.json .lemvo-idle-state.json .lemvo-strategy-state.json .lemvo-recovery.sqlite3 .lemvo-receipts .lemvo-active-blueprint.json .lemvo-commitment-state.json .lemvo-supervisor-state.json .lemvo-supervisor-decisions.jsonl .lemvo-supervisor-gate.json .lemvo-jobs-progress-history.json .lemvo-ideation-tournaments.jsonl .autoloop-session-id .autoloop-summary.md \
+  for X in turns .lemvo-context.json .lemvo-last-work-result.json .lemvo-idle-state.json .lemvo-service-retry.json .lemvo-strategy-state.json .lemvo-recovery.sqlite3 .lemvo-receipts .lemvo-active-blueprint.json .lemvo-commitment-state.json .lemvo-supervisor-state.json .lemvo-supervisor-decisions.jsonl .lemvo-supervisor-gate.json .lemvo-jobs-progress-history.json .lemvo-ideation-tournaments.jsonl .autoloop-session-id .autoloop-summary.md \
            .autoloop-stall-count .autoloop-poison-count .autoloop-turn-active .autoloop-engine.pid; do
     [ -e "$X" ] && mv "$X" "$ARC/"
   done
@@ -555,26 +565,7 @@ launch_fork_branch_child() {
   [ -d "$fdir" ] || return 1
   nohup bash "$SELF" start "$fdir" --engine "$eng" --mode "$fmode" --max-turns "$maxt" >> "$fdir/.lemvo-run.log" 2>&1 &
   local cpid=$!
-  python3 - "$pdir/.lemvo-branch-handoff.json" "$fdir/.lemvo-branch-provenance.json" "$cpid" <<'PY' 2>/dev/null || true
-import json, pathlib, sys
-cpid = int(sys.argv[3])
-for fp in sys.argv[1:3]:
-    p = pathlib.Path(fp)
-    if not p.is_file():
-        continue
-    try:
-        d = json.loads(p.read_text(encoding='utf-8'))
-    except Exception:
-        continue
-    if not isinstance(d, dict):
-        continue
-    d['child_controller_pid'] = cpid
-    if d.get('handoff_status') == 'created_awaiting_first_turn':
-        d['handoff_status'] = 'controller_launched'
-    tmp = p.with_name(p.name + '.tmp')
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    tmp.replace(p)
-PY
+  python3 "$RUNTIME_SUPPORT" await-branch "$fdir" "$cpid" || return 1
   if [ "$wait_first" = "1" ]; then
     local _w=0
     while [ "$_w" -lt 25 ]; do
@@ -594,6 +585,10 @@ if [ "$CMD" = "fork-branch" ]; then
   TARGET_DIR=""; BRANCH_NAME=""; FB_REASON=""; FB_QUESTION=""
   FB_START=0; FB_ENG=""; FB_MODE=""; FB_MAX=""
   while [ $# -gt 0 ]; do
+    case "$1" in
+      --target|--name|--reason|--question|--engine|--mode|--max-turns)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" = --* ]]; then echo "Missing value for $1"; exit 64; fi;;
+    esac
     case "$1" in
       --start) FB_START=1; shift;;
       --target) TARGET_DIR="${2:-}"; shift 2;;
@@ -625,7 +620,9 @@ if [ "$CMD" = "fork-branch" ]; then
     [ -n "$FB_MODE" ] || { [ -f "$PROJ/.lemvo-mode" ] && FB_MODE=$(cat "$PROJ/.lemvo-mode" 2>/dev/null) || true; }
     [ -n "$FB_MODE" ] || FB_MODE=unattended
     [ -n "$FB_MAX" ] || FB_MAX="$MAX_TURNS_DEFAULT"
-    CPID=$(launch_fork_branch_child "$PROJ" "$FORK_DIR" "$FB_ENG" "$FB_MODE" "$FB_MAX" 1)
+    CPID=$(launch_fork_branch_child "$PROJ" "$FORK_DIR" "$FB_ENG" "$FB_MODE" "$FB_MAX" 1) || {
+      echo "HANDOFF_STATUS=pending_ownership"; exit 1
+    }
     echo "CHILD_CONTROLLER_PID=$CPID"
     HSTAT=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("handoff_status","controller_launched"))' "$FORK_DIR/.lemvo-branch-provenance.json" 2>/dev/null || echo "controller_launched")
     echo "HANDOFF_STATUS=$HSTAT"
@@ -682,6 +679,9 @@ while [ $# -gt 0 ]; do
     *) shift;;
   esac
 done
+if [ "$MAX_TURNS" != unlimited ] && ! [[ "$MAX_TURNS" =~ ^(0|[1-9][0-9]{0,9})$ ]]; then
+  echo "Invalid --max-turns (expected N or unlimited)"; exit 64
+fi
 export LEMVO_RC_MODE=structured
 
 # ── C1：原子拿锁；退出核对身份清理 ──
@@ -714,6 +714,41 @@ log "=== 控制器启动：engine=$ENGINE max-turns=$MAX_TURNS mode=$(mode_now) 
 
 # ── C5：启动先对账——未结算轮恢复优先，活作业等待，不重跑实验 ──
 recover_turns || true
+if [ -f .lemvo-branch-provenance.json ]; then
+  python3 "$RUNTIME_SUPPORT" branch-accept "$$" || { set_status "BLOCKED|branch-ack"; exit 4; }
+fi
+
+# Never substitute a successful fork() for the child accepting execution ownership.
+# Only retry an unclaimed branch. No model, turn count or parent research during retries.
+transfer_branch() {
+  local workspace="$1" remaining="$2" state cpid
+  state=$(python3 "$RUNTIME_SUPPORT" branch-state "$workspace") || state=invalid
+  case "$state" in
+    accepted|finished) return 0;;
+    retry)
+      [ "$(mode_now)" = unattended ] && [ "${LEMVO_AUTO_START_FORK:-1}" != 0 ] || return 2
+      if [ "$remaining" = 0 ]; then set_status "PAUSED|max-turns"; exit 0; fi
+      if cpid=$(launch_fork_branch_child "$PROJ" "$workspace" "$(engine_now)" unattended "$remaining" 0); then
+        log "Child accepted branch $workspace (pid=$cpid)"
+        return 0
+      fi;;
+    starting) :;;
+    *) set_status "BLOCKED|child-$state"; return 2;;
+  esac
+  set_status "WAITING_JOB|pending-child-ownership"
+  return 1
+}
+
+remaining_turns() {
+  if [ "$MAX_TURNS" = unlimited ]; then echo unlimited; else echo $((MAX_TURNS - $1)); fi
+}
+
+eligible_guidance() {
+  local available
+  compgen -G "$QUEUE/q-*.md" >/dev/null || return 1
+  available=$(python3 "$RUNTIME_CONTRACT" has-guidance) || { set_status "BLOCKED|instruction-contract"; exit 4; }
+  [ "$available" = yes ]
+}
 
 wait_pause() {
   local duration start now
@@ -722,7 +757,7 @@ wait_pause() {
   start=$SECONDS
   while :; do
     sleep "$POLL"
-    [ -f "$REQ_ADV" ] || [ "$(mode_now)" = guided ] || compgen -G "$QUEUE/q-*.md" >/dev/null && break
+    [ -f "$REQ_ADV" ] || [ "$(mode_now)" = guided ] || eligible_guidance && break
     [ -f STOP ] || [ -f HOLD ] || [ -f CAMPAIGN-DONE ] || [ -f BLOCKED-USER ] && break
     now=$((SECONDS-start))
     awk -v n="$now" -v d="$duration" 'BEGIN {exit !(n>=d)}' && break
@@ -743,8 +778,7 @@ maybe_reexec_current() {
   cur_real="$(readlink -f "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LEMVO_HOME_DIR/current/templates/lemvo-run.sh")"
   [ -n "$cur_real" ] && [ "$cur_real" != "$SELF_REAL" ] && [ -f "$(dirname "$cur_real")/runtime-support.py" ] && bash -n "$cur_real" 2>/dev/null || return 0
   target_entry="$CANONICAL_ENTRY"; [ -f "$target_entry" ] || target_entry="$LEMVO_HOME_DIR/current/templates/lemvo-run.sh"
-  rem_turns=$((MAX_TURNS - TURN))
-  [ "$rem_turns" -lt 1 ] && rem_turns=1
+  rem_turns=$(remaining_turns "$TURN")
   log "检测到 ~/.lemvo/current 已升级至 $(basename "$(dirname "$(dirname "$cur_real")")")——在安全轮边界无损热切换至最新版控制器"
   trap - EXIT
   owner_release
@@ -763,10 +797,21 @@ while :; do
   # r29-fix2：max-turns 是运行器暂停（轮预算用完），不是课题完成——
   # 无产物也绝不记 COMPLETED（COMPLETED 只留给引擎报告的 campaign-done）。
   # 续跑：再次 start/advance 即可（轮数重新计数，状态/预算保留）。
-  [ "$TURN" -gt "$MAX_TURNS" ] && { set_status "PAUSED|max-turns"; log "max-turns 到达——运行器暂停（课题未声明完成；续跑请再 start/advance）"; exit 0; }
+  if [ "$MAX_TURNS" != unlimited ] && [ "$TURN" -gt "$MAX_TURNS" ]; then
+    set_status "PAUSED|max-turns"; log "max-turns 到达——运行器暂停（课题未声明完成；续跑请再 start/advance）"; exit 0
+  fi
 
   if ! recover_turns; then
     set_status "WAITING_JOB|recovery-pending"; sleep "$POLL"; TURN=$((TURN - 1)); continue
+  fi
+
+  if [ -s .lemvo-service-retry.json ] && [ "$(mode_now)" = unattended ]; then
+    retry_in=$(python3 "$RUNTIME_SUPPORT" service-retry remaining) || { set_status "BLOCKED|retry-state"; exit 4; }
+    if [ "$retry_in" -gt 0 ]; then
+      set_status "WAITING_JOB|service-backoff"
+      sleep "$(awk -v p="$POLL" -v r="$retry_in" 'BEGIN {print (p < r ? p : r)}')"
+      TURN=$((TURN - 1)); continue
+    fi
   fi
 
   # C5：每轮先对账（活作业与未消费回执优先，不先调模型）
@@ -778,7 +823,7 @@ while :; do
     PENDING*)
       # C2：等待作业期间同样读取模式请求（切 guided 则转等人态）
       if [ "$(mode_now)" = "guided" ]; then set_status "WAITING_USER|jobs-running"; else set_status "WAITING_JOB|${ST#PENDING }"; fi
-      if compgen -G "$QUEUE/q-*.md" >/dev/null && { [ "$(mode_now)" = "unattended" ] || [ -f "$REQ_ADV" ]; }; then
+      if eligible_guidance || [ -f "$REQ_ADV" ]; then
         export LEMVO_RESOURCE_WAKE=guidance-while-jobs-running
       else
         sleep "$POLL"; TURN=$((TURN - 1)); continue
@@ -859,7 +904,7 @@ if (
     isinstance(d, dict)
     and d.get('workspace')
     and str(d.get('dispatch_owner') or 'child') == 'child'
-    and str(d.get('handoff_status') or '') in ('controller_launched', 'active_first_turn_dispatched')
+    and str(d.get('handoff_status') or '') in ('created_awaiting_first_turn', 'controller_launched', 'owner_accepted', 'active_first_turn_dispatched')
     and not has_unconsumed
 ):
     print(d['workspace'])
@@ -867,7 +912,12 @@ PY
     )
     if [ -n "${_HANDED_WS:-}" ]; then
       _PARENT_GUIDANCE=$(python3 "$RUNTIME_CONTRACT" has-guidance 2>/dev/null || echo no)
-      if [ "$_PARENT_GUIDANCE" != yes ]; then
+      if [ "$_PARENT_GUIDANCE" != yes ] && [ "${LEMVO_AUTO_START_FORK:-1}" != 0 ]; then
+        transfer_branch "$_HANDED_WS" "$(remaining_turns $((TURN - 1)))"
+        case "$?" in
+          1) sleep "${LEMVO_BRANCH_RETRY_SEC:-$POLL}"; TURN=$((TURN - 1)); continue;;
+          2) exit 4;;
+        esac
         set_status "HANDED_OFF|${_HANDED_WS}"
         log "后续派发已移交新分支 (${_HANDED_WS})，原分支无待收作业/回执——父控制器安全退出"
         exit 0
@@ -912,6 +962,9 @@ PY
   assemble_step_message || { set_status "BLOCKED|instruction-contract"; exit 4; }
   dispatch_step; rc=$?
 
+  if [ "$rc" -ne 8 ] && [ -f .lemvo-service-retry.json ]; then
+    python3 "$RUNTIME_SUPPORT" service-retry clear || exit 4
+  fi
   case $rc in
     0) FAILS=0
        if [ "$REASON" = "PROTOCOL_NO_SID" ]; then
@@ -934,9 +987,23 @@ PY
     7) python3 "$RUNTIME_SUPPORT" preflight-close "$TD" WAITING_RESOURCE
        python3 "$RUNTIME_SUPPORT" wait-register
        set_status "WAITING_JOB|waiting-resource"; sleep "$POLL"; TURN=$((TURN - 1)); continue;;
-    8) set_status "RUNNING|service-error-backoff"; FAILS=$((FAILS + 1))
-       [ "$FAILS" -ge "$ENGINE_FAIL_MAX" ] && { set_status "BLOCKED|service-errors"; log "服务类错误连续 $FAILS 次——退出待人"; exit 8; }
-       log "服务类错误（rc=8，SID 保留）——退避 120s 重试"; sleep 120; TURN=$((TURN - 1)); continue;;
+    8) FAILS=$((FAILS + 1))
+       service_kind=$(cat "$TD/service-kind" 2>/dev/null || echo unknown)
+       if [ "$service_kind" != temporary ]; then
+         python3 "$RUNTIME_SUPPORT" service-retry clear
+         set_status "BLOCKED|service-$service_kind"; exit 8
+       fi
+       wait_sec=$(python3 "$RUNTIME_SUPPORT" service-retry record "$TD") || { set_status "BLOCKED|retry-state"; exit 4; }
+       if [ "$TRANSIENT_MAX" -gt 0 ]; then
+         retry_count=$(python3 "$RUNTIME_SUPPORT" service-retry count) || exit 4
+         if [ "$retry_count" -ge "$TRANSIENT_MAX" ]; then
+           python3 "$RUNTIME_SUPPORT" service-retry clear
+           set_status "BLOCKED|service-$service_kind"; exit 8
+         fi
+       fi
+       FAILS=0
+       log "Transient service error. Keep session, receipts and guidance. Retry after ${wait_sec}s."
+       set_status "WAITING_JOB|service-backoff"; TURN=$((TURN - 1)); continue;;
     9) FAILS=$((FAILS + 1))
        [ "$FAILS" -ge "$ENGINE_FAIL_MAX" ] && { set_status "BLOCKED|protocol-errors"; log "协议/结构化错误连续 $FAILS——退出待人"; exit $rc; }
        log "协议/结构化错误（rc=9）——退避重试"; sleep 60; TURN=$((TURN - 1)); continue;;
@@ -961,10 +1028,13 @@ if isinstance(d, dict) and d.get('handoff_status') == 'created_awaiting_first_tu
 PY
     )
     if [ -n "${_FORK_WS:-}" ] && [ -d "$_FORK_WS" ]; then
-      _FCPID=$(launch_fork_branch_child "$PROJ" "$_FORK_WS" "$(engine_now)" "$(mode_now)" "$MAX_TURNS_DEFAULT" 0)
-      log "洁净新分支已移交并拉起子控制器: $_FORK_WS (pid=$_FCPID)"
+      transfer_branch "$_FORK_WS" "$(remaining_turns "$TURN")"
+      case "$?" in
+        1) sleep "${LEMVO_BRANCH_RETRY_SEC:-$POLL}"; continue;;
+        2) exit 4;;
+      esac
       _PJST=$(jobs_reconcile_once 2>/dev/null || echo NONE)
-      if [ ! -f "$JOBS" ] || [ "$_PJST" = "NONE" ]; then
+      if [ "$_PJST" != EVENTS ] && { [ ! -f "$JOBS" ] || [ "$_PJST" = "NONE" ]; }; then
         set_status "HANDED_OFF|${_FORK_WS}"
         log "新分支已接手派发且原分支无在途作业——父控制器完成移交并退出"
         exit 0

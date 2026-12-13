@@ -210,6 +210,50 @@ def locked_file(path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def output_activity(path, offset, end, diagnostics, stderr=False):
+    """Ignore recycled warnings without confusing repeated streamed tokens with a hang.
+
+    Read a bounded tail, never retain log text. Each process gets its own small
+    window of diagnostic signatures; real tool and model events renew the clock.
+    """
+    if end <= offset:
+        return False
+    try:
+        with Path(path).open('rb') as f:
+            start = max(offset, end - 65536)
+            f.seek(start)
+            data = f.read(end - start)
+    except OSError:
+        return True  # uncertain output is no reason to time out a live CLI
+    changed = False
+    for raw in data.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if not stderr:
+            if line.startswith(b'{'):
+                try:
+                    event = json.loads(line.decode('utf-8', 'replace'))
+                except ValueError:
+                    return True  # possibly a partial tool or token event
+                if not isinstance(event, dict) or event.get('type') not in (
+                        'error', 'warning', 'retry', 'reconnecting', 'ping', 'heartbeat'):
+                    return True
+                line = str(event.get('message') or event.get('error') or event.get('type')).encode()
+            elif not re.search(br'(?i)\b(warn(?:ing)?|error|retry(?:ing)?|reconnecting)\b', line):
+                return True
+        # Timestamped diagnostics and retry counters often change on every poll.
+        line = re.sub(br'^(?:\[?\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d[\d.Z+:-]*\]?\s*', b'', line)
+        if re.search(br'(?i)retry|reconnect|backoff', line):
+            line = re.sub(br'\d+', b'#', line)
+        signature = hashlib.sha256(line).digest()
+        if signature not in diagnostics:
+            diagnostics.append(signature)
+            del diagnostics[:-32]
+            changed = True
+    return changed
+
+
 def proc_identity(pid, proc_root='/proc', include_argv=False):
     """Return /proc identity dict {pid, start, state, ppid, uid[, argv]} or None."""
     try:

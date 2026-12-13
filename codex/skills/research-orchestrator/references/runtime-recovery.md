@@ -13,6 +13,20 @@ An existing valid mode is preserved on restart. `switch /project guided|unattend
 changes the next handoff, not the running training job. `advance /project`
 requests one guided turn. Research state, results and resource totals persist.
 
+## Optional controller recovery on Linux
+
+For a long unattended run, keep the foreground parent in a persistent terminal such as tmux. Replace the project path and select the installed engine.
+
+```bash
+bash ~/.codex/skills/research-orchestrator/templates/lemvo-run.sh supervise /project --engine codex --mode unattended
+```
+
+Use this in place of `start` when launching a new owner. Keep the existing owner for a running project. The parent makes no model calls and installs no background service. If the controller dies from a crash signal (including SIGKILL), the parent can restart it up to three times in a crash sequence. Recovery reconciles in-flight work and carries over the remaining `--max-turns` allowance. A steady ten-minute run clears that crash count. Inspect `.runtime-events/controller-guard.json` for the latest state.
+
+Use `switch /project guided` for a deliberate pause at a handoff. A normal exit, an explicit stop, a change of ownership epoch, or a switch to guided prevents automatic crash recovery. Killing only the child with SIGKILL can trigger recovery. A host reboot or loss of the parent requires an operator or an external service to start the controller again.
+
+The controller has no implicit 500-turn limit. Supply `--max-turns N` to bound a run. Transient service failures back off on disk in `.lemvo-service-retry.json`. Authentication and quota failures require operator action. A branch handoff waits for a live child owner before giving up control. Waiting for an event does not require model polling.
+
 ## Starting and taking over
 
 The adapter creates missing `research-state.yaml` accounting fields itself.

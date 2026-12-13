@@ -191,7 +191,7 @@ COMPLETION_SUFFIXES = ('_DONE.json', '_FAILED.json', '.done', '.failed')
 _LEMVO_INFRA_TOKENS = frozenset((
     'lemvo-run.sh', 'autoloop-reference.sh', 'autoloop-helper.py', 'runtime-idle.py',
     'runtime-support.py', 'runtime-contract.py', 'job-events.py', 'event-wait.py',
-    'native-event-owner.py', 'work-unit.py', 'research-strategy.py', 'paper-search.py',
+    'native-event-owner.py', 'work-unit.py', 'research-strategy.py', 'research-evidence.py', 'paper-search.py',
     'runtime-heartbeat.py', 'run_tests.sh',
 ))
 _EXCLUDED_BINS = frozenset((
@@ -669,7 +669,7 @@ def settle(root, td):
             delivered_condition = None
         # Never sample readiness during confirmation. A ready condition becomes
         # acknowledged only when this successful turn received that exact event.
-        condition = delivered_condition or old.get('declared_wait_condition')
+        condition = delivered_condition or (old.get('declared_wait_condition') if old.get('armed') else None)
         if status == 'waiting':
             _ensure_waiting_jobs_indexed(root)
         record = {'schema': 'lemvo-runtime-idle-v1', 'armed': status == 'waiting',
@@ -696,8 +696,8 @@ def _has_unconsumed_receipt(root):
     return False
 
 
-def check(root, wake=None):
-    """Read-only dispatch advice. The controller owns real event consumption/retries."""
+def check(root, wake=None, observe_edges=False):
+    """Observers are read-only. Only the owning loop re-arms a lost ready edge."""
     root = Path(root).resolve()
     state = _load(root / STATE_FILE, {}) or {}
     if wake:
@@ -712,6 +712,18 @@ def check(root, wake=None):
     if snapshot.get('fingerprint') != baseline.get('fingerprint'):
         return {'action': 'ready', 'reason': 'scientific-source-changed', 'armed': True}
     condition = _declared_condition(root)
+    prior = state.get('declared_wait_condition')
+    if (observe_edges and not condition.get('reason') and isinstance(prior, dict)
+            and prior.get('reason') in ('wait-condition-ready', 'wait-source-stale')
+            and condition.get('identity') == prior.get('identity')):
+        # The worker missed a resource or the producer recovered. A later
+        # rising edge of this same contract must be deliverable, even on restart.
+        with _settlement_lock(root):
+            current = _load(root / STATE_FILE, {}) or {}
+            if (current.get('armed') and current.get('turn_id') == state.get('turn_id')
+                    and current.get('declared_wait_condition') == prior):
+                current['declared_wait_condition'] = None
+                _atomic(root / STATE_FILE, current)
     if condition.get('reason') and condition != state.get('declared_wait_condition'):
         return {'action': 'ready', 'reason': condition['reason'], 'armed': True,
                 'condition': condition}
@@ -757,7 +769,7 @@ def main(argv=None):
                     return 3
                 finally:
                     os.chdir(previous)
-        result = check(args.root, wake)
+        result = check(args.root, wake, observe_edges=args.command == 'check-shell')
     if args.command == 'check-shell':
         print('IDLE_ACTION=' + shlex.quote(result['action']))
         print('IDLE_REASON=' + shlex.quote(result['reason']))

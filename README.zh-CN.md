@@ -30,7 +30,9 @@
 
 运行时围绕一项具体科研任务派发执行，再将有用结果接到下一项工作。同一实现的连续调试可以保留会话；阶段或方法分支交接时，可以带着项目状态、相关发现、当前指导和产物路径开启新会话。授权、累计记录与在跑实验仍属于同一个项目。旧项目不用先补新表格，也不增加 Idea 审核门。
 
-完整日志与原始资料留在磁盘，按当前任务读取。优化的是重复上下文，不是缩减科研需要的实验。见[工作单元与交接](claude/skills/research-orchestrator/references/work-units.md)。实现已通过隔离运行回归与真实 Claude CPU 交接测试；真实 Codex 工具执行仍受当前环境限制，不承诺固定 token 节省比例。
+Lemvo 3.5 把同条件实验、代价和未解决的问题一起交给下一轮。值得追踪的趋势可以继续验证，单次实现故障不会给整个方向下结论。完整日志和原始资料仍留在磁盘。如何记录实际生效的参数请看[工作单元与交接](claude/skills/research-orchestrator/references/work-units.md)。
+
+Linux 长任务可以选择 [`supervise` 启动器](claude/skills/research-orchestrator/references/runtime-recovery.md#optional-controller-recovery-on-linux)。父进程仍在时，它能接回意外崩溃的控制器。事件等待由本地程序处理，无需反复调用模型。已在运行的课题可继续使用原控制器。
 
 ## 核心能力
 

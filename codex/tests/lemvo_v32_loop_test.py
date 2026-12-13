@@ -2123,7 +2123,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.4.0')
+        self.assertEqual(snap['strategy_version'], '3.5.0')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])
@@ -2375,13 +2375,14 @@ class LemvoV32LoopTests(unittest.TestCase):
         self.assertEqual(c_ord1['answer_outcome'], 'negative_or_inconclusive')
         self.assertEqual(c_ord2['answer_outcome'], 'negative_or_inconclusive')
 
-        # Cross-turn single-row candidate on heldout/dev closes comparative question without requiring redundant inline baseline fields
+        # A narrative about a prior score without any actual baseline row is insufficient.
+        # The cross-turn test below exercises a real, separate comparator row.
         c_cross_turn = _settle_case(
             [{'exp_id': 'candidate_A_on_M', 'family_id': 'branch_a', 'split': 'heldout', 'metric': 0.72, 'status': 'completed', 'outcome': 'KEEP'}],
             'Candidate A on M scored 0.72, exceeding earlier B (0.48).',
         )
-        self.assertEqual(c_cross_turn['status'], 'answered')
-        self.assertEqual(c_cross_turn['answer_outcome'], 'positive')
+        self.assertEqual(c_cross_turn['status'], 'open')
+        self.assertEqual(c_cross_turn['execution_state'], 'awaiting_comparator')
 
         # 2) P1 Efficiency: unit-normalized 300ms -> 2s slowdown and planned text must NEVER count as speedup
         base_rows = [

@@ -22,6 +22,11 @@ msg=args[args.index('-p')+1] if '-p' in args else args[-1]
 with open('.test-calls.jsonl','a') as f: f.write(json.dumps({'message':msg,'args':args})+'\n')
 time.sleep(float(os.environ.get('FAKE_DELAY','0')))
 kind=os.environ.get('FAKE_KIND','ok')
+if kind in ('transient-once','quota','transient-always') and (
+        kind!='transient-once' or len(Path('.test-calls.jsonl').read_text().splitlines())==1):
+    message='429 insufficient_quota' if kind=='quota' else 'HTTP 503 service unavailable'
+    print(json.dumps(dict(type='result', is_error=True, subtype='error', result=message)))
+    sys.exit(0 if kind=='transient-once' else 1)
 if kind=='garbage':
     print('{"type":"unrecognized.completed","payload":"ok"}'); sys.exit(0)
 if kind=='blocked-text':
@@ -72,9 +77,12 @@ class Liveness(unittest.TestCase):
             universal_newlines=True,timeout=15)
 
     def start(self, *args, **env):
+        return self.launch('start', *args, **env)
+
+    def launch(self, command, *args, **env):
         out=open(self.root/('controller-%s.log'%int(time.time()*1e9)),'w')
         self.addCleanup(out.close)
-        proc=subprocess.Popen(['bash',str(RUN),'start',str(self.p),*map(str,args)],
+        proc=subprocess.Popen(['bash',str(RUN),command,str(self.p),*map(str,args)],
             env=dict(self.env,**env),stdout=out,stderr=out,start_new_session=True)
         def stop():
             try: os.killpg(proc.pid,signal.SIGTERM)
@@ -104,6 +112,83 @@ class Liveness(unittest.TestCase):
         self.assertTrue((self.p/'research-state.yaml').exists(),result.stdout)
         self.assertIn('CHARTER.md',self.calls()[0]['message'])
         self.assertIn('Start the authorized task.',self.calls()[0]['message'])
+
+    def test_service_error_with_zero_rc_retries_and_delivers_once(self):
+        self.state()
+        msg = self.root/'one.md'
+        msg.write_text('Resume from the latest result.')
+        self.assertEqual(self.call('steer', msg).returncode, 0)
+        proc = self.start('--engine','claude','--mode','unattended','--max-turns','1',
+                          FAKE_KIND='transient-once', FAKE_DONE='1',
+                          LEMVO_RETRY_BASE_SEC='1', LEMVO_RETRY_MAX_SEC='2')
+        self.assertTrue(self.until(lambda:(self.p/'.lemvo-service-retry.json').exists(), 20))
+        self.assertEqual(1, len(self.calls()))
+        self.assertTrue(list((self.p/'.lemvo-steer-queue').glob('q-*.md')))
+        self.assertEqual(0, proc.wait(timeout=25))
+        self.assertEqual(2, len(self.calls()))
+        self.assertIn('Resume from the latest result.', self.calls()[1]['message'])
+        self.assertFalse((self.p/'.lemvo-service-retry.json').exists())
+        self.assertFalse(list((self.p/'.lemvo-steer-queue').glob('q-*.md')))
+        events = [json.loads(line)['event'] for line in (self.p/'.lemvo-delivery.jsonl').read_text().splitlines()]
+        self.assertEqual(1, events.count('delivered'))
+
+    def test_account_error_does_not_spin(self):
+        self.state()
+        proc = self.start('--engine','claude','--mode','unattended',FAKE_KIND='quota')
+        self.assertEqual(8, proc.wait(timeout=20))
+        self.assertEqual(1, len(self.calls()))
+        self.assertIn('BLOCKED|service-account', (self.p/'.lemvo-status').read_text())
+
+    def test_supervise_recovers_controller_only_and_preserves_turn_cap(self):
+        self.state()
+        guard = self.launch('supervise','--engine','claude','--mode','unattended',
+                            '--max-turns','2', FAKE_DELAY='2', FAKE_KIND='construct')
+        self.assertTrue(self.until(lambda:len(self.calls()) == 1, timeout=20))
+        pid = int((self.p/'.lemvo-owner.lock/pid').read_text())
+        # Kill only our isolated Bash controller. The adapter is still running.
+        self.assertEqual(Path('/proc/%s/cwd' % pid).resolve(), self.p.resolve())
+        self.assertEqual(guard.pid, os.getpgid(pid))
+        os.kill(pid, signal.SIGKILL)
+        self.assertEqual(0, guard.wait(timeout=48))
+        self.assertEqual(2, len(self.calls()))
+        self.assertIn('PAUSED|max-turns', (self.p/'.lemvo-status').read_text())
+        g = json.loads((self.p/'.runtime-events/controller-guard.json').read_text())
+        self.assertEqual('0',g['remaining'])
+        self.assertEqual(1,g['restarts'])
+
+    def test_supervise_never_undoes_manual_mode_switch(self):
+        self.state('WAITING_RESOURCE')
+        guard = self.launch('supervise','--engine','claude','--mode','unattended',
+                            LEMVO_WAIT_RECHECK_SEC='9999')
+        self.assertTrue(self.until(lambda:(self.p/'.lemvo-resource-wait.json').exists(), timeout=20))
+        pid = int((self.p/'.lemvo-owner.lock/pid').read_text())
+        self.assertEqual(guard.pid, os.getpgid(pid))
+        self.assertEqual(Path('/proc/%s/cwd' % pid).resolve(), self.p.resolve())
+        os.kill(pid, signal.SIGKILL)
+        guard_path = self.p/'.runtime-events/controller-guard.json'
+        self.assertTrue(self.until(lambda:json.loads(guard_path.read_text()).get('state')=='backoff'))
+        self.assertEqual(self.call('switch', 'guided').returncode, 0)
+        self.assertEqual(0, guard.wait(timeout=10))
+        self.assertEqual('guided',(self.p/'.lemvo-mode').read_text().strip())
+        self.assertEqual([], self.calls())
+
+    def test_empty_loop_gets_actionable_fresh_turn_before_stopping(self):
+        self.state()
+        proc=self.start('--engine','claude','--mode','unattended', '--max-turns','5',
+                        FAKE_KIND='no-usage',LEMVO_STALL_ARTIFACT_N='2')
+        self.assertEqual(2,proc.wait(timeout=35))
+        self.assertEqual(2,len(self.calls()))
+        self.assertIn('Recovery from 1 work turns',self.calls()[-1]['message'])
+        self.assertNotIn('--resume',self.calls()[-1]['args'])
+        self.assertIn('STALLED|no-progress',(self.p/'.lemvo-status').read_text())
+
+    def test_explicit_service_retry_cap_remains_binding(self):
+        self.state()
+        proc = self.start('--engine','claude','--mode','unattended',FAKE_KIND='transient-always',
+                          ENGINE_FAIL_MAX='2', LEMVO_RETRY_BASE_SEC='1', LEMVO_RETRY_MAX_SEC='2')
+        self.assertEqual(8, proc.wait(timeout=35))
+        self.assertEqual(2, len(self.calls()))
+        self.assertIn('BLOCKED|service-temporary', (self.p/'.lemvo-status').read_text())
 
     def test_waiting_resource_reassesses_without_job(self):
         self.state('WAITING_RESOURCE')
@@ -230,7 +315,9 @@ class Liveness(unittest.TestCase):
         msg=self.root/'message.md'; msg.write_text('UNIQUE-MID-TURN-GUIDANCE')
         self.assertEqual(self.call('steer',msg).returncode,0)
         self.assertTrue(list((self.p/'.lemvo-steer-queue').glob('q-*.md')))
-        self.assertTrue(self.until(lambda:proc.poll() is not None))
+        self.assertTrue(self.until(lambda:len(self.calls()) >= 2, timeout=20))
+        self.assertTrue(self.until(lambda:proc.poll() is not None, timeout=20))
+        self.assertEqual(proc.returncode, 0)
         self.assertEqual(len(self.calls()),2)
         self.assertNotIn('UNIQUE-MID-TURN-GUIDANCE',self.calls()[0]['message'])
         self.assertIn('UNIQUE-MID-TURN-GUIDANCE',self.calls()[1]['message'])

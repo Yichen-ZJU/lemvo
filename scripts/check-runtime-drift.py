@@ -23,6 +23,7 @@ CANONICAL_FILES = (
     'native-event-owner.py',
     'paper-search.py',
     'research-strategy.py',
+    'research-evidence.py',
     'runtime-contract.py',
     'runtime-heartbeat.py',
     'runtime-idle.py',

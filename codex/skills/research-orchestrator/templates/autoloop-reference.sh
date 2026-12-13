@@ -704,18 +704,22 @@ if [ "${LEMVO_TURN_INTERRUPTED:-no}" = yes ] && [ -n "$NEW_SID" ] && [ ! -s "$SI
 fi
 
 # ── 7) 失败分类（A1 收口：服务/账号错误 ≠ 会话死亡 ≠ 研究停滞）──
+OB=$(python3 "$HELPER" outcome-from "$TD/engine-stdout.jsonl" 2>/dev/null || true)
+OUTCOME=$(printf '%s\n' "$OB" | sed -n 's/^OUTCOME=//p')
+ERRMSG=$(printf '%s\n' "$OB" | sed -n 's/^ERRMSG=//p')
+SERVICE_KIND=unknown
+if [ "$OUTCOME" = failed ] && [ -n "$ERRMSG" ]; then
+  SERVICE_KIND=$(printf '%s' "$ERRMSG" | python3 "$RUNTIME_SUPPORT" service-kind) || SERVICE_KIND=unknown
+fi
 if [ "$LEMVO_TURN_INTERRUPTED" = yes ]; then
   say "CLI turn interrupted: retain SID and queued guidance; no prep/stall/poison verdict."
   if [ -f "$TD/timeout.json" ]; then emit_reason "TURN_TIMEOUT"; else emit_reason "TURN_INTERRUPTED"; fi
-elif [ "$rc" -ne 0 ]; then
+elif [ "$rc" -ne 0 ] || [ "$SERVICE_KIND" != unknown ]; then
   # r29-fix2：优先按结构化终止事件分类（codex turn.failed / claude result
   # error 的 error 消息），全日志 grep 降级为无终止事件时的兜底——防止早期
   # 非致命配置警告遮蔽真正终止原因（试点实录：日志前部有 unrecognized
   # configuration 忽略警告，真正终止事件是 workspace routing discovery
   # timed out；旧逻辑对全日志 grep 把网络终止误判 CONFIG_INVALID/rc64）。
-  OB=$(python3 "$HELPER" outcome-from "$TD/engine-stdout.jsonl" 2>/dev/null || true)
-  OUTCOME=$(printf '%s\n' "$OB" | sed -n 's/^OUTCOME=//p')
-  ERRMSG=$(printf '%s\n' "$OB" | sed -n 's/^ERRMSG=//p')
   if [ "$OUTCOME" = "failed" ] && [ -n "$ERRMSG" ]; then
     TERM_TEXT="$ERRMSG"
   else
@@ -731,7 +735,11 @@ elif [ "$rc" -ne 0 ]; then
     emit_reason "CONFIG_INVALID"
     exit 64
   fi
-  if grep -qiE 'rate.?limit|quota|billing|payment|429|500|502|503|504|401|403|unauthorized|forbidden|internal server error|overloaded|service unavailable|temporarily|timed.?out|timeout|ECONNRESET|network' "$TD/engine-stdout.jsonl" "$TD/engine-stderr.log" 2>/dev/null; then
+  if [ "$SERVICE_KIND" = unknown ]; then
+    SERVICE_KIND=$(printf '%s' "$TERM_TEXT" | python3 "$RUNTIME_SUPPORT" service-kind) || SERVICE_KIND=unknown
+  fi
+  if [ "$SERVICE_KIND" != unknown ]; then
+    printf '%s\n' "$SERVICE_KIND" > "$TD/service-kind"
     say "服务/账号类错误（限流/认证/基础设施）——保留 SID，不计 resume-fail；计量尽力而为"
     parse_usage "$TD/engine-stdout.jsonl" "${CUR_SID:-none}"
     python3 "$HELPER" account "$(( $(date +%s) - TURN_START ))" "$U_IN" "$U_OUT" >/dev/null 2>&1 || true
@@ -756,9 +764,9 @@ elif [ "$rc" -ne 0 ]; then
     write_result "service-error" "runtime_error" "$rc"
     emit_reason "SERVICE"
     [ "$RC_MODE" = "structured" ] && exit 8
+    [ "$rc" -ne 0 ] || exit 1
     exit "$rc"
   fi
-  OUTCOME=$(python3 "$HELPER" outcome-from "$TD/engine-stdout.jsonl" 2>/dev/null | grep -oE 'OUTCOME=\w+' | cut -d= -f2)
   if [ "$OUTCOME" = "failed" ]; then
     EE=$(mktemp)
     printf '{"type":"engine-error","turn_id":"%s","sid":"%s","kind":"structured","rc":%d,"ts":"%s"}\n' \
@@ -785,7 +793,6 @@ elif [ "$rc" -ne 0 ]; then
     helper ledger-append < "$RF" || true; rm -f "$RF"
   fi
 else
-  OUTCOME=$(python3 "$HELPER" outcome-from "$TD/engine-stdout.jsonl" 2>/dev/null | grep -oE 'OUTCOME=\w+' | cut -d= -f2)
   if [ "$OUTCOME" != "ok" ]; then
     # E：引擎自报失败（结构化错误事件）——rc=0 也判失败，不写 resume-ok
     say "引擎结构化失败（rc=0 但结果事件为 error）——记 engine-error，保持 SID"

@@ -1,6 +1,6 @@
 ---
 name: research-orchestrator
-description: Orchestrate an end-to-end autonomous research project (idea → experiments → paper) with a strategy-aware dual-loop architecture — inner loop runs tiered experiments (T0-T3), outer macro-review loop prevents incrementalism plateaus via error-driven diagnosis and orthogonal portfolio exploration. Routes execution to domain and process skills.
+description: Orchestrate research from an open question, a paper, existing code or ongoing experiments. Find relevant work, construct and test ideas, decide what to do next from comparable evidence and develop supported claims into a paper. Supports guided and unattended execution.
 argument-hint: <research-question-or-project-dir>
 ---
 
@@ -37,29 +37,15 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`insightpro-client.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 双循环与自主科研决策架构（Lemvo v3.4）
+## 从研究问题到下一步（Lemvo 3.5）
 
-```
-BOOTSTRAP（轻量，一次）
-  区分受托基线任务 vs 开放探索课题（详见 references/rq-gates.md）：
-  - 受托/基线复现：紧凑 Scope & Eval Contract 核对 → 直接进基线与代码验证
-  - 开放探索/寻向：先跑 insightpro-client.py scout（论文检索 + InsightPro 同域版图与跨域 collide 避坑/机制）→ 生成 3-5 个候选方向（含 entry_probe / success_signal / exit_criteria）写入 .lemvo-directions.json（direction-add）→ 选定最有价值方向置为 probing，优先执行低成本踩坑探针验证核心猜想
+**从用户要解决的问题出发。** 开放选题尽早用 `insightpro-client.py scout` 联合检索论文与机制卡片，精读相近工作的关键做法与失败条件。结合现有数据提出有实质差异的解释或做法，按需要用 `direction-add` 保存备选。断网时利用已有材料继续。给定可运行方案、明确复现或确认任务时直接执行约定的比较。
 
-INNER LOOP（快速、证据归属、防重）
-  前置检查：先核 RESEARCH STRATEGY LEDGER、Direction Frontier（.lemvo-directions.json）与 check-dup（禁止重复 config_fingerprint）
-  选步执行：标注 direction_id / family_id、model 与 eval_contract → 先做轻量踩坑/对照验证，成功后再扩大实验规模 → 按匹配对比口径测量
-  结果与笔记：每轮已结束训练/评测写入 logs/experiments.jsonl + results.tsv；有效负结果、机制定位与同质降本均计为科研推进；仅在研究判断改变时更新 findings.md / research-log.md（不设固定字数、问答或填卡仪式）
+**内循环把想法变成可观察的差异。** 找到影响结论的瓶颈，设计能改变判断的对照。一次小改动能区分因果解释时就用小改动。若现有输入、目标或测量根本看不到预期效果，优先改变信息来源、方法或测量条件。按问题选择实验规模，允许直接跑有判别力的完整实验。记录实际运行配置、比较对象、可比指标和代价。区分实现失败、测量不足与假说不符。
 
-OUTER DECISION & SUPERVISOR（默认 advisory 事实提示 + 候选方向回溯 + 事件驱动防空转 + 可选 gate）
-  派发：同一未决问题与同一批证据只作一次待执行裁决。默认由当前研究者看见新结果后当轮决策并继续/调整路线；计数、模型规模与里程碑矩阵仅作事实提示，不跑默认三路锦标赛、不设 T3 强制配额或关键词/文献否决。
-  方向边界与回溯（Pivot）：当探测方向耗尽 probe_budget 或证伪瓶颈（DIRECTION FRONTIER & PIVOT CHECK）时，结合新实验教训与自动预取的 InsightPro 碰撞文献重排候选方向池，通过 research-strategy.py direction-pivot 记录教训并回溯切换到池内其他方向（或新增方向）验证，互不混淆各激活窗口的运行统计；超 2x 预算空转时唤醒事件驱动监督器 direction_pivot_review。显式配置 macro_review_mode=gate / idea_checkpoint_mode=gate 时启用严格门控。
-  探索判断：围绕当前最决定结论的证据推进——证据清楚直接扩实验或成文，结果反常设对照区分解释，旧方向证伪即携教训 pivot 至下一高价值方向。
+**外循环在结果回来后重新决定。** 先看新证据改变了什么，原问题还差哪一块证据。数值以同条件对照为准，考虑不确定性、计算开销和次要指标。保留仍成立的结果，负结论限定在已测条件。若重复诊断只改变局部细节，把精力移回关键对照、可实施的新机制或能支撑论文的证据。若现有方案已足够，直接扩展验证、解释或成文。开放探索中的旧计划可改，在同一轮思考并动手，无需等用户说“继续”。
 
-FINALIZE
-  论文成熟（贡献主张与证据相称）→ paper-production → to_human/ 进展报告 → 归档
-```
-
-**策略机制规范（REQUIRED）**：完整协议见 [macro-strategy.md](references/macro-strategy.md)（同口径成绩榜、`noise_band` vs `breakthrough`、可选双槽 `.lemvo-portfolio.json`、Failure Taxonomy、配置防重、`research-strategy.py` CLI）。
+遵守明确授权、用户指导和锁定的确认协议。计数、重复配置和方向建议默认只提醒。只在遇到实际权限缺口或用户选择的交接点等待。详见[研究决策与方向管理](references/macro-strategy.md)、[结果交接](references/work-units.md)。
 
 ## 工作区与状态契约
 

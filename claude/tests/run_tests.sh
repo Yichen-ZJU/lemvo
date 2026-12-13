@@ -37,6 +37,7 @@ TESTS=(
   tests/research_strategy_test.py
   tests/lemvo_v31_ideation_test.py
   tests/lemvo_v32_loop_test.py
+  tests/lemvo_v35_test.py
   tests/paper_search_test.py
 )
 for opt in tests/arbor_construction_test.py tests/pro_context_test.py tests/team_classification_test.py tests/gpu_pool_test.py; do
@@ -63,7 +64,7 @@ t0 = time.monotonic()
 
 def run_one(path):
     s = time.monotonic()
-    res = subprocess.run([sys.executable, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    res = subprocess.run([sys.executable, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     return path, res.returncode, time.monotonic() - s, res.stdout
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
