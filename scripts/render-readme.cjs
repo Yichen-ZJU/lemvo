@@ -51,63 +51,18 @@ function trace(a,b,count,fn) {
  }
  return d;
 }
-// Motion stays inside the SVG so the README works in GitHub's image viewer.
-// Each band follows a different contour. Small groups keep the number
-// of independently animated paths low when the image is downscaled.
-function particles(){
- let seed=7814;
- const rand=()=>((seed=(1664525*seed+1013904223)>>>0)/4294967296);
- let css='.cloud{display:none}@supports(offset-path:path("M0 0H1")){.cloud{display:inline}.swarm{animation:flow linear infinite;offset-anchor:0 0}.drift{animation:breathe ease-in-out infinite alternate}}';
- css+='@keyframes flow{0%,21%,79%,100%{color:'+spruce+'}26%,74%{color:'+red+'}to{offset-distance:100%}}';
- css+='@keyframes breathe{from{transform:scale(.62);opacity:.5}to{transform:scale(1.45);opacity:1}}';
- let content='';
- for(let b=0;b<11;b++){
-  const u=tau*(b+.15)/11;
-  const f=t=>{
-   const [x,y]=center(t),[s,r]=ribbon(t,u);
-   const q=.91+.31*sin(3*t+u)+.19*cos(t*4-u*2);
-   return [x+(s-x)*q,y+(r-y)*q];
-  };
-  const orbit=trace(0,tau,116,f)+'Z',duration=10+rand()*10;
-  css+='.stream'+b+'{offset-path:path("'+orbit+'");animation-duration:'+n(duration)+'s}';
-  let lane='';
-  for(let j=0;j<18;j++){
-   const phi=(j+rand())/18;
-   let dust='';
-   for(let h=0;h<9;h++){
-    const long=rand()**2*39,spread=(rand()+rand()+rand()-1.5)*(3+long*.45);
-    dust+=circ(-n(long),n(spread),n(.62+rand()**2*1.62),'currentColor','opacity="'+n(.35+.65*rand())+'"');
-   }
-   if(j%5===0)dust+=circ(0,0,3.1,'currentColor','stroke="'+cream+'" stroke-width="1.3"');
-   lane+='<g class="swarm stream'+b+'" style="animation-delay:-'+n(phi*duration)+'s"><g class="drift" style="animation-duration:'+n(1.9+rand()*2.2)+'s;animation-delay:-'+n(4*rand())+'s">'+dust+'</g></g>\n';
-  }
-  content+=lane;
- }
- css+='@media(prefers-reduced-motion:reduce){.swarm,.drift,.pulse{animation-play-state:paused}}';
- return '<style>'+css+'</style><g class="cloud">'+content+'</g>';
-}
+// Move each strand to its neighbour. The last frame is a permutation
+// of the first, so the mesh can circulate without a jump at the seam.
 function art(still=false){
- let a=dots('grid')+'<rect x="529" y="24" width="644" height="462" fill="url(#grid)"/>';
- a+=line('M537 257H1156 M847 38V461 M546 355L1146 160','#a2b5aa',1,'stroke-dasharray="4 6"');
- a+=circ(847,257,197,'none','stroke="#a2b5aa" stroke-dasharray="2 7"');
- for(let x of [535,1154])for(let y of [44,466])a+=plus(x,y);
- const segments=[[PI,1.5*PI,red],[1.5*PI,2*PI,spruce],[0,.5*PI,spruce],[.5*PI,PI,red]];
- for(let [lo,hi,c] of segments){
-  let edge=trace(lo,hi,38,t=>ribbon(t,0));
-  a+=line(edge,c,1.6,'opacity=".58"');
-  for(let j=0;j<48;j++){
-    let u=j*tau/48;
-    a+=line(trace(lo,hi,48,t=>ribbon(t,u)),c,j%8?.83:1.35,'opacity="'+(j%8?.56:.92)+'"');
-  }
-  for(let j=0;j<18;j++)a+=line(trace(0,tau,25,u=>ribbon(lo+j*(hi-lo)/18,u)),c,.7,'opacity=".28"');
+ let a='<defs><linearGradient id="thread" gradientUnits="userSpaceOnUse" x1="795" x2="899"><stop stop-color="#df421b"/><stop offset="1" stop-color="#096354"/></linearGradient></defs>';
+ function strand(d,to,w,opacity,speed){
+  const motion=still?'':'<animate attributeName="d" to="'+to+'" dur="'+speed+'s" repeatCount="indefinite"/>';
+  return '<path fill="none" stroke="url(#thread)" stroke-width="'+w+'" opacity="'+opacity+'" d="'+d+'">'+motion+'</path>\n';
  }
- // A pair of markers share the same trajectory, without any script in the image.
- const orbit=trace(0,tau,206,t=>center(t))+'Z';
- if(!still)a+=particles();
- a+=line(orbit,cream,3.4,'opacity=".85"')+line(orbit,ink,1,'stroke-dasharray="4 5"');
- if(still)return a;
- a+='<style>.pulse{offset-anchor:0 0;offset-path:path(\''+orbit+'\');animation:travel 18s linear infinite}.b{animation-delay:-9s}@keyframes travel{to{offset-distance:100%}}@media(prefers-reduced-motion:reduce){.pulse{animation:none;offset-distance:18%}.b{offset-distance:68%}}</style>';
- for(let k of [0,1])a+='<g class="pulse '+(k?'b':'a')+'">'+circ(0,0,10,cream,'stroke="'+ink+'" stroke-width="1.3"')+circ(0,0,6,k?red:spruce)+'</g>';
+ const warp=j=>trace(0,tau,174,t=>ribbon(t,j*tau/42))+'Z';
+ for(let j=0;j<42;j++)a+=strand(warp(j),warp(j+1),1.06,.68,1.1);
+ const weft=j=>trace(0,tau,36,u=>ribbon(j*tau/72,u))+'Z';
+ for(let j=0;j<72;j++)a+=strand(weft(j),weft(j+1),.87,.43,.45);
  return a;
 }
 function banner(lang,A){
@@ -125,12 +80,12 @@ function banner(lang,A){
  return svg(1200,510,'Lemvo · '+l.slice(1,3).join(' '),a);
 }
 
+
 const surface=art(),still=art(true);
 for(const k of Object.keys(labels)){
  fs.writeFileSync(path.join(dir,'lemvo-'+k+'.svg'),banner(k,surface));
  fs.writeFileSync(path.join(dir,'lemvo-'+k+'-still.svg'),banner(k,still));
 }
-
 // The same measurement file drives both the table and the chart.
 const data=JSON.parse(fs.readFileSync(path.join(root,'demonstration/example/results.json'),'utf8'));
 const dev=data.development,tst=data.official_test;
