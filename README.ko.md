@@ -1,24 +1,48 @@
+<a id="lemvo"></a>
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="README.ja.md">日本語</a> &nbsp;·&nbsp; <strong>한국어</strong></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko"><img src="assets/lemvo-cover.png" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></a></p>
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-ko-still.svg"><img src="assets/lemvo-ko.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트</a> &nbsp;·&nbsp; <a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="#example">실험 사례</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬</a> &nbsp;·&nbsp; <a href="demonstration/">데모</a></p>
+<p align="center"><a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough">실험 다시 보기 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬 114개</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트 ↗</a></p>
 
-# Lemvo
+**Lemvo는 Claude Code와 Codex CLI에서 쓰는 AI 연구 에이전트입니다.** 연구 질문이나 논문, 진행 중인 프로젝트를 건네면 문헌을 찾고 코드를 작성해 내 컴퓨터에서 실험합니다. 안쪽 루프는 변경의 효과를 측정하고, 바깥쪽 루프는 결과를 보고 다음 실험을 정합니다.
 
-**Claude Code와 Codex CLI에서 연구를 진행하세요.** 연구 질문 하나, 논문 한 편, 기존 코드나 진행 중인 실험에서 출발할 수 있습니다. Lemvo는 비교 실험을 설계하고 사용자의 컴퓨팅 환경에서 실행한 뒤, 결과를 바탕으로 다음 실험을 정합니다.
+<a id="example"></a>
+<a id="one-workflow-two-nested-loops"></a>
 
-어느 CLI를 쓰든 [Research Orchestrator](codex/skills/research-orchestrator/SKILL.md)가 **114개 스킬**을 작업에 맞게 조합합니다. 실제 실행 조건, 변경 사항, 결론을 뒷받침하는 근거는 프로젝트에 남습니다. 중요한 결정에 직접 참여하거나 허용한 범위 안에서 [Linux 상주 컨트롤러](#run-modes)에 진행을 맡길 수 있습니다.
+## 정확도가 98.04%인데 왜 실험을 계속했을까?
 
-**[3.6의 새 기능](CHANGELOG.md)** · [Lemvo Lens](#research-tools)로 최신 논문에서 방법의 작동 원리와 알려진 한계를 찾습니다. [Lemvo Peers](#research-tools)로 채택 논문을 검색해 베이스라인 선정과 실험 설계에 참고할 수 있습니다.
+[Codex로 진행한 실험](demonstration/example/)에서는 흐릿한 손글씨 숫자를 얼마나 정확하게 읽을 수 있는지 살펴봤습니다. 평가할 때와 같은 강도로 흐리게 만든 예시를 학습에 넣자 개발 세트 정확도가 **91.76%에서 98.04%**로 올랐습니다.
+
+**예상보다 더 흐릿한 이미지라면 어떨까요?** 같은 모델의 정확도가 **91.63%**까지 떨어졌습니다. 두 가지 강도를 섞어 학습한 모델은 원래 조건에서는 조금 뒤졌지만, 더 흐릿한 조건에서 **96.99%**를 기록해 세 조건의 평균에서도 앞섰습니다.
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough"><img src="assets/digits-ko.svg" alt="강한 흐림 조건에서 한 가지 강도로 학습한 모델은 91.63%, 여러 강도로 학습한 모델은 96.99%를 기록했습니다. 독립 테스트 세트에서 선택한 모델은 기존 모델보다 오류가 63건 적었습니다." width="100%"></a></p>
+
+Lemvo는 개발 세트 결과를 보고 두 번째 모델을 골랐습니다. σ = 0.8인 **독립 테스트 세트**에서 기존 모델의 정확도는 **90.26%**, 선택한 모델은 **93.77%**였습니다. 1,797건 중 오류가 **63건** 줄었습니다.
+
+[실험 다시 보기](https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough) · [코드](demonstration/example/outer_trial.py) · [원본 결과](demonstration/example/results.json) · [그래프](demonstration/example/comparison.png) · [직접 실행하기](demonstration/)
+
+<details>
+<summary><strong>실험 설계와 개발 세트 결과 보기</strong></summary>
+
+| 훈련 데이터 증강 방식 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 평균 정확도 |
+|---|---:|---:|---:|---:|
+| 단일 강도 | **99.08%** | **98.04%** | 91.63% | 96.25% |
+| 여러 강도 | 98.04% | 96.86% | **96.99%** | **97.30%** |
+
+[실험 코드](demonstration/example/outer_trial.py)는 UCI 손글씨 숫자 데이터의 8×8 특징 격자에 가우시안 흐림을 적용하고 RBF 커널 SVM으로 분류합니다. 원래 학습 데이터에 단일 강도 모델은 σ = 0.8인 예시를, 다중 강도 모델은 σ = 0.4와 1.2인 예시를 추가해 학습량이 서로 다릅니다. 실제 카메라의 초점 흐림에도 효과가 있는지는 추가 검증이 필요합니다.
+
+기록 재생은 모델을 호출하지 않습니다. 새 실험을 실시간으로 실행하면 설정한 Codex 계정을 사용합니다.
+
+</details>
 
 <a id="quickstart"></a>
 
-## 시작하기
+## 내 연구 시작하기
 
-사용할 CLI에 로그인한 뒤 Linux 또는 WSL2의 Bash에서 **아래 두 방법 중 하나**를 실행하세요. 설치 프로그램은 이름이 같은 기존 파일을 백업한 후 스킬과 사용자 단위 연구 지침을 설치합니다.
+CLI에 로그인하고 Linux 또는 WSL2의 Bash에서 **한 가지 방법**을 골라 실행하세요. 설치 프로그램은 교체할 파일을 먼저 백업합니다.
 
-**Claude Code**
+**[Claude Code](claude/README.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -26,7 +50,7 @@ cd lemvo/claude
 bash install.sh
 ```
 
-**Codex CLI**
+**[Codex CLI](codex/README.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -42,7 +66,8 @@ bash setup.sh install
 
 <a id="core-capabilities"></a>
 
-### 지금 가진 자료에서 출발하기
+<details>
+<summary><strong>논문이나 진행 중인 실험으로 시작하려면</strong></summary>
 
 | 준비된 자료 | 첫 요청 예시 |
 |---|---|
@@ -51,34 +76,20 @@ bash setup.sh install
 | 실행 가능한 코드 | 베이스라인을 재현하고 내가 바꾼 내용의 효과를 같은 평가 조건에서 비교해 줘. |
 | 진행 중인 실험 | 완료한 실험들을 비교해 줘. 다음 계획을 바꿀 만한 결과가 있어? |
 
-<a id="example"></a>
-<a id="one-workflow-two-nested-loops"></a>
-
-## 한 연구에서 두 루프가 작동하는 방식
-
-[Codex 실행 기록](demonstration/example/)에 담긴 질문은 흐린 학습 예시를 추가하면 흐린 손글씨 숫자도 더 잘 읽을 수 있는지였습니다. UCI 손글씨 숫자 데이터의 8×8 특징에 가우시안 필터를 적용해 흐림을 모사하고 RBF 커널 SVM으로 분류했습니다.
-
-**내부 루프 · 방법을 바꾸고 측정하기.** 목표 흐림 강도와 같은 조건의 예시를 훈련 데이터에 추가하자 개발 세트 정확도가 91.76%에서 98.04%로 높아졌습니다.
-
-**외부 루프 · 결과에서 다음 질문 찾기.** 예상보다 더 흐려지면 어떻게 될까요? 에이전트는 개발 세트의 흐림 강도를 세 단계로 나누고 두 가지 훈련 방법을 비교했습니다.
-
-| 훈련 데이터 증강 방식 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 평균 정확도 |
-|---|---:|---:|---:|---:|
-| 단일 강도 | **99.08%** | **98.04%** | 91.63% | 96.25% |
-| 여러 강도 | 98.04% | 96.86% | **96.99%** | **97.30%** |
-
-목표 조건에서는 단일 강도가 앞섰습니다. 실제로 흐림의 정도가 달라질 수 있어 세 조건의 평균이 더 높은 다중 강도 방식을 선택했습니다. 별도 테스트 세트에서 σ = 0.8로 평가한 결과, 원본만으로 훈련한 베이스라인은 **90.26%**, 선택한 모델은 **93.77%**로 **1,797건 중 오분류가 63건 줄었습니다**. 이번 결과의 범위는 이 데이터에서 모사한 흐림까지입니다. 실제 카메라의 초점 이탈은 추가 검증이 필요합니다.
-
-[실험 코드](demonstration/example/outer_trial.py) · [비교 그래프](demonstration/example/comparison.png) · [측정 결과](demonstration/example/results.json) · [기록 재생 또는 실시간 실행](demonstration/)
-
-기록 재생은 모델을 호출하지 않습니다. 새 실험을 실시간으로 실행하면 설정한 Codex 계정을 사용합니다.
+</details>
 
 <a id="research-tools"></a>
 <a id="from-literature-to-an-actionable-idea"></a>
 
-## 논문에서 실험으로
+## 논문에서 검증할 질문 찾기
 
-**Lemvo Lens**는 최근 연구를 검색하고 작동 원리, 근거 논문, 실패 조건을 정리한 카드를 가져옵니다. **Lemvo Peers**는 로컬 채택 논문 목록에서 학회와 연도별로 검색합니다. 비슷한 논문은 직접 비교할 베이스라인이 될 수 있습니다. 원문에서 방법과 한계를 확인한 뒤 무엇을 바꿀지 결정하세요.
+논문에서 손실 함수를 추가했더니 성능이 올랐다고 가정해 보세요. **새 손실 함수 덕분일까요, 학습 예시를 더 많이 봤기 때문일까요?** 가장 비슷한 방법을 찾아 학습 예시 수를 맞춘 뒤 효과를 비교합니다.
+
+| [Lemvo Lens](codex/skills/research-orchestrator/templates/lemvo-lens.py) · 원리 찾기 | [Lemvo Peers](codex/skills/research-orchestrator/templates/lemvo-peers.py) · 비교 대상 찾기 |
+|---|---|
+| 최근 논문에서 방법이 작동하는 원리와 근거가 된 연구, 효과가 사라지는 조건을 살펴봅니다. | 로컬에 저장한 채택 논문 목록을 학회와 연도별로 검색해 베이스라인과 평가 조건을 정합니다. |
+
+[3.6의 새 기능](CHANGELOG.md) · 실험을 설계하기 전에 원문의 방법과 한계를 확인하세요. 비슷한 선행 연구를 비교 대상으로 삼아 아직 풀리지 않은 부분을 실험할 수 있습니다.
 
 <details>
 <summary><strong>프로젝트에서 Lens와 Peers 실행하기</strong></summary>
@@ -130,7 +141,7 @@ CLI를 다시 시작하고 arXiv 도구가 로드됐는지 확인합니다.
 
 <a id="run-modes"></a>
 
-## 진행 방식 선택하기
+## 다음 실험은 누가 결정할까요?
 
 | 모드 | 실험 사이의 동작 |
 |---|---|
@@ -175,7 +186,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 114개 스킬 둘러보기
+## 연구에 맞게 스킬 114개 조합하기
 
 [Claude Code](claude/skills/)와 [Codex CLI](codex/skills/)는 스킬 이름을 공유하며 각각의 도구와 설정에 맞게 동작합니다.
 
@@ -191,7 +202,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="writing"></a>
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
-### 실험 결과로 논문 쓰기
+### 실험 결과로 논문에서 무엇을 주장할 수 있을까요?
 
 [Paper Narrative](claude/skills/paper-narrative/SKILL.md)는 각 주장과 이를 뒷받침하는 결과나 그림을 연결합니다. [Paper Production](claude/skills/paper-production/SKILL.md)은 집필, 인용 확인, [투고 전 검토](claude/skills/pre-submission-reviewer/SKILL.md)를 조율합니다. 완성 원고와 채택 논문을 외부에서 비교하려면 별도 설정과 원고 전송에 대한 명시적 승인이 필요합니다. 검토 점수는 원고 수정에만 참고하며 실험 지속 여부에 영향을 주지 않습니다.
 
@@ -204,3 +215,5 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 Lemvo의 자체 제작 부분은 MIT 라이선스를 따릅니다. [Claude 버전](claude/LICENSE)과 [Codex 버전](codex/LICENSE)을 확인하세요. 외부 구성 요소에는 각각의 라이선스가 적용됩니다. 포함된 [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)(Cheng-I Wu)는 **CC BY-NC 4.0**에 따라 비상업적 목적으로만 사용할 수 있습니다.
 
 [autoresearch](https://github.com/karpathy/autoresearch), [Feynman](https://github.com/Companion-Inc/feynman), [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)에 감사드립니다. Lens는 [InsightPro](https://github.com/Einsia/InsightPro)의 연구 카드를 활용합니다. Peers는 [P-Accept](https://github.com/mikutyan4/P-Accept)의 논문 목록과 선택형 검토 도구를 사용합니다.
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko#workflow">연구 과정 살펴보기 ↗</a> &nbsp;·&nbsp; <a href="#lemvo">맨 위로</a></p>

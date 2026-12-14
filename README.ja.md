@@ -1,24 +1,48 @@
+<a id="lemvo"></a>
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <strong>日本語</strong> &nbsp;·&nbsp; <a href="README.ko.md">한국어</a></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja"><img src="assets/lemvo-cover.png" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></a></p>
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-ja-still.svg"><img src="assets/lemvo-ja.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja">公式サイト</a> &nbsp;·&nbsp; <a href="#quickstart">はじめに</a> &nbsp;·&nbsp; <a href="#example">実験例</a> &nbsp;·&nbsp; <a href="#research-tools">文献検索</a> &nbsp;·&nbsp; <a href="#run-modes">実行モード</a> &nbsp;·&nbsp; <a href="#commands">スキル</a> &nbsp;·&nbsp; <a href="demonstration/">デモ</a></p>
+<p align="center"><a href="#quickstart">始め方</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough">実験を再生 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献検索</a> &nbsp;·&nbsp; <a href="#run-modes">実行モード</a> &nbsp;·&nbsp; <a href="#commands">114 のスキル</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja">公式サイト ↗</a></p>
 
-# Lemvo
+**Lemvo は Claude Code と Codex CLI で使える研究支援 AI です。** 研究の問いや論文、途中まで進んだプロジェクトを渡すと、文献を調べ、コードを書き、手元の環境で実験します。内側のループで変更の効果を測り、外側のループで結果をもとに次の一手を考えます。
 
-**Claude Code と Codex CLI で研究を進めるためのツールです。** 研究の問い、論文、手元のコード、途中まで進んだ実験。どこからでも始められます。Lemvo は比較実験を設計し、手元の計算環境で実行して、得られた結果から次の一手を考えます。
+<a id="example"></a>
+<a id="one-workflow-two-nested-loops"></a>
 
-どちらの CLI でも [Research Orchestrator](codex/skills/research-orchestrator/SKILL.md) が **114 のスキル**を使い分けます。実際の実行条件、変更点、結論の根拠はプロジェクトに残ります。節目ごとに方針を確認することも、許可した範囲で [Linux の常駐コントローラー](#run-modes)に任せることもできます。
+## 正解率が 98.04% に達したのに、なぜ実験を続けたのか
 
-**[3.6 の新機能](CHANGELOG.md)** · [Lemvo Lens](#research-tools) で最新の論文から手法が効く仕組みや既知の弱点を探せます。[Lemvo Peers](#research-tools) では、ベースライン選定や実験設計の参考になる採択論文を検索できます。
+[Codex で実際に行った実験](demonstration/example/)では、ぼけた手書き数字を識別できるか調べました。評価時と同じ強さのぼけを加えた例で学習すると、開発セットの正解率が **91.76% から 98.04%** に上がりました。
+
+**想定より強くぼけたらどうなるでしょうか。** 同じモデルの正解率は **91.63%** まで下がりました。そこで、二つの強度を組み合わせて学習しました。元の条件では少し劣るものの、強いぼけでは **96.99%** に達し、三段階の平均でも上回りました。
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough"><img src="assets/digits-ja.svg" alt="強いぼけでの正解率は単一強度が 91.63%、複数強度が 96.99%。独立したテストセットでは元のモデルより誤りが 63 件減りました。" width="100%"></a></p>
+
+Lemvo は開発セットでの成績から後者を選びました。σ = 0.8 の **独立したテストセット** で元のモデルは **90.26%**、選んだモデルは **93.77%** を記録し、1,797 件中の誤りが **63 件** 減りました。
+
+[実験を再生](https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough) · [コード](demonstration/example/outer_trial.py) · [測定結果](demonstration/example/results.json) · [グラフ](demonstration/example/comparison.png) · [自分で実行](demonstration/)
+
+<details>
+<summary><strong>実験条件と開発セットの全結果</strong></summary>
+
+| 学習時のデータ拡張 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均正解率 |
+|---|---:|---:|---:|---:|
+| 強さを固定 | **99.08%** | **98.04%** | 91.63% | 96.25% |
+| 複数の強さ | 98.04% | 96.86% | **96.99%** | **97.30%** |
+
+[実験コード](demonstration/example/outer_trial.py)では UCI 手書き数字の 8×8 特徴量にガウスぼかしをかけ、RBF カーネルの SVM で分類しました。元の学習例に、単一強度では σ = 0.8、複数強度では σ = 0.4 と 1.2 の例を加えたため、学習例の総数は異なります。実際のカメラのピンぼけでも同じ効果が得られるかは未検証です。
+
+記録の再生にモデル呼び出しは不要です。新しいライブ実験には設定済みの Codex アカウントを使います。
+
+</details>
 
 <a id="quickstart"></a>
 
-## はじめに
+## 自分の研究を始める
 
-利用する CLI にログインしてから、Linux または WSL2 の Bash で**いずれか一方**の手順を実行してください。インストーラーは同名のファイルをバックアップし、スキルとユーザー単位の研究用設定を導入します。
+CLI にログインしてから、Linux または WSL2 の Bash で **どちらか一方** を実行します。置き換えるファイルはインストール前にバックアップされます。
 
-**Claude Code**
+**[Claude Code](claude/README.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -26,7 +50,7 @@ cd lemvo/claude
 bash install.sh
 ```
 
-**Codex CLI**
+**[Codex CLI](codex/README.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -42,7 +66,8 @@ bash setup.sh install
 
 <a id="core-capabilities"></a>
 
-### 状況に合わせた依頼例
+<details>
+<summary><strong>論文や途中まで進んだ実験から始めるには</strong></summary>
 
 | 手元にあるもの | 依頼の例 |
 |---|---|
@@ -51,34 +76,20 @@ bash setup.sh install
 | 動くコード | ベースラインを再現し、同じ評価条件で変更の効果を比較して。 |
 | 途中の実験 | 終了した実験を比較して、次の計画を変えるだけの発見があるか調べて。 |
 
-<a id="example"></a>
-<a id="one-workflow-two-nested-loops"></a>
-
-## 一つの実験から見る二つのループ
-
-[Codex の実行記録](demonstration/example/)では、ぼかした例を加えて学習すると、ぼけた手書き数字の認識精度が上がるかを調べました。UCI の手書き数字の 8×8 特徴量をガウス平滑化し、RBF カーネルの SVM で分類しました。
-
-**内側のループ · 変更して測る。** 評価時と同じ強さのぼけを学習例に加えると、開発セットでの正解率は 91.76% から 98.04% に上がりました。
-
-**外側のループ · 結果から問い直す。** 想定より強くぼけた場合はどうでしょう。そこで、開発セットのぼけを三段階に変えて、二つの学習方法を比較しました。
-
-| 学習時のデータ拡張 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均正解率 |
-|---|---:|---:|---:|---:|
-| 強さを固定 | **99.08%** | **98.04%** | 91.63% | 96.25% |
-| 複数の強さ | 98.04% | 96.86% | **96.99%** | **97.30%** |
-
-想定条件では強さを固定した方が高精度でした。ぼけの強さが変わる状況を考え、平均で優れた後者を選びました。独立したテストセットで σ = 0.8 に固定して測ると、元データだけで学習したベースラインの **90.26%** に対して **93.77%**。**1,797 件で誤りが 63 件減少**しました。このデータセットで合成したぼけについての結果です。実際のカメラのピントずれは今後の検証課題です。
-
-[実験コード](demonstration/example/outer_trial.py) · [比較グラフ](demonstration/example/comparison.png) · [測定結果](demonstration/example/results.json) · [再生とライブ実行](demonstration/)
-
-記録の再生にモデル呼び出しは不要です。新しいライブ実験には設定済みの Codex アカウントを使います。
+</details>
 
 <a id="research-tools"></a>
 <a id="from-literature-to-an-actionable-idea"></a>
 
-## 論文から実験へ
+## 論文から検証可能な問いを引き出す
 
-**Lemvo Lens** は新しい研究を検索し、手法の仕組み、根拠となる論文、失敗しやすい条件をまとめたカードを取得します。**Lemvo Peers** は採択論文のローカル目録を会議と年で検索します。近い研究は直接比較する候補になります。原論文の手法や限界を読んでから、実装の変更点を決めます。
+ある論文で、損失関数を追加すると精度が上がったとします。**損失関数が効いたのか、学習例が増えたためなのか。** 最も近い手法を探し、学習例の数をそろえて効果を切り分けます。
+
+| [Lemvo Lens](codex/skills/research-orchestrator/templates/lemvo-lens.py) · 仕組みを探る | [Lemvo Peers](codex/skills/research-orchestrator/templates/lemvo-peers.py) · 比較対象を選ぶ |
+|---|---|
+| 最近の論文を調べ、手法が働く仕組み、根拠となる研究、効果が出ない条件をたどります。 | 手元の採択論文リストを会議と年で検索し、比較するベースラインと評価条件を選びます。 |
+
+[3.6 の新機能](CHANGELOG.md) · 実験を決める前に原論文の手法と限界を確認しましょう。近い先行研究は比較対象にして、未解決の部分を検証できます。
 
 <details>
 <summary><strong>プロジェクトから Lens と Peers を使う</strong></summary>
@@ -130,7 +141,7 @@ CLI を再起動し、arXiv ツールの読み込みを確認してください�
 
 <a id="run-modes"></a>
 
-## 実行モードを選ぶ
+## 次の実験は誰が決める？
 
 | モード | 実験の合間の動作 |
 |---|---|
@@ -175,7 +186,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 114 のスキルを探す
+## 114 のスキルを組み合わせる
 
 [Claude Code](claude/skills/) と [Codex CLI](codex/skills/) は共通のスキル名を使い、それぞれのツールと設定に合わせて実装しています。
 
@@ -191,7 +202,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="writing"></a>
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
-### 結果から論文へ
+### 実験結果から論文で何を主張できるか
 
 [Paper Narrative](claude/skills/paper-narrative/SKILL.md) で主張と裏付けとなる結果や図を対応付け、[Paper Production](claude/skills/paper-production/SKILL.md) で執筆、引用の確認、[投稿前の査読](claude/skills/pre-submission-reviewer/SKILL.md)を進めます。完成原稿を外部で採択論文と比較するには、別途設定と原稿送信への明示的な許可が必要です。評価点は原稿の改善にだけ使い、実験の継続には影響しません。
 
@@ -204,3 +215,5 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 Lemvo の独自部分は MIT ライセンスです。[Claude 版](claude/LICENSE)および [Codex 版](codex/LICENSE)を参照してください。第三者のコンポーネントにはそれぞれのライセンスが適用されます。同梱の [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)（Cheng-I Wu）は **CC BY-NC 4.0** で、非営利目的に限ります。
 
 [autoresearch](https://github.com/karpathy/autoresearch)、[Feynman](https://github.com/Companion-Inc/feynman)、[AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs) に感謝します。Lens は [InsightPro](https://github.com/Einsia/InsightPro) の研究カードを、Peers は [P-Accept](https://github.com/mikutyan4/P-Accept) の目録とオプションの評価ツールを利用します。
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja#workflow">研究の流れを見る ↗</a> &nbsp;·&nbsp; <a href="#lemvo">先頭へ</a></p>

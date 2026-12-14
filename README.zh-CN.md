@@ -1,24 +1,48 @@
+<a id="lemvo"></a>
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="README.ja.md">日本語</a> &nbsp;·&nbsp; <a href="README.ko.md">한국어</a></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh"><img src="assets/lemvo-cover.png" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></a></p>
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-zh-still.svg"><img src="assets/lemvo-zh.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh">项目主页</a> &nbsp;·&nbsp; <a href="#quickstart">快速开始</a> &nbsp;·&nbsp; <a href="#example">实验实录</a> &nbsp;·&nbsp; <a href="#research-tools">文献工具</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="#commands">技能目录</a> &nbsp;·&nbsp; <a href="demonstration/README.zh-CN.md">现场演示</a></p>
+<p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">实验回放 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献工具</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="#commands">114 项技能</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a></p>
 
-# Lemvo
+**Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 从一个问题、一篇论文或一组未完成的实验出发，它会查文献、写代码，在你的机器上跑实验。内循环检验改动是否有效，外循环根据新结果重新判断下一步。
 
-**在 Claude Code 或 Codex CLI 里做研究。** 你可以从一句问题、一篇论文、一套代码或几组跑到一半的实验开始。Lemvo 帮你设计对照、在自己的计算环境里运行实验，再根据结果决定下一步。
+<a id="example"></a>
+<a id="one-workflow-two-nested-loops"></a>
 
-两个终端各有 **114 个科研技能**，由[研究总控](codex/skills/research-orchestrator/SKILL.md)按需调用。项目目录会留下实际运行的配置、结果和支持结论的证据。你可以参与关键决策，也可以让 [Linux 常驻控制器](#run-modes)在授权范围内继续推进。
+## 准确率已经到了 98.04%，为什么还要继续？
 
-**[3.6 新功能](CHANGELOG.md)** · [Lemvo Lens](#research-tools) 帮你从近期论文中寻找可借用的机制和已知局限。[Lemvo Peers](#research-tools) 检索已录用的相关论文，为基线选择和实验设计提供参照。
+[一次真实的 Codex 实验](demonstration/example/)从手写数字识别开始。把模糊样本加入训练后，在相同模糊强度下，开发集准确率从 **91.76% 升到 98.04%**。
+
+**如果图片比预想的更模糊呢？** 原方案的准确率跌到了 **91.63%**。改用两种强度共同训练，虽然在原条件下略有退步，但在强模糊下达到了 **96.99%**，三档平均表现也更好。
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough"><img src="assets/digits-zh.svg" alt="强模糊条件下，两种训练方法的开发集准确率分别为 91.63% 和 96.99%。在独立测试集上，选中方案比原始基线少错 63 个。" width="100%"></a></p>
+
+Lemvo 根据开发集表现选了第二种方案。最后在 **独立测试集** 上按 σ = 0.8 评测，原始基线是 **90.26%**，入选方案是 **93.77%**。1,797 个样本里，少错了 **63 个**。
+
+[回放这次实验](https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough) · [实验代码](demonstration/example/outer_trial.py) · [原始结果](demonstration/example/results.json) · [对比图](demonstration/example/comparison.png) · [自己跑一遍](demonstration/README.zh-CN.md)
+
+<details>
+<summary><strong>查看实验设计和完整开发集成绩</strong></summary>
+
+| 训练增强 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均准确率 |
+|---|---:|---:|---:|---:|
+| 单一强度 | **99.08%** | **98.04%** | 91.63% | 96.25% |
+| 多种强度 | 98.04% | 96.86% | **96.99%** | **97.30%** |
+
+[实验代码](demonstration/example/outer_trial.py)对 UCI 手写数字的 8×8 特征网格施加高斯模糊，用 RBF 核支持向量机分类。基线只用原始训练数据，单一强度方案额外加入 σ = 0.8 的样本，多强度方案额外加入 σ = 0.4 和 1.2 的样本。三组训练样本数不同。这组结果适用于该数据集的模拟模糊，真实镜头失焦仍需另行验证。
+
+回放无需调用模型。启动新的实时研究会使用你配置的 Codex 账户。
+
+</details>
 
 <a id="quickstart"></a>
 
-## 快速开始
+## 开始你的第一个课题
 
-先登录你常用的 CLI。在 Linux 或 WSL2 的 Bash 里，**任选下面一组命令**。安装器会备份同名文件，再安装技能与用户级研究约定。
+先登录常用的 CLI，再在 Linux 或 WSL2 的 Bash 里**任选一组命令**。安装器会先备份将要替换的文件。
 
-**Claude Code**
+**[Claude Code](claude/README.zh-CN.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -26,7 +50,7 @@ cd lemvo/claude
 bash install.sh
 ```
 
-**Codex CLI**
+**[Codex CLI](codex/README.zh-CN.md)**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -42,7 +66,8 @@ bash setup.sh install
 
 <a id="core-capabilities"></a>
 
-### 从你手头已有的东西开始
+<details>
+<summary><strong>手里只有一篇论文，或者已经跑了一半，该怎么开口？</strong></summary>
 
 | 手头有什么 | 可以这样说 |
 |---|---|
@@ -51,34 +76,20 @@ bash setup.sh install
 | 一套代码 | 复现基线，再用相同的评测条件比较我的改动。 |
 | 几组实验 | 对照已完成的结果。哪条新发现值得改变接下来的实验计划？ |
 
-<a id="example"></a>
-<a id="one-workflow-two-nested-loops"></a>
-
-## 一次研究里的双循环
-
-[这段 Codex 实录](demonstration/example/)研究了一个小问题。训练时加入模糊样本，分类器能否读准模糊的手写数字？实验使用 RBF 核支持向量机，在 UCI 手写数字的 8×8 特征上模拟高斯模糊。
-
-**内循环 · 改方法、看结果。** 在目标模糊强度下，加入相同强度的模糊训练样本后，开发集准确率从 91.76% 升到 98.04%。
-
-**外循环 · 换个角度看结果。** 要是输入比预期更模糊呢？研究助手在开发集上选了三档模糊强度，重新比较两种训练策略。
-
-| 训练增强 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均准确率 |
-|---|---:|---:|---:|---:|
-| 单一强度 | **99.08%** | **98.04%** | 91.63% | 96.25% |
-| 多种强度 | 98.04% | 96.86% | **96.99%** | **97.30%** |
-
-单一强度在目标条件下赢了，多种强度的平均表现更好。考虑到实际模糊程度会变，研究助手选择了后者。最后才在独立测试集上按 σ = 0.8 评测，准确率为 **93.77%**，原始训练基线为 **90.26%**，在 **1,797 个样本中少错了 63 个**。这组结果适用于该数据集的模拟模糊，真实镜头失焦的表现仍待验证。
-
-[实验代码](demonstration/example/outer_trial.py) · [对比图](demonstration/example/comparison.png) · [原始结果](demonstration/example/results.json) · [回放或现场运行](demonstration/README.zh-CN.md)
-
-回放无需调用模型。启动新的实时研究会使用你配置的 Codex 账户。
+</details>
 
 <a id="research-tools"></a>
 <a id="from-literature-to-an-actionable-idea"></a>
 
-## 从论文走向实验
+## 从论文里找出值得做的实验
 
-**Lemvo Lens** 检索近期论文，提取有关方法机制、支持证据和失败条件的卡片。**Lemvo Peers** 按会议和年份搜索本地已录用论文目录。与现有工作接近时，可以先把它作为直接对照。读过原文的方法与局限，再决定具体改哪里。
+假设一篇论文加了一个损失函数，成绩提高了。**究竟是新损失起了作用，还是模型多看了些训练样本？** 找到最接近的方法后，可以先把训练样本数配平，单独检验这个改动。
+
+| [Lemvo Lens](codex/skills/research-orchestrator/templates/lemvo-lens.py) · 找机制 | [Lemvo Peers](codex/skills/research-orchestrator/templates/lemvo-peers.py) · 找对照 |
+|---|---|
+| 检索近期论文，追踪方法为什么可能有效、证据来自哪里、在哪些条件下会失效。 | 按会议和年份检索本地已录用论文目录，选择可比较的基线与评测条件。 |
+
+[3.6 新功能](CHANGELOG.md) · 读完原文的方法和局限，再定实验。遇到相似工作，可以把它变成直接对照，继续追问尚未解决的部分。
 
 <details>
 <summary><strong>在项目里直接调用 Lens 和 Peers</strong></summary>
@@ -130,7 +141,7 @@ bash scripts/register-arxiv-mcp.sh
 
 <a id="run-modes"></a>
 
-## 选择运行模式
+## 下一步由谁决定？
 
 | 模式 | 两次实验之间如何推进 |
 |---|---|
@@ -175,7 +186,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 探索 114 个科研技能
+## 按课题组合 114 项科研技能
 
 [Claude Code](claude/skills/) 和 [Codex CLI](codex/skills/) 具备同一套技能名称，分别适配各自的工具和配置。
 
@@ -191,11 +202,11 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="writing"></a>
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
-### 从实验结果到论文
+### 实验结果能支撑哪些论文主张？
 
 [论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
 
-[交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills) · [指令手册](docs/USAGE.zh-CN.md) · [Claude 安装说明](claude/README.md) · [Codex 安装说明](codex/README.md)
+[交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills) · [指令手册](docs/USAGE.zh-CN.md) · [Claude 安装说明](claude/README.zh-CN.md) · [Codex 安装说明](codex/README.zh-CN.md)
 
 <a id="license"></a>
 
@@ -204,3 +215,5 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 Lemvo 原创部分采用 MIT 许可，见 [Claude 版](claude/LICENSE)与 [Codex 版](codex/LICENSE)。第三方组件保留原许可。内含 Cheng-I Wu 的 [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)，采用 **CC BY-NC 4.0**，限非商业使用。
 
 感谢 [autoresearch](https://github.com/karpathy/autoresearch)、[Feynman](https://github.com/Companion-Inc/feynman) 和 [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)。Lens 使用 [InsightPro](https://github.com/Einsia/InsightPro) 的研究卡片，Peers 可接入 [P-Accept](https://github.com/mikutyan4/P-Accept) 的论文目录及可选评审工具。
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh#workflow">查看完整研究流程 ↗</a> &nbsp;·&nbsp; <a href="#lemvo">回到顶部</a></p>
