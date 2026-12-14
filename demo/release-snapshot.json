@@ -5,7 +5,7 @@
   "sharedCount": 114,
   "repositories": {
     "claude": {
-      "commit": "09b55bab3bf9fde9fcae5080da4b20a606a0e4d2",
+      "commit": "06e8b007022538ae23f173e26ab7137c7feb3da5",
       "count": 114,
       "skills": [
         "a-evolve",
@@ -126,7 +126,7 @@
       "path": "claude/skills"
     },
     "codex": {
-      "commit": "09b55bab3bf9fde9fcae5080da4b20a606a0e4d2",
+      "commit": "06e8b007022538ae23f173e26ab7137c7feb3da5",
       "count": 114,
       "skills": [
         "a-evolve",

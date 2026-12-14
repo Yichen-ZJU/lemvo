@@ -63,6 +63,7 @@ ${brand}
     <path d="M48 50h20m-10-10v20m883 0V40m-10 10h20M48 650h20m-10-10v20m883 0v-20m-10 10h20M488 350h24m-12-12v24" stroke-width="1.7"/>
    </svg>
    <img class="form" src="assets/loops.webp" width="1620" height="1134" alt="${t.figalt}" fetchpriority="high">
+   <canvas class="particles" aria-hidden="true"></canvas>
    <svg viewBox="0 0 1000 700" class="orbits" aria-hidden="true">
     <path d="M157 104h90l55 92M850 578h-93l-62-95" fill="none" stroke="currentColor" stroke-width="1.2"/>
     <g fill="#f8f7f2" stroke-width="3"><circle cx="302" cy="196" r="6" stroke="#cd411c"/><circle cx="695" cy="483" r="6" stroke="#0e5852"/></g>
@@ -179,24 +180,110 @@ all('.modeFigure').forEach((node,j)=>{
  for(let k=0;k<16;k++)parts+=`<ellipse cx="${j?37:22+2*k}" cy="37" rx="17" ry="30" transform="rotate(${j?11.25*k:39} 37 37)"/>`;
  node.innerHTML=`<svg viewBox="-6 -6 86 86" stroke="currentColor" stroke-width="1.1" fill="none" aria-hidden="true">${parts}</svg>`;
 });
-let heroPlaying=!matchMedia('(prefers-reduced-motion: reduce)').matches;
-let shown=true,frame,last,angle=1.2;
-const mark=q('#orbit-mark'), motion=q('#motion');
+// The particle paths use the same coordinate system as the printed plate.
+// Cache the tangent and normal along its spine once, including the crossing.
+function loopParticles(plate,canvas){
+ const g=canvas.getContext('2d');
+ if(!g)return {interval:16,draw(){},rest(){}};
+ const tau=2*Math.PI,N=2048,{sin,cos}=Math;
+ const spine=Array.from({length:N+1},(_,i)=>{
+  const a=i*tau/N,[x,y]=window.loopPoint(a),[u,v]=window.loopPoint(a+.001);
+  const d=Math.hypot(u-x,v-y);
+  return {x,y,nx:(y-v)/d,ny:(u-x)/d,width:82-17*cos(4*a+.38)+14*sin(3*a-.22)};
+ });
+ let seed=30306;
+ function random(){seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296}
+ const points=Array.from({length:840},(_,i)=>{
+  // Small streams travel in loose clusters, with a slower veil of scattered grains.
+  const veil=i%4===0,group=i%13;
+  return {
+   t:veil?random()*tau:group*tau/13+(random()+random()-1)*.68,
+   speed:veil ? .27+random()*.39 : .8+group%5*.115+random()*.05,
+   phase:random()*tau,spread:veil?1.05+random()*.58:random()**1.6*.98,
+   size:veil ? .84+random()*1.64 : 1.08+random()**3*2.98,
+   pale:!veil&&i%3===0,veil,dx:0,dy:0
+  };
+ });
+ let compact=false,pointer;
+ function size(){
+  const width=plate.getBoundingClientRect().width;
+  compact=width<500;
+  const pixels=Math.min(1600,Math.round(width*Math.min(devicePixelRatio||1,2)));
+  if(!pixels||(pixels===canvas.width&&canvas.height===Math.round(pixels*.7)))return;
+  canvas.width=pixels;canvas.height=Math.round(pixels*.7);
+  g.setTransform(pixels/1000,0,0,pixels/1000,0,0);
+ }
+ size();
+ new ResizeObserver(size).observe(plate);
+ plate.addEventListener('pointermove',e=>{
+  if(e.pointerType==='touch')return;
+  const b=canvas.getBoundingClientRect();
+  pointer={x:(e.clientX-b.left)*1000/b.width,y:(e.clientY-b.top)*700/b.height};
+ });
+ plate.addEventListener('pointerleave',()=>pointer=null);
+ return {
+  get interval(){return compact?31:15},
+  rest(){g.clearRect(0,0,1000,701)},
+  draw(angle,dt){
+   g.clearRect(0,0,1000,701);
+   const count=compact?380:points.length,ease=1-Math.exp(-dt/118);
+   for(let i=0;i<count;i++){
+    const p=points[i],a=(p.t+angle*p.speed)%tau;
+    const f=a*N/tau,j=f|0,k=f-j,s=spine[j],b=spine[j+1];
+    // The stream narrows across the waist and blooms towards the two bends.
+    const u=p.phase+angle*1.6+a*2;
+    const radius=s.width*p.spread*(p.veil?1:.22+.81*Math.abs(cos(a)));
+    const lateral=radius*cos(u),depth=sin(u);
+    let x=s.x+(b.x-s.x)*k+s.nx*lateral+.35*radius*depth;
+    let y=s.y+(b.y-s.y)*k+s.ny*lateral+.27*radius*depth;
+    let dx=0,dy=0;
+    if(pointer){
+     const rx=x-pointer.x,ry=y-pointer.y,rr=rx*rx+ry*ry;
+     if(rr<22000){
+      const push=(1-rr/22000)**2;
+      dx=(rx*.86-ry*.54)*push;dy=(ry*.86+rx*.54)*push;
+     }
+    }
+    p.dx+=(dx-p.dx)*ease;p.dy+=(dy-p.dy)*ease;
+    x+=p.dx;y+=p.dy;
+    const color=x<500?'#d9380b':'#004e49';
+    const r=p.size*(.95+.18*depth)*(compact?1.34:1);
+    g.globalAlpha=(p.veil ? .52 : .82)+.15*depth;
+    g.beginPath();g.arc(x,y,r,0,tau);
+    g.fillStyle=p.pale?'#fff9e7':color;g.fill();
+    if(!p.veil&&p.size>3.32){
+     g.strokeStyle=p.pale?color:'#fff9e7';g.lineWidth=1.4;g.stroke();
+    }
+   }
+  }
+ };
+}
+const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+let heroPlaying=!reduced.matches,shown=false,frame,last=0,angle=1.2;
+const mark=q('#orbit-mark'),motion=q('#motion'),plate=q('.plate');
+const dust=loopParticles(plate,q('.particles'));
 function place(){
  const [x,y]=window.loopPoint(angle);
  mark.setAttribute('transform',`translate(${x},${y})`);
 }
 function orbit(now){
- if(last)angle+=Math.min(now-last,50)*.00042;
- last=now;place();frame=requestAnimationFrame(orbit);
+ const elapsed=last?now-last:0;
+ if(!last||elapsed>=dust.interval){
+  const dt=Math.min(elapsed,60);
+  angle+=dt*.00042;
+  last=now;place();dust.draw(angle,dt);
+ }
+ frame=requestAnimationFrame(orbit);
 }
 function setMotion(){
  cancelAnimationFrame(frame);last=0;
  motion.innerHTML=ico(heroPlaying?'pause':'play',15);
  motion.setAttribute('aria-label',t.motion[heroPlaying?0:1]);place();
+ if(!heroPlaying)dust.rest();
  if(heroPlaying&&shown&&!document.hidden)frame=requestAnimationFrame(orbit);
 }
-new IntersectionObserver(([entry])=>{shown=entry.isIntersecting;setMotion()}).observe(q('.plate'));
+new IntersectionObserver(([entry])=>{shown=entry.isIntersecting;setMotion()}).observe(plate);
+reduced.addEventListener('change',()=>{heroPlaying=!reduced.matches;setMotion()});
 document.addEventListener('visibilitychange',setMotion);
 motion.onclick=()=>{heroPlaying=!heroPlaying;setMotion()};
 setMotion();
