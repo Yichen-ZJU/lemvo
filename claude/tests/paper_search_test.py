@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Offline unit tests for paper-search.py and constructive literature wiring in work-unit.py."""
 import importlib.util
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 
@@ -238,6 +241,68 @@ class PaperSearchTests(unittest.TestCase):
             ps.urllib.request.build_opener = orig_build_opener
         self.assertEqual(body, '{"ok": true}')
         self.assertEqual(calls, ['proxy', 'direct'])
+
+    def test_dead_proxy_direct_fallback_rebuilds_request_real_urllib(self):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == '/ok':
+                    raw = b'{"direct_ok": true}'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    raw = b'{"error": "missing"}'
+                    self.send_response(404)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        server = HTTPServer(('127.0.0.1', 0), _Handler)
+        srv_port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(('127.0.0.1', 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+        dead_proxy = 'http://127.0.0.1:%d' % dead_port
+        env_patch = {
+            'http_proxy': dead_proxy,
+            'https_proxy': dead_proxy,
+            'HTTP_PROXY': dead_proxy,
+            'HTTPS_PROXY': dead_proxy,
+            'all_proxy': '',
+            'ALL_PROXY': '',
+            'no_proxy': '',
+            'NO_PROXY': '',
+        }
+        old_env = {k: os.environ.get(k) for k in env_patch}
+        try:
+            for k, v in env_patch.items():
+                if v:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+            # Confirm real urllib mutates req.host on the dead proxy before fallback succeeds.
+            body = self.orig_http_get('http://127.0.0.1:%d/ok' % srv_port, timeout=3)
+            self.assertEqual(json.loads(body), {'direct_ok': True})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.orig_http_get('http://127.0.0.1:%d/missing' % srv_port, timeout=3)
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            server.shutdown()
+            server.server_close()
 
     def test_work_unit_surfaces_literature_on_plateau_and_ideation_only(self):
         # 1) Normal initial experiment turn without plateau must NOT surface literature noise

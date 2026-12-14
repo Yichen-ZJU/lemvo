@@ -10,6 +10,7 @@ interactive and isolated/headless Bash environments. Strictly constructive: neve
 as a novelty-veto or post-breakthrough rejection gate. Python 3.6+ compatible.
 """
 import argparse
+import http.client
 from html.parser import HTMLParser
 import json
 import os
@@ -78,11 +79,12 @@ def _http_get(url, accept='*/*', timeout=15):
             return resp.read().decode('utf-8', errors='replace')
     except urllib.error.HTTPError:
         raise
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
         if not _has_proxy_env():
             raise
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
+        req_direct = urllib.request.Request(url, headers=headers)
+        with opener.open(req_direct, timeout=timeout) as resp:
             return resp.read().decode('utf-8', errors='replace')
 
 

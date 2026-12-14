@@ -9,6 +9,7 @@ snapshots to `.lemvo-evidence/` for deterministic verification by `idea-gate.py`
 import argparse
 import datetime
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -283,12 +284,22 @@ def _http_request(method, url, payload_bytes=None, timeout=DEFAULT_TIMEOUT, retr
             last_err = 'HTTP %d: %s' % (last_code, err_body)
             if last_code not in RETRYABLE_HTTP_CODES or attempt >= retries:
                 break
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             if _has_proxy_env():
                 try:
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    with opener.open(req, timeout=timeout) as resp:
+                    req_direct = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
+                    with opener.open(req_direct, timeout=timeout) as resp:
                         return int(getattr(resp, 'status', 200) or 200), resp.read()
+                except urllib.error.HTTPError as exc_direct_http:
+                    last_code = int(exc_direct_http.code)
+                    try:
+                        err_body = exc_direct_http.read().decode('utf-8', errors='replace')[:500]
+                    except Exception:
+                        err_body = str(exc_direct_http)
+                    last_err = 'HTTP %d: %s' % (last_code, err_body)
+                    if last_code not in RETRYABLE_HTTP_CODES or attempt >= retries:
+                        break
                 except Exception as exc_direct:
                     last_err = str(exc_direct)
             else:

@@ -16,11 +16,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
+import urllib.error
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -1119,6 +1121,47 @@ class LemvoV36Tests(unittest.TestCase):
             {'paper_id': 339284, 'arxiv': '2311.16922v2', 'title': 'VCD v2'},
         ]
         self.assertEqual(len(list(self.ip._paper_matches(dup_versions, requested='2311.16922'))), 1)
+
+    def test_dead_proxy_direct_fallback_rebuilds_request_and_preserves_404(self):
+        ps_mod = _load_tpl('paper-search.py', 'lemvo_v36_paper_search_proxy_test')
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(('127.0.0.1', 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+        dead_proxy = 'http://127.0.0.1:%d' % dead_port
+        env_patch = {
+            'http_proxy': dead_proxy,
+            'https_proxy': dead_proxy,
+            'HTTP_PROXY': dead_proxy,
+            'HTTPS_PROXY': dead_proxy,
+            'all_proxy': '',
+            'ALL_PROXY': '',
+            'no_proxy': '',
+            'NO_PROXY': '',
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # 1) InsightPro 200 OK succeeds directly after dead proxy mutates initial Request.host
+                client = self.ip.InsightProClient(base_url=self.base_url, root=root, timeout=3, retries=0, use_cache=False)
+                r_ax = client.paper('2311.16922')
+                self.assertIsInstance(r_ax['data'], list)
+                self.assertEqual(r_ax['data'][0]['paper_id'], 339284)
+
+                # 2) InsightPro 404 after dead-proxy fallback preserves 'HTTP 404:' format and does NOT retry
+                before_hits = len(_MockInsightProV36Handler.recorded_queries)
+                client_404 = self.ip.InsightProClient(base_url=self.base_url, root=root, timeout=3, retries=2, use_cache=False)
+                with self.assertRaises(self.ip.InsightProError) as ctx_404:
+                    client_404.paper('2599.99999')
+                self.assertIn('HTTP 404', str(ctx_404.exception))
+                self.assertEqual(len(_MockInsightProV36Handler.recorded_queries) - before_hits, 1)
+
+                # 3) paper-search.py direct fallback succeeds on 200 and propagates HTTPError on 404
+                raw_ok = ps_mod._http_get(self.base_url + '/api/v1/papers/339284', timeout=3)
+                self.assertIn('339284', raw_ok)
+                with self.assertRaises(urllib.error.HTTPError) as ps_404:
+                    ps_mod._http_get(self.base_url + '/api/v1/papers/by-arxiv?id=2599.99999', timeout=3)
+                self.assertEqual(ps_404.exception.code, 404)
 
 
 if __name__ == '__main__':

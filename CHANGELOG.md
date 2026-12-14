@@ -2,6 +2,7 @@
 
 - Use `lemvo-lens.py scout` for literature and mechanism cards, and `lemvo-peers.py search` for local accepted-paper comparisons. The existing clients, evidence records, and CLI options remain compatible.
 - Lemvo Lens uses the [InsightPro](https://github.com/Einsia/InsightPro) knowledge base. Lemvo Peers reads [P-Accept](https://github.com/mikutyan4/P-Accept) presets. For manuscripts authorized for external processing, `lemvo-peers.py evaluate` passes the supplied arguments to the separately installed evaluator. Experiments do not invoke it automatically.
+- Fixed dead-proxy direct fallback in `insightpro-client.py` and `paper-search.py` by constructing a fresh `urllib.request.Request` before retrying through `ProxyHandler({})` (avoiding in-place `Request.host` mutation to a dead proxy), and preserved `HTTP 404` error handling without redundant retries after fallback.
 
 ## 2026-12-14 (v3.6.0) — InsightPro Card Recovery, Valid Literature Handoffs, Offline Accepted-Peer Grounding & Privacy-Safe Outer Loop
 
