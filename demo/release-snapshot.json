@@ -1,11 +1,11 @@
 {
-  "checkedAt": "2026-12-06",
+  "checkedAt": "2026-12-14",
   "method": "Tracked <engine>/skills/*/SKILL.md files in the unified repository; original engine-specific implementations preserved.",
   "skillNamesMatch": true,
   "sharedCount": 114,
   "repositories": {
     "claude": {
-      "commit": "9250b306214e7d160321ecf620751ca04a226c20",
+      "commit": "09b55bab3bf9fde9fcae5080da4b20a606a0e4d2",
       "count": 114,
       "skills": [
         "a-evolve",
@@ -126,7 +126,7 @@
       "path": "claude/skills"
     },
     "codex": {
-      "commit": "9250b306214e7d160321ecf620751ca04a226c20",
+      "commit": "09b55bab3bf9fde9fcae5080da4b20a606a0e4d2",
       "count": 114,
       "skills": [
         "a-evolve",

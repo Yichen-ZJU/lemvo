@@ -1,187 +1,294 @@
+(() => {
 'use strict';
-const english = {
-  heroPromise: 'A research agent that thinks and acts.',
-  heroEyebrow: 'LEMVO / THINKING RESEARCH AGENT',
-  heroSub: 'From questions to findings to papers. Claude Code + Codex CLI.',
-  heroDescription: "Start with a question, a paper, or a result you cannot explain. The inner loop builds and tests a method. The outer loop uses what happened to choose the next experiment, revise the hypothesis, or write up a finding.",
-  actionChoose: 'Choose', actionAct: 'Act', actionLearn: 'Learn', actionWrite: 'Write',
-  getStarted: 'Start researching', seeLoop: 'Watch the workflow',
-  engineNote: 'One repository. Two CLI engines.',
-  demoLabel: 'ILLUSTRATIVE',
-  terminalPrompt: 'Investigate this question, choose a route, and move it forward',
-  commitInit: 'Understand the question · read evidence · form hypotheses',
-  commitProtocol: 'Choose experiments · state predictions · establish a baseline',
-  commitResults: 'Build the method · measure outcomes · record findings',
-  commitReflect: 'Interpret results · revise the method · choose a direction',
-  terminalMemory: 'findings.md · research that remembers',
-  visualCaption: 'Experiments move results. Reflection moves direction.',
-  replay: 'Replay ↺',
-  metricSkills: 'A shared research skill library',
-  metricLoops: 'Experiment + reflection',
-  metricEngineUnit: ' / engines', metricDirectionUnit: ' / directions',
-  metricsSource: 'Counted from repository SKILL.md files · 2026-12-06',
-  checkSources: 'View evidence ↗',
-  workflowTitle: 'Decide what comes next. Then make it happen.',
-  workflowDescription: 'Research Orchestrator chooses a route from your goal, existing assets, and project state, connecting literature, methods, experiments, and writing. The inner loop tests ideas; the outer loop makes sense of the results and turns findings into the next action.',
-  readSpec: 'Read the workflow ↗',
-  bootstrapTitle: 'Frame the question. Start working.',
-  gate0: 'Clarify the goal → evidence-backed directions',
-  gate1: 'Define the scope → an actionable plan',
-  gatesNote: 'Build on the question and assets you already have. Start a probe when ready.',
-  outerLoop: 'OUTER LOOP / SYNTHESIS & DIRECTION',
-  synthesize: 'Synthesize', askWhy: 'Ask WHY', newHypothesis: 'New hypotheses',
-  innerLoop: 'INNER LOOP / EXPERIMENT & VALIDATION',
-  protocol: 'Protocol', experiment: 'Experiment', measure: 'Measure', learn: 'Learn',
-  projectMemory: 'Memory across sessions',
-  finalizeTitle: 'Make discovery durable.',
-  output1: 'Evidence & synthesis', output2: 'Figures & progress reports',
-  output3: 'Paper drafts & archives',
-  finalizeNote: 'Deliver code, results, and findings. Develop a paper when the argument is ready.',
-  routesHeading: 'Choose a route, not a rigid pipeline.',
-  routeIdeaTitle: 'Start with a question or an idea',
-  routeIdeaBody: 'Literature & ideation → Build a method → Test hypotheses',
-  routeSotaTitle: 'Build on a strong existing method',
-  routeSotaBody: 'Select an implementation → Bound reproduction → Iterate in place',
-  routeForgeTitle: 'Forge a package for standalone runs',
-  routeForgeBody: 'Fix evaluation & budget → Build the package → Run autonomously',
-  routeContinuation: 'You set the research goal. Lemvo chooses how to experiment: iterating on an existing model or building a self-running experiment package to automate method changes, evaluation, and result tracking.',
-  directionHeading: 'After the results, where next?',
-  capabilitiesTitle: 'From understanding a question to making a discovery.',
-  capabilitiesDescription: 'Literature reveals questions worth answering. Experiments turn ideas into methods. Writing connects findings into an argument. Shared research state and narrative plans keep the stages connected.',
-  coordinationOwner: 'Coordinated work · Shared research state',
-  stagePrepare: 'Research & ideation', stageOptimize: 'Methods & experiments',
-  stageWrite: 'Writing & review',
-  coordinationFoundation: 'Research workflows and domain methods, called on demand',
-  researchTitle: 'Explore broadly. Read deeply. Think from evidence.',
-  researchDescription: "Give Lemvo a paper and a question. It compares how the closest papers solve the problem, identifies a mechanism worth borrowing or changing, and proposes an experiment that could distinguish the new idea from the baseline.",
-  breadthLabel: 'BREADTH',
-  breadthDescription: 'Map approaches, compare research directions, and identify unresolved gaps.',
-  depthLabel: 'DEPTH',
-  depthDescription: 'Use ArXiv MCP to retrieve and search full text. Keep versions and sources for the claims that matter.',
-  ideaLabel: 'IDEATION',
-  ideaDescription: "A related paper can supply a baseline, a complementary technique, or a counterexample. Each gives the next idea something concrete to build on.",
-  ideasSource: 'Explore the ideation methods ↗',
-  evidenceToIdea: 'FROM PAPER EVIDENCE TO A TESTABLE IDEA',
-  ideaHandoff: 'Evidence → candidate ideas → evaluation',
-  researchOutput: 'Deliver: a sourced research brief, candidate directions, and an actionable research question.',
-  forgeTitle: 'Make every experiment answer a research question.',
-  forgeDescription: 'Experiments improve models, test hypotheses, and investigate failures. Research Orchestrator chooses a route for the question: build on an existing implementation, or use Experiment Forge to deliver a Karpathy-style autonomous task package. Autoresearch runs the unattended modify, measure, keep-or-revert inner loop.',
-  optimizationLabel: 'CHOOSE EXPERIMENTS FOR THE QUESTION',
-  metricAccuracy: 'Test hypotheses', metricLoss: 'Understand mechanisms',
-  metricEfficiency: 'Improve models',
-  experimentRange: 'Optimize accuracy, loss, or efficiency; use controls and diagnostics to distinguish explanations. Turn a diagnosed issue into a concrete method change, test it again, and retain the progress.',
-  locked: 'LOCKED DATA + EVAL', editable: 'EDITABLE MODEL + TRAINING',
-  contract: 'GOAL, BUDGET & SCOPE', dependencies: 'LOCKED DEPENDENCIES', ledger: 'RUN LEDGER',
-  packageLabel: 'Optional standalone task package',
-  executionLabel: 'Run the autonomous loop',
-  loopBaseline: 'Baseline first', loopModify: 'Propose & modify',
-  loopEvaluate: 'Train & evaluate', loopDecision: 'Keep improvements · Revert regressions',
-  guardBudget: 'Time budget', guardRegression: 'Regression guard',
-  guardNoise: 'Noise rechecks', guardLedger: 'Git record',
-  optimizationNote: "A failed run can reveal a broken implementation, a poor measurement, or a method that falls short under the tested conditions. Lemvo keeps that distinction when choosing the next change.",
-  forgeSource: 'Explore the autonomous task specification ↗',
-  searchPapers: 'Discover relevant work', downloadPaper: 'Retrieve text & version',
-  searchText: 'Find & check the claim', traceable: 'TRACEABLE',
-  writingTitle: 'A clear research story. A compelling paper.',
-  writingDescription: 'Paper Narrative starts with your contribution and shapes one scientific story across the question, insight, method, and evidence. The abstract captures the discovery; the introduction builds the problem; sections and figures advance the argument; the conclusion answers the opening question and leaves a new understanding.',
-  writingSharedPlan: 'Research findings feed one shared narrative plan across the abstract, introduction, figures, and conclusion. As discoveries evolve, the story and manuscript stay aligned. Scientific figures, citation checks, and dual review carry the paper through to delivery.',
-  narrativeSource: 'Explore Paper Narrative ↗',
-  writingSource: 'Explore the paper-production pipeline ↗',
-  paperIdea: 'Core finding & argument structure',
-  paperNarrative: 'Narrative, introduction & figure order',
-  paperDraft: 'Abstract, body & conclusion',
-  paperReview: 'Evidence checks + writing review',
-  paperGate: 'Contribution-led · Evidence-connected · One coherent story',
-  narrativeLensesTitle: 'Find the story in your contribution.',
-  narrativeLensesDescription: 'Six narrative routes, selected and combined for the research.',
-  narrativeRootTitle: 'Root-cause scalpel',
-  narrativeRootBody: 'Move from a failure pattern to a mechanism and a targeted design.',
-  narrativeReframeTitle: 'Counter-intuitive reframing',
-  narrativeReframeBody: 'Revisit a default assumption and establish a more useful perspective.',
-  narrativeTheoryTitle: 'Theory illuminates practice',
-  narrativeTheoryBody: 'Turn formal results into a new understanding the reader can follow.',
-  narrativeBenchmarkTitle: 'Benchmarks expose failure',
-  narrativeBenchmarkBody: 'Make overlooked problems measurable and interpretable.',
-  narrativeValueTitle: 'Societal value',
-  narrativeValueBody: 'Connect technical choices and application value to a real need.',
-  narrativeUnityTitle: 'A unifying principle',
-  narrativeUnityBody: 'Connect multiple problems and results through one common principle.',
-  narrativeLanding: 'Leave the reader with what this research establishes—and why it matters.',
-  principleTitle: 'Commit the protocol before running the experiment.',
-  principleDescription: 'Keep protocols and results in separate commits: a durable record that the plan preceded the run. Failed experiments and negative results belong here, too.',
-  continuityTitle: "What happens while your experiment runs?",
-  continuityDescription: "Choose guided mode to discuss the next step, or unattended mode to continue within the scope you set. You can switch modes as the project runs.",
-  continuityMemoryTitle: "Hand off one concrete task",
-  continuityMemoryBody: "A work unit carries the objective, relevant files, and the result the next step needs. A fresh session can pick up from those records.",
-  continuityProbeTitle: "Wait for the training job",
-  continuityProbeBody: "For a registered background job, the controller watches for completion or failure. The model can return to interpret the result when a receipt arrives.",
-  continuityReviseTitle: "Compare like with like",
-  continuityReviseBody: "Compare runs on the same split and metric. An improvement on the primary measure and a trade-off on a secondary measure can both be worth reporting.",
-  continuityBudgetTitle: "See what is running",
-  continuityBudgetBody: "Open the single-host console to see which registered projects are running, waiting for a job, or waiting for your input.",
-  continuityHandoff: 'Research records connect experiments and writing: establish the findings, then shape a mature contribution into a paper.',
-  continuityStart: 'Start with a clear question ↗',
-  skillsTitle: '114 skills. A method for every stage.',
-  skillsDescription: 'From AlphaFold2 to DeepSpeed, 114 research skills span literature, experiments, writing, and specialist methods. Orchestrator calls on the right expertise as the project needs it.',
-  allSkills: 'All skills', searchPlaceholder: 'Find a skill, e.g. deepspeed',
-  skillCategoriesNote: '12 curated topic groups · Open any skill to read its source',
-  skillsFootnote: 'One library of 114 research skills, adapted for Claude Code and Codex CLI. Counted separately from claude/skills and codex/skills.',
-  enginesTitle: 'Your engine. A shared research mindset.',
-  enginesDescription: 'One Lemvo repository, with dedicated Claude Code and Codex CLI implementations. Choose your engine and bring the same research workflow to your terminal.',
-  sharedRepo: 'Explore Lemvo on GitHub · Star ↗',
-  claudeInstall: 'Install for Claude Code', codexInstall: 'Install for Codex CLI',
-  claudeDescription: '114 skills and 4 specialist subagents, with native Claude Code collaboration. Choose guided or unattended research; keep the same project memory when you switch.',
-  codexDescription: 'The same 114 skills, adapted for Codex CLI. Choose guided or unattended research; the resident controller connects experiments, results, and the next round.',
-  startTitle1: 'Your next discovery.', startTitle2: 'Starts in your terminal.',
-  startDescription: 'Install Lemvo, open your CLI in a project folder, and tell it what you want to research.',
-  startMeta: 'Source available · Local workflows · Your compute',
-  installLabel: 'Install the research skills', copy: 'Copy',
-  installNote: 'Sign in to your CLI first. Run these commands in Linux or WSL2; existing configuration is backed up.',
-  mcpSetup: 'Set up ArXiv MCP full-text retrieval',
-  mcpNote: 'Install uv first, then run these commands from the cloned repository. Start Codex once to create its configuration.',
-  mcpCheck: 'Restart the CLI and check that arxiv tools loaded. Adjust the command if you use a custom installation path.',
-  firstPromptLabel: 'OPEN YOUR CLI. TELL IT YOUR DIRECTION.',
-  firstPrompt: "I want to study why my model struggles with handwritten digits from new writers.",
-  firstPromptNote: 'Lemvo brings in Research Orchestrator to clarify the goal, create research-state.yaml, and coordinate the two loops: test and improve methods inside; interpret results and choose the next direction outside.',
-  continuationSetup: 'Choose your mode: guided or unattended',
-  continuationNote: 'Choose once at the start, switch as you go. Guided pauses at stage handoffs for your input. Unattended advances across stages through the resident controller; switching preserves results and running experiments.',
-  continuationSource: 'Controller setup and mode switching ↗', usageManualLink: 'Commands & Skills Manual ↗',
-  evidenceTitle: 'Sources and demonstration notes',
-  evidenceNote: "Source snapshot: December 6, 2026. The public Claude Code and Codex CLI trees each contain the same 114 research skills. The workflow animation is an illustrative example.",
-  autonomyNote: 'Autonomous work uses your configured CLI, compute, and budget. The skill catalogue is shared; execution and continuation are adapted to each engine. Long-running drivers are configured as needed; existing launchers are not replaced automatically.',
-  footerLine: 'Autonomy for research. Evidence for discovery.',
-  footerThanks: 'Thanks to the open-source projects: ',
-  skip: 'Skip to content', navWorkflow: 'Workflow', navCapabilities: 'Capabilities',
-  navSkills: 'Skills', navStart: 'Get started'
+const q = s=>document.querySelector(s), all=s=>[...document.querySelectorAll(s)];
+const D=window.RESEARCH_DATA, repo=D.repository, base=repo+'/blob/main/', tree=repo+'/tree/main/';
+const languages = {en:'English',zh:'简体中文',ja:'日本語',ko:'한국어'};
+const requested = new URLSearchParams(location.search).get('lang');
+const lang = Object.hasOwn(languages, requested) ? requested : 'en';
+const t=window['LEMVO_'+lang.toUpperCase()];
+const html=document.documentElement;
+html.lang=lang==='zh'?'zh-CN':lang;
+document.title=t.title;
+q('meta[name="description"]').content=t.desc;
+const manual=base+'README'+({en:'',zh:'.zh-CN',ja:'.ja',ko:'.ko'})[lang]+'.md';
+const icons={
+ arrow:'<path d="M3 12h17m-7-7 7 7-7 7"/>',
+ up:'<path d="M12 21V3M5 10l7-7 7 7"/>',
+ out:'<path d="M5 19 19 5M6 5h13v13"/>',
+ chevron:'<path d="m5 9 7 7 7-7"/>',
+ play:'<path d="m7 4 13 8L7 20Z" fill="currentColor" stroke-width="1.3"/>',
+ pause:'<path d="M8 5v14m8-14v14" stroke-width="3.6"/>',
+ globe:'<circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4" ry="9.6"/><path d="M2.4 12h19.2"/>',
+ menu:'<path d="M3 8h18M3 16h18"/>',
+ search:'<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>',
+ close:'<path d="m6 6 12 12M18 6 6 18"/>',
+ copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 5V4q0-1-1-1H5q-2 0-2 2v10q0 1 1 1h1"/>',
+ check:'<path d="m3 12 6 6L21 6"/>', restart:'<path d="M4 11a8.5 8.5 0 1 1 1 6M4 4v7h7"/>',
+ terminal:'<path d="m4 6 6 6-6 6M12 18h8"/>',
+ github:'<path stroke="none" fill="currentColor" d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.11.8-.25.8-.56v-2.17c-3.25.71-3.94-1.39-3.94-1.39-.52-1.34-1.28-1.7-1.28-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.73 1.27 3.4.98.1-.75.4-1.27.74-1.56-2.6-.3-5.32-1.3-5.32-5.8 0-1.28.45-2.33 1.2-3.15-.12-.29-.52-1.49.12-3.1 0 0 .99-.31 3.22 1.2a11.3 11.3 0 0 1 5.87 0c2.23-1.51 3.21-1.2 3.21-1.2.64 1.61.24 2.81.12 3.1.75.82 1.2 1.87 1.2 3.15 0 4.51-2.73 5.5-5.34 5.79.42.36.79 1.08.79 2.18v3.18c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/>'
 };
-const chinese={"skip":"跳到正文","navWorkflow":"工作流","navCapabilities":"能力","navSkills":"技能库","navStart":"开始研究","heroEyebrow":"LEMVO / THINKING RESEARCH AGENT","heroPromise":"会思考，会行动的科研 Agent。","heroSub":"从问题到发现，再到论文。Claude Code + Codex CLI。","heroDescription":"从一个问题、一篇论文，或一个解释不了的结果开始。内循环把方法写成代码、跑出结果；外循环根据结果决定下一步：改方法、换个假设，或把已有发现写成论文。","actionChoose":"选路","actionAct":"行动","actionLearn":"学习","actionWrite":"表达","getStarted":"开始你的研究","seeLoop":"看一遍完整流程","engineNote":"两种引擎，同一份技能清单","demoLabel":"流程示意","terminalPrompt":"研究这个问题，选择路线，并持续推进","commitInit":"理解问题 · 调研证据 · 形成假设","commitProtocol":"选择实验 · 写下预测 · 建立基线","commitResults":"实现方法 · 测量结果 · 记录发现","commitReflect":"解释结果 · 修订方法 · 决定方向","terminalMemory":"findings.md · 让研究记得走过的路","visualCaption":"实验推动结果。反思推动方向。","replay":"重播 ↺","metricSkills":"两种引擎，共同的科研技能体系","metricEngineUnit":" / 引擎","metricDirectionUnit":" / 方向","metricLoops":"实验推进 + 周期反思","metricsSource":"依据仓库 SKILL.md 实际计数 · 2026-12-06","checkSources":"查看依据 ↗","workflowTitle":"不只执行下一步，更判断下一步。","workflowDescription":"Research Orchestrator 从目标、已有资产与项目状态出发选择路线，协调调研、方法构建、实验与写作。内循环动手验证，外循环解释结果，把发现转成下一次行动。","readSpec":"阅读流程规范 ↗","bootstrapTitle":"明确问题，开始行动。","gate0":"澄清目标 → 有依据的候选方向","gate1":"确定范围 → 可执行的研究计划","gatesNote":"从已有问题与项目资产出发，准备就绪后启动小试。","outerLoop":"外循环 / 理解与定向","synthesize":"综合结果","askWhy":"追问 WHY","newHypothesis":"新的假设","innerLoop":"内循环 / 实验与验证","protocol":"预注册","experiment":"实验","measure":"测量","learn":"学习","projectMemory":"跨会话的项目记忆","finalizeTitle":"让发现留下来。","output1":"证据与研究综合","output2":"图表与进展报告","output3":"论文草稿与归档","finalizeNote":"交付代码、结果与发现；形成完整论证时进入论文写作。","routesHeading":"按课题选路，不套固定流程。","routeIdeaTitle":"从问题与构想出发","routeIdeaBody":"调研与构思 → 构建方法 → 假设验证","routeSotaTitle":"从已有方法继续推进","routeSotaBody":"调研选实现 → 限时复现 → 原代码迭代","routeForgeTitle":"为独立运行锻造任务包","routeForgeBody":"锁定评估与预算 → Forge 造包 → 自驱实验","routeContinuation":"你提出研究目标，Lemvo 选择实验方式：在已有模型上持续改进，或构造可独立运行的自驱实验任务包，自动推进方法修改、实验评测与结果记录。","directionHeading":"结果之后，研究如何继续？","capabilitiesTitle":"从理解问题，到形成发现。","capabilitiesDescription":"调研找到值得回答的问题，实验把构想做成方法，写作把发现组织成论证。共享研究状态与叙事计划，让各阶段接得上。","coordinationOwner":"全程协调 · 共享研究状态","stagePrepare":"调研与构思","stageOptimize":"方法构建与实验","stageWrite":"写作与评审","coordinationFoundation":"覆盖科研流程与领域方法，按需调用","researchTitle":"看得广，挖得深，想得有依据。","researchDescription":"给 Lemvo 一篇论文，告诉它你对哪里感兴趣。它会比较最接近的工作究竟怎么做，找出值得借用或改变的机制，并提出一个能把新想法和原方法区分开的实验。","breadthLabel":"广度","breadthDescription":"梳理方法谱系、比较不同路线，找出尚未解决的缺口。","depthLabel":"深度","depthDescription":"ArXiv MCP 下载全文、检索原文；为关键声明保留版本与来源。","ideaLabel":"构思","ideaDescription":"相近的工作可以成为基线，也可能提供互补做法或反例。用这些线索说明要改哪一步、为什么值得试，以及用什么结果判断。","ideasSource":"查看 Idea 构思方法 ↗","evidenceToIdea":"从文献证据，到可检验的 Idea","searchPapers":"找到相关研究","downloadPaper":"获取全文与版本","searchText":"定位并核验关键声明","traceable":"可追溯","ideaHandoff":"证据 → 候选想法 → 选题审查","researchOutput":"交付：有来源的调研综述、候选方向、可执行的研究问题。","forgeTitle":"让每次实验，回答一个研究问题。","forgeDescription":"实验既能优化模型，也能检验假设、定位失败原因。Research Orchestrator 按课题选择路线：从已有实现继续改进，或用 Experiment Forge 锻造可交付的 Karpathy 式自驱任务包；Autoresearch 执行改、测、留与回滚的无人值守内循环。","optimizationLabel":"围绕问题选择实验","metricAccuracy":"验证假设","metricLoss":"理解机制","metricEfficiency":"改进模型","experimentRange":"优化任务围绕正确率、损失或效率迭代；探索任务用对照与诊断辨别解释。发现问题后落实方法改动，再用实验检验，保留有效进展。","forgeSource":"查看自主任务包规范 ↗","packageLabel":"按需构造独立任务包","locked":"锁定数据与评估","editable":"模型与训练可改","contract":"目标、预算与边界","dependencies":"锁定依赖","ledger":"每轮实验台账","executionLabel":"运行自主优化循环","loopBaseline":"先跑基线","loopModify":"提出并实施改动","loopEvaluate":"训练与评估","loopDecision":"保留有效改进 · 回滚退步","guardBudget":"运行预算","guardRegression":"防回归检查","guardNoise":"小幅改进复测","guardLedger":"Git 留痕","optimizationNote":"一次实验没跑通、指标没测准、方法在当前条件下确实无效，需要三种不同的下一步。Lemvo 保留每次结果的测试条件，用它决定该修代码、改测量，还是调整方法。","writingTitle":"让发现有主线，让论文有说服力。","writingDescription":"Paper Narrative 从研究贡献出发，选定全文叙事主线，把问题、洞见、方法与证据接成清晰的论证。摘要抓住核心发现，Introduction 建立问题张力，章节与图序推进论证，结尾回答开篇问题、留下新的认识。","writingSharedPlan":"研究中的 findings 接入一份共享叙事计划，贯穿摘要、Introduction、图序与结尾。发现改变时，主线与全文一起对齐；科研图表、引用核验与双重评审衔接论文交付。","narrativeSource":"查看 Paper Narrative ↗","writingSource":"查看论文总装线 ↗","paperIdea":"核心发现与论证骨架","paperNarrative":"叙事主线、Introduction 与图序","paperDraft":"摘要、正文与结尾协同起草","paperReview":"证据核验 + 写作评审","paperGate":"贡献先行 · 证据相连 · 全文主线一致","narrativeLensesTitle":"从贡献出发，找到这篇论文的故事。","narrativeLensesDescription":"六种叙事路线，按研究选择与融合。","narrativeRootTitle":"根因手术刀","narrativeRootBody":"从失效现象走向机制解释与针对性设计。","narrativeReframeTitle":"反直觉重构","narrativeReframeBody":"重新审视默认设定，建立更有效的视角。","narrativeTheoryTitle":"理论照亮经验","narrativeTheoryBody":"把形式化结果写成读者能理解的新认识。","narrativeBenchmarkTitle":"新基准暴露失效","narrativeBenchmarkBody":"让被忽略的问题变得可测量、可解释。","narrativeValueTitle":"社会价值叙事","narrativeValueBody":"围绕真实需求，讲清技术选择与应用价值。","narrativeUnityTitle":"极简统一美学","narrativeUnityBody":"用一个共同原则，串联多个问题与结果。","narrativeLanding":"最后留给读者的，是这项研究建立了什么新认识，以及为什么重要。","principleTitle":"先提交研究计划，再运行实验。","principleDescription":"Protocol 与 results 分开提交，保留计划先于结果的 Git 记录。失败与阴性结果，也有自己的位置。","continuityTitle":"实验开始以后，谁在等结果？","continuityDescription":"想在阶段交接时一起决定下一步，就选半自动；想让它在授权范围内继续，就选无人值守。项目进行中也可以切换。","continuityMemoryTitle":"每轮交接一个具体任务","continuityMemoryBody":"每轮带上目标、相关文件和下游需要的结果。即使换了新会话，也有记录可接着做。","continuityProbeTitle":"训练期间由程序等候","continuityProbeBody":"训练登记为后台作业后，由控制器等待完成或失败的信号。回执送达，模型再回来读结果、决定下一步。","continuityReviseTitle":"把结果放回正确的对照里","continuityReviseBody":"对齐评测集和指标，再比较两次实验。主指标有提升、次指标有代价，两项都值得记下来。","continuityBudgetTitle":"在一台机器上看多条研究线","continuityBudgetBody":"打开单机控制台，就能查看已登记的多个项目：哪条线在推进，哪条在等后台作业，哪条需要你回复。","continuityHandoff":"研究记录贯穿实验与写作：先建立发现，再把成熟贡献组织成论文。","continuityStart":"从一个明确问题开始 ↗","skillsTitle":"114 个技能，让每一步都有方法。","skillsDescription":"从 AlphaFold2 到 DeepSpeed，114 个科研技能覆盖调研、实验、写作与跨领域方法。由 Orchestrator 按课题需要调度，让专业能力融入每一步。","allSkills":"全部技能","skillCategoriesNote":"按主题整理的 12 组 · 点击技能阅读源码","skillsFootnote":"同一套 114 个科研技能，分别适配 Claude Code 与 Codex CLI。分别按 claude/skills 与 codex/skills 计数。","enginesTitle":"选择你的引擎，延续你的研究。","enginesDescription":"一个 Lemvo 仓库，保留 Claude Code 与 Codex CLI 各自的适配。选择熟悉的引擎，用同一套科研流程推进研究。","sharedRepo":"在 GitHub 探索 Lemvo · Star ↗","claudeDescription":"114 个技能与 4 个专业子代理，原生 Claude Code 协作。可选半自动或全自动，切换沿用同一份项目记忆。","claudeInstall":"安装到 Claude Code","codexDescription":"同样的 114 个技能，适配 Codex CLI。可选半自动或全自动，由常驻控制器衔接实验、结果与下一轮研究。","codexInstall":"安装到 Codex CLI","startTitle1":"下一次发现，","startTitle2":"从你的终端开始。","startDescription":"装好 Lemvo，在项目目录打开 CLI，告诉它你想研究什么。","startMeta":"源码公开 · 本地工作流 · 自有计算资源","installLabel":"安装研究技能","copy":"复制","installNote":"先装好并登录对应 CLI。在 Linux / WSL2 中运行以上命令，已有配置会备份。","mcpSetup":"配置 ArXiv MCP 全文检索","mcpNote":"先安装 uv，再在刚克隆的仓库目录执行。Codex 需先启动一次生成配置。","mcpCheck":"重启 CLI 并检查 arxiv 工具已加载。自定义安装路径需相应调整。","firstPromptLabel":"打开 CLI，说出你的研究方向","firstPrompt":"我想研究，为什么我的手写数字模型一遇到没见过的人的笔迹，准确率就会下降。","firstPromptNote":"Lemvo 自动调用 Research Orchestrator，梳理目标、建立 research-state.yaml，再协调双循环：内循环构建与验证方法，外循环综合结果、修订下一步。","continuationSetup":"选择模式：半自动，或全自动","continuationNote":"启动时选一次，途中随时切换。半自动在阶段交接点等你确认；全自动由常驻控制器跨轮次推进，切换保留成果与在跑实验。","continuationSource":"查看启动与切换方法 ↗","usageManualLink":"详细指令与 Skill 手册 ↗","evidenceTitle":"来源与演示说明","evidenceNote":"源码快照更新于 2026 年 12 月 6 日。公开版 Claude Code 与 Codex CLI 各含相同的 114 个科研技能。页面中的工作流动画为教学示例。","autonomyNote":"自主推进使用你配置的 CLI、计算资源与预算。技能名单相同，执行与续接机制按引擎适配；长程驱动按需配置，已有启动器不会自动替换。","footerLine":"给研究以自主，给发现以依据。","footerThanks":"感谢开源仓库：","searchPlaceholder":"搜索技能，例如 deepspeed"};
-const $=id=>document.getElementById(id);let language='en',direction='deepen',engine='all',install='claude',expanded=false;
-try{const savedLanguage=localStorage.getItem('research-language');if(['en','zh'].includes(savedLanguage))language=savedLanguage}catch{}
-const urlLanguage=new URLSearchParams(location.search).get('lang');if(['en','zh'].includes(urlLanguage))language=urlLanguage;
-const t=key=>(language==='en'?english:chinese)[key]??chinese[key]??key;
-const directions={deepen:['深挖机制：把已经出现的信号，变成更具体、可验证的子假设。','Go deeper: turn an observed signal into a more specific, testable hypothesis.'],broaden:['拓宽问题：从已有结果出发，检验新的设置、任务或适用边界。','Broaden the question: test new settings, tasks, or boundaries suggested by the results.'],pivot:['重新定向：当有效证据反驳了核心主张，带着已学到的事实调整路线。','Change direction when valid evidence refutes a core claim, carrying the findings into a revised route.'],conclude:['综合与交付：整理代码、结果和已知发现；贡献形成完整论证时进入论文写作。','Synthesize and deliver code, results, and findings; develop a paper when the contribution supports a coherent argument.']};
-function setDirection(){document.querySelectorAll('[data-direction]').forEach(b=>{const active=b.dataset.direction===direction;b.setAttribute('aria-selected',String(active));b.tabIndex=active?0:-1});$('direction-panel').textContent=directions[direction][language==='en'?1:0];$('direction-panel').setAttribute('aria-labelledby','direction-'+direction)}
-function commands(){return `git clone https://github.com/Yichen-ZJU/lemvo.git\ncd lemvo/${install}\nbash ${install==='claude'?'install.sh':'setup.sh install'}`}
-function setContinuation(){
- $('continuation-instruction').textContent=language==='zh'
-  ? '跨会话无人值守：在项目完成初始化后，启动 lemvo-run.sh。控制器等待后台实验完成，再唤醒引擎分析结果；无需定时人工发送 continue。'
-  : 'For unattended work across turns, start lemvo-run.sh after project setup. It waits for background experiments, then wakes the engine to analyze results—no periodic human continue messages.';
- $('continuation-source').href=`https://github.com/Yichen-ZJU/lemvo/blob/main/${install}/README.md#run-modes`;
-}
-function setInstall(){document.querySelectorAll('[data-install]').forEach(b=>{const active=b.dataset.install===install;b.setAttribute('aria-selected',String(active));b.tabIndex=active?0:-1});$('install-panel').setAttribute('aria-labelledby','install-'+install);$('install-code').textContent=commands();$('mcp-code').textContent=install==='claude'?'uv tool install arxiv-mcp-server\nclaude mcp add --scope user arxiv -- "$HOME/.local/bin/arxiv-mcp-server"':'uv tool install arxiv-mcp-server\nbash scripts/register-arxiv-mcp.sh';setContinuation()}
-function renderSkills(){
- const query=$('skill-search').value.trim().toLowerCase();const groups=window.RESEARCH_DATA.groups.map(g=>({...g,skills:g.skills.filter(s=>(engine==='all'||s[engine])&&(s.name.includes(query)||g.zh.includes(query)||g.en.toLowerCase().includes(query)))})).filter(g=>g.skills.length);const visible=(expanded||query)?groups:groups.slice(0,6);const total=groups.reduce((n,g)=>n+g.skills.length,0),shown=visible.reduce((n,g)=>n+g.skills.length,0);
- $('skills-count').textContent=language==='zh'?`${total} 个匹配技能 · 当前显示 ${shown} 个`:`${total} matching skills · ${shown} shown`;const fragment=document.createDocumentFragment();
- for(const g of visible){const article=document.createElement('article');article.className='skill-category';const header=document.createElement('div');header.className='category-header';const icon=document.createElement('i');icon.className='category-icon';icon.textContent=g.icon;icon.setAttribute('aria-hidden','true');const h=document.createElement('h3');h.textContent=g[language];const count=document.createElement('span');count.textContent=String(g.skills.length).padStart(2,'0');header.append(icon,h,count);const tags=document.createElement('div');tags.className='skill-tags';for(const s of g.skills){const a=document.createElement('a'),e=engine==='claude'?'claude':'codex';a.className='skill-tag';a.href=`https://github.com/Yichen-ZJU/lemvo/blob/${window.RESEARCH_DATA.commits[e]}/${e}/skills/${s.name}/SKILL.md`;a.textContent=s.name;a.target='_blank';a.rel='noopener noreferrer';a.title=(s.claude?'Claude Code + Codex CLI':'Codex CLI')+' · SKILL.md';tags.append(a)}article.append(header,tags);fragment.append(article)}
- if(!total){const p=document.createElement('p');p.className='empty-skills';p.textContent=language==='zh'?'没有匹配的技能，试试其他关键词。':'No matching skills. Try another keyword.';fragment.append(p)}$('skill-grid').replaceChildren(fragment);$('show-skills').hidden=groups.length<=6||Boolean(query);$('show-skills').setAttribute('aria-expanded',String(expanded));$('show-skills').textContent=expanded?(language==='zh'?'收起技能库 ↑':'Show fewer skills ↑'):(language==='zh'?`展开全部 ${groups.length} 组技能 ↓`:`Explore all ${groups.length} topic groups ↓`)
-}
-function setLanguage(){document.documentElement.lang=language==='zh'?'zh-CN':'en';document.title=language==='zh'?'Lemvo · 会思考，会行动的科研 Agent':'Lemvo — A research agent that thinks and acts';document.querySelectorAll('[data-i18n]').forEach(el=>el.textContent=t(el.dataset.i18n));document.querySelectorAll('[data-i18n-placeholder]').forEach(el=>el.placeholder=t(el.dataset.i18nPlaceholder));$('language').textContent=language==='zh'?'EN ↗':'中文 ↗';$('language').setAttribute('aria-label',language==='zh'?'Switch to English':'切换到中文');$('skill-search').setAttribute('aria-label',language==='zh'?'搜索技能':'Search skills');document.querySelector('meta[name="description"]').content=t('heroDescription');document.querySelector('meta[property="og:title"]').content=document.title;document.querySelector('meta[property="og:description"]').content=t('heroDescription');document.querySelector('meta[name="twitter:title"]').content=document.title;document.querySelector('meta[name="twitter:description"]').content=t('heroDescription');if($('usage-manual-link'))$('usage-manual-link').href=language==='zh'?'https://github.com/Yichen-ZJU/lemvo/blob/main/docs/USAGE.zh-CN.md':'https://github.com/Yichen-ZJU/lemvo/blob/main/docs/USAGE.md';setDirection();setInstall();renderSkills();document.dispatchEvent(new CustomEvent('research-language-change',{detail:{language}}))}
-$('language').addEventListener('click',()=>{language=language==='zh'?'en':'zh';try{localStorage.setItem('research-language',language)}catch{}const languageUrl=new URL(location.href);languageUrl.searchParams.set('lang',language);history.replaceState(null,'',languageUrl);setLanguage()});
-document.querySelectorAll('[data-direction]').forEach(b=>b.addEventListener('click',()=>{direction=b.dataset.direction;setDirection()}));document.querySelectorAll('[data-install]').forEach(b=>b.addEventListener('click',()=>{install=b.dataset.install;setInstall()}));document.querySelectorAll('[data-engine]').forEach(b=>b.addEventListener('click',()=>{engine=b.dataset.engine;document.querySelectorAll('[data-engine]').forEach(a=>a.setAttribute('aria-pressed',String(a===b)));renderSkills()}));
-for(const selector of ['[data-direction]','[data-install]']){const buttons=[...document.querySelectorAll(selector)];buttons.forEach((b,i)=>b.addEventListener('keydown',event=>{let next;if(event.key==='ArrowRight')next=(i+1)%buttons.length;if(event.key==='ArrowLeft')next=(i+buttons.length-1)%buttons.length;if(event.key==='Home')next=0;if(event.key==='End')next=buttons.length-1;if(next!==undefined){event.preventDefault();buttons[next].click();buttons[next].focus()}}))}
-$('skill-search').addEventListener('input',renderSkills);$('show-skills').addEventListener('click',()=>{expanded=!expanded;renderSkills();if(!expanded)$('skills').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})});document.addEventListener('keydown',event=>{if(event.key==='/'&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)&&!document.activeElement.isContentEditable){event.preventDefault();$('skill-search').focus()}});
-let toastTimer;function toast(message){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').classList.add('visible');toastTimer=setTimeout(()=>$('toast').classList.remove('visible'),2600)}
-$('copy-install').addEventListener('click',async()=>{let copied=false;try{await navigator.clipboard.writeText(commands());copied=true}catch{const field=document.createElement('textarea');field.value=commands();field.style.position='fixed';field.style.opacity='0';document.body.append(field);field.select();try{copied=document.execCommand('copy')}catch{}field.remove();$('copy-install').focus()}toast(copied?(language==='zh'?'安装命令已复制':'Install commands copied'):(language==='zh'?'请选中命令后手动复制':'Please select and copy the commands manually'))});
-let timers=[];function replay(){timers.forEach(clearTimeout);timers=[];const lines=[...document.querySelectorAll('[data-stage]')];if(matchMedia('(prefers-reduced-motion: reduce)').matches){lines.forEach(line=>line.classList.add('active'));return}lines.forEach(line=>line.classList.remove('active'));lines.forEach((line,i)=>timers.push(setTimeout(()=>line.classList.add('active'),300+i*750)))}$('replay').addEventListener('click',replay);setLanguage();replay();
+const ico=(name,w=18)=>`<svg width="${w}" height="${w}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
+const ext=(url,text,cl='text-link')=>`<a class="${cl}" href="${url}" target="_blank" rel="noopener noreferrer">${text} ${ico('out',15)}</a>`;
+const brand=`<a href="#main" class="brand"><img src="assets/logo.png" width="40" height="40" alt="">Lemvo<span>.</span></a>`;
+const kicker=(num,txt)=>`<div class="section-label"><span>${num} /</span> ${txt}</div>`;
+const ids=['workflow','walkthrough','skills','start'];
+const paths=['research-orchestrator/templates/lemvo-lens.py','research-orchestrator/templates/lemvo-peers.py','autoresearch/SKILL.md','research-orchestrator/SKILL.md','paper-production/SKILL.md'];
+const subids=['prepare','peers','optimize','reflect','write'];
+const engineSwitch=(name)=>`<div class="switch" role="group" aria-label="${t.change}">${['claude','codex'].map((v,i)=>`<button id="${name}-${v}" data-engine="${v}" aria-pressed="${!i}">${i?'Codex CLI':'Claude Code'}</button>`).join('')}</div>`;
+const codeblock=id=>`<div class="codeblock"><div class="codebar"><span>${ico('terminal',16)} Bash</span><button data-copy="${id}">${ico('copy',15)} ${t.copy}</button></div><pre><code id="${id}"></code></pre></div>`;
+const license=[['autoresearch','karpathy/autoresearch'],['Feynman','Companion-Inc/feynman'],['AI Research Skills','Orchestra-Research/AI-Research-SKILLs'],['InsightPro','Einsia/InsightPro'],['P-Accept','mikutyan4/P-Accept']];
+q('#app').innerHTML=`
+<a class="skip" href="#main">${t.skip}</a>
+<header id="header"><div class="wrap head">
+${brand}
+<nav id="nav">${ids.map((id,i)=>`<a href="#${id}">${t.nav[i]}</a>`).join('')}</nav>
+<div class="actions">
+  <details class="languages"><summary aria-label="${t.lang}">${ico('globe',18)}<span>${languages[lang]}</span>${ico('chevron',14)}</summary><div>${Object.entries(languages).map(([k,v])=>`<a href="?lang=${k}" data-lang="${k}" lang="${k}" ${lang===k?'aria-current="true"':''}>${v}${lang===k?ico('check',14):''}</a>`).join('')}</div></details>
+  ${ext(repo,ico('github',18)+' GitHub','btn dark gh')}
+  <button id="menu" aria-label="${t.menu}" aria-controls="nav" aria-expanded="false">${ico('menu',22)}</button>
+</div>
+</div></header>
+<main id="main">
+<section class="hero wrap">
+ <div class="intro">
+   <div class="eyebrow"><a href="${base}CHANGELOG.md" target="_blank" rel="noopener"><i></i>v3.6.0</a><b></b>${t.eyebrow}</div>
+   <h1>${t.line1}<br><em>${t.line2}</em></h1>
+   <p>${t.sub}</p>
+   <div class="ctas"><a class="btn primary" href="#start">${t.start} ${ico('arrow',20)}</a><a class="btn ghost" href="#walkthrough" id="replay">${ico('play',16)} ${t.watch}</a></div>
+ </div>
+ <figure class="plate">
+   <div class="dot-grid"></div>
+   <svg viewBox="0 0 1000 700" aria-hidden="true" class="axis">
+    <path d="M38 350H960M500 38V662" stroke-dasharray="3 6"/><circle cx="500" cy="350" r="302" stroke-dasharray="3 7"/>
+    <path d="M48 50h20m-10-10v20m883 0V40m-10 10h20M48 650h20m-10-10v20m883 0v-20m-10 10h20M488 350h24m-12-12v24" stroke-width="1.7"/>
+   </svg>
+   <img class="form" src="assets/loops.webp" width="1620" height="1134" alt="${t.figalt}" fetchpriority="high">
+   <svg viewBox="0 0 1000 700" class="orbits" aria-hidden="true">
+    <path d="M157 104h90l55 92M850 578h-93l-62-95" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <g fill="#f8f7f2" stroke-width="3"><circle cx="302" cy="196" r="6" stroke="#cd411c"/><circle cx="695" cy="483" r="6" stroke="#0e5852"/></g>
+    <g id="orbit-mark" fill="#173c38"><circle r="14" fill="none" stroke="currentColor"/><circle r="7" stroke="#fff" stroke-width="2.5"/></g>
+   </svg>
+   <figcaption><a href="#optimize"><b>01</b> ${t.figure[0]}</a><a href="#reflect"><b>02</b> ${t.figure[1]}</a></figcaption>
+   <button id="motion" aria-label="${t.motion[0]}">${ico('pause',14)}</button>
+ </figure>
+</section>
+<div class="stats wrap">${t.bar.map((x,i)=>`<a href="#${['skills','start','continuity','continuity'][i]}"><strong>${['114','2','2','1'][i]}</strong> ${x}</a>`).join('')}</div>
+<section class="wrap section split flow" id="workflow">
+ <div><span id="capabilities"></span>${kicker('01',t.process)}<h2>${t.processTitle}</h2><p class="body">${t.processDesc}</p>
+ <div class="engraving" aria-hidden="true"></div></div>
+ <div class="phases">${t.steps.map(([head,tool,txt,note],i)=>`<details id="${subids[i]}" ${i===0?'open':''}>
+ <summary><small>0${i+1}</small><div><b>${head}</b><span>${tool}</span></div><i></i></summary>
+ <div class="phase-text"><p>${txt}</p><p>${note}</p>${ext(base+'codex/skills/'+paths[i],t.viewSkill)}</div>
+ </details>`).join('')}</div>
+</section>
+<section id="walkthrough" class="study"><div class="section wrap">
+ <div class="studyhead"><div>${kicker('02',t.study)}<h2>${t.studyTitle}</h2></div><p class="body">${t.studyDesc}</p></div>
+ <div class="lab" id="demo-player">
+ <div class="sequence" role="group" aria-label="${t.replayTag}">${t.studySteps.map((x,i)=>`<button data-phase="${i}"><span>0${i+1}</span> ${x[0]}</button>`).join('')}</div>
+ <div class="record">
+  <div class="record-copy"><div id="study-step" aria-live="polite"></div>
+   <div class="controls"><button class="btn" id="demo-toggle" aria-label="${t.watch}">${ico('play',17)}</button><button id="demo-next"></button></div></div>
+  <div id="study-chart" aria-label="${t.studyChart}"></div>
+ </div>
+ </div>
+ <div class="studyfoot"><span>UCI · Optical Recognition of Handwritten Digits</span><div>${ext(tree+'demonstration/example/',t.run)} ${ext(tree+'demonstration/',t.demo)}</div></div>
+</div></section>
+<section id="continuity" class="section wrap split continuity">
+<div>${kicker('03',t.mode)}<h2>${t.modeTitle}</h2><p class="body">${t.modeText}</p><div class="links">${ext(tree+'console/',t.console)} ${ext(tree+'desktop/',t.windows)}</div></div>
+<div class="modes">${t.modes.map((x,i)=>`<div class="mode"><span class="modeFigure"></span><div><div class="mode-title"><h3>${x[0]}</h3><code>${i?'unattended':'guided'}</code></div><p>${x[1]}</p></div></div>`).join('')}</div>
+</section>
+<section id="skills" class="wrap section library">${kicker('04',t.library)}
+ <div class="libtop"><div><h2>${t.skillsTitle}</h2><p class="body">${t.skillsDesc}</p></div>${engineSwitch('library')}</div>
+ <div class="filter"><label>${ico('search',21)}<input id="skill-search" type="search" aria-label="${t.search}" placeholder="${t.search}" autocomplete="off"></label>
+ <label class="select"><select id="topic" aria-label="${t.all}"><option value="">${t.all}</option>${D.groups.map(g=>`<option value="${g.id}">${g[lang]} (${g.skills.length})</option>`).join('')}</select>${ico('chevron',17)}</label></div>
+ <div class="numbers"><span id="skills-count" role="status"></span><a href="demo/release-snapshot.json" target="_blank">${t.source} ${ico('out',13)}</a></div>
+ <div id="skill-grid"></div><button class="btn ghost" id="show-skills"></button>
+</section>
+<section class="setup" id="start"><div class="wrap section split"><div id="engines">${kicker('05',t.setup)}
+ <h2>${t.setupTitle}</h2><p class="body">${t.setupText}</p>${ext(manual+'#quickstart',t.guide)}
+ </div><div class="install">
+ ${engineSwitch('install')}${codeblock('install-code')}
+ <p>${t.say}</p><blockquote>${t.prompt}</blockquote>
+ <details id="continuation-details"><summary>${t.long}<i></i></summary><p>${t.longText}</p>${codeblock('resident-code')}${ext(manual+'#run-modes',t.explain)}</details>
+ <details id="mcp-details"><summary>${t.optional}<i></i></summary><p>${t.optionalText}</p>${ext(manual+'#research-tools',t.explain)}</details>
+ </div></div>
+</section></main>
+<footer id="footer"><div class="wrap"><div class="end">${brand}<a class="top" href="#main">${t.top} ${ico('up',15)}</a></div>
+ <div class="credit" id="evidence"><div id="acknowledgements"><small>${t.sourcelabel}</small> ${license.map(x=>ext('https://github.com/'+x[1],x[0],'source')).join(' ')}</div>
+ ${ext('https://github.com/Yichen-ZJU','Yichen-ZJU')}</div></div></footer>`;
 
-document.querySelectorAll('[data-choose-install]').forEach(link=>link.addEventListener('click',()=>{install=link.dataset.chooseInstall;setInstall()}));
+// Accessible navigation. Language links keep the current section.
+const menu=q('#menu'), nav=q('#nav'), languagesMenu=q('.languages');
+function openMenu(open){
+ menu.setAttribute('aria-expanded',String(open)); nav.classList.toggle('visible',open);
+ menu.innerHTML=ico(open?'close':'menu',22);
+}
+menu.onclick=()=>{languagesMenu.open=false;openMenu(menu.getAttribute('aria-expanded')==='false')};
+languagesMenu.ontoggle=()=>{if(languagesMenu.open)openMenu(false)};
+document.addEventListener('click',ev=>{
+ if(!languagesMenu.contains(ev.target))languagesMenu.open=false;
+ if(!ev.composedPath().includes(menu)&&nav.classList.contains('visible'))openMenu(false)
+});
+document.addEventListener('keydown',ev=>{
+ if(ev.key==='Escape'){
+   if(languagesMenu.open)q('.languages summary').focus();
+   if(nav.classList.contains('visible'))menu.focus();
+   languagesMenu.open=false;openMenu(false);
+ }
+});
+function updateLinks(){
+ all('[data-lang]').forEach(a=>{a.href='?lang='+a.dataset.lang+location.hash});
+}
+const phases=all('.phases details');
+function followAnchor(){
+ updateLinks();
+ const id=location.hash.slice(1), replacement = new Map([['research-tools','prepare'],['example','walkthrough'],['writing','write'],['run-modes','continuity'],['install','start'],['direction-panel','reflect'],['writing-title','write'],['narrative-lenses-title','write'],['continuity-title','continuity']]).get(id);
+ const target=document.getElementById(replacement||id);
+ if (target&&replacement)target.scrollIntoView();
+ if(target?.tagName==='DETAILS') target.open=true;
+ if(target&&target.closest('.phases')){phases.forEach(x=>x.open=x===target);requestAnimationFrame(()=>target.scrollIntoView({block:'center'}))}
+}
+window.addEventListener('hashchange',followAnchor);
+all('.plate a').forEach(a=>a.onclick=()=>{if(a.hash===location.hash)followAnchor()});
+function linePlate(i){
+ let svg='';
+ for(let j=0;j<42;j++){
+  let d='';
+  for(let k=0;k<=120;k++){
+   const u=k/120,v=j/41,x=330*u+5, w=(u-.5)*7;
+   const y=60- ([
+     47*Math.cos(1.5*w-2.8*v)*Math.exp(-.32*w*w),
+     38*Math.sin(2*w+4*v)*Math.exp(-.08*w*w),
+     45*Math.sin(w*2.8+v*1.7)*Math.exp(-.12*(w-1)**2),
+     38*Math.sin(w-5*v+.6)*Math.cos(1.5*w),
+     (v-.5)*44*Math.sin(w*1.8+2)
+   ][i]+(v-.5)*18);
+   d+=(k?'L':'M')+x.toFixed(1)+' '+y.toFixed(1);
+  }
+  svg+=`<path d="${d}" stroke="${j<19?'#e25025':'#216961'}"/>`;
+ }
+ q('.engraving').innerHTML=`<svg viewBox="0 0 340 120" fill="none" stroke-width=".62">${svg}</svg>`;
+}
+linePlate(0);
+phases.forEach((d,i)=>d.ontoggle=()=>{
+ if(!d.open)return;
+ phases.forEach(s=>{if(s!==d)s.open=false});linePlate(i)
+});
+all('.modeFigure').forEach((node,j)=>{
+ let parts='';
+ for(let k=0;k<16;k++)parts+=`<ellipse cx="${j?37:22+2*k}" cy="37" rx="17" ry="30" transform="rotate(${j?11.25*k:39} 37 37)"/>`;
+ node.innerHTML=`<svg viewBox="-6 -6 86 86" stroke="currentColor" stroke-width="1.1" fill="none" aria-hidden="true">${parts}</svg>`;
+});
+let heroPlaying=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+let shown=true,frame,last,angle=1.2;
+const mark=q('#orbit-mark'), motion=q('#motion');
+function place(){
+ const [x,y]=window.loopPoint(angle);
+ mark.setAttribute('transform',`translate(${x},${y})`);
+}
+function orbit(now){
+ if(last)angle+=Math.min(now-last,50)*.00042;
+ last=now;place();frame=requestAnimationFrame(orbit);
+}
+function setMotion(){
+ cancelAnimationFrame(frame);last=0;
+ motion.innerHTML=ico(heroPlaying?'pause':'play',15);
+ motion.setAttribute('aria-label',t.motion[heroPlaying?0:1]);place();
+ if(heroPlaying&&shown&&!document.hidden)frame=requestAnimationFrame(orbit);
+}
+new IntersectionObserver(([entry])=>{shown=entry.isIntersecting;setMotion()}).observe(q('.plate'));
+document.addEventListener('visibilitychange',setMotion);
+motion.onclick=()=>{heroPlaying=!heroPlaying;setMotion()};
+setMotion();
+
+// Render saved development and held-out measurements. The grid is illustrative.
+function digit(blur){
+ const a=['00149000','006fe000','02fbc000','09d7a000','7ffffec0','045bf400','000ac000','0008e000'].join('').split('').map(x=>parseInt(x,16));
+ let html='';
+ a.forEach((v,i)=>{
+  if(blur){
+   let sum=0,total=0;
+   for(let y=-2;y<=2;y++)for(let x=-2;x<=2;x++){
+    const weight=Math.exp(-(x*x+y*y)/1.28), clamp=k=>Math.max(0,Math.min(7,k));
+    sum+=weight*a[8*clamp((i>>3)+y)+clamp((i%8)+x)];total+=weight;
+   }
+   v=sum/total;
+  }
+  html+=`<i style="opacity:${(.05+v/16).toFixed(3)}"></i>`;
+ });
+ return `<div><div class="digit" aria-hidden="true">${html}</div>${blur?t.blur:t.clean}</div>`;
+}
+let step=0,sigma='avg',timer,playing=false;
+const graph=q('#study-chart'),playBtn=q('#demo-toggle'),nextBtn=q('#demo-next');
+function chart(){
+ if(!step){graph.innerHTML=`<span class="chartlabel">${t.sample} · 8 × 8</span><div class="digits">${digit(false)} ${ico('arrow',26)} ${digit(true)}</div>`;return}
+ const key=['','inner',sigma,'final'][step], [a,b]=D.demo[key], labels=[[],[t.baseline,t.single],[t.single,t.multi],[t.baseline,t.multi]][step];
+ const cuts=['0.5','0.8','1.1','avg'];
+ graph.innerHTML=`<span class="chartlabel">${step===3?t.test:t.dev} · ${t.acc} · n = ${step===3?'1,797':'765'}</span>
+ ${step===2?`<div class="sigmas" role="group" aria-label="σ">${cuts.map(s=>`<button data-sigma="${s}" aria-pressed="${s===sigma}">${s==='avg'?t.avg:'σ '+s}</button>`).join('')}</div>`:'<div class="sigma">σ = 0.8</div>'}
+ <div class="bars">${[a,b].map(([n],i)=>`<div><div class="pair"><span>${labels[i]}</span><strong>${n.toFixed(2)}%</strong></div><div class="track"><i style="width:${n}%"></i></div></div>`).join('')}</div>`;
+ all('[data-sigma]').forEach(b=>b.onclick=()=>{stop();sigma=b.dataset.sigma;chart();q('[data-sigma="'+sigma+'"]').focus({preventScroll:true})});
+}
+function stop(){
+ clearTimeout(timer); playing=false;playBtn.innerHTML=ico('play',16);playBtn.setAttribute('aria-label',t.watch);
+}
+function advance(k){
+ step=k;
+ const [name,h,p]=t.studySteps[k];
+ all('[data-phase]').forEach((b,i)=>b.setAttribute('aria-pressed',i===step));
+ q('#study-step').innerHTML=`<small>${t.replayTag} · 0${step+1} / 04</small><h3>${h}</h3><p>${p}</p>`;
+ nextBtn.innerHTML=step===3?t.restart+ico('restart',18):t.next+ico('arrow',18);
+ chart();
+ if(step===3)stop();
+}
+function autoplay(){
+ clearTimeout(timer);
+ playing=true;playBtn.innerHTML=ico('pause',16);playBtn.setAttribute('aria-label',t.motion[0]);
+ const tick=()=>{advance(step+1);if(playing)timer=setTimeout(tick,7600)};
+ timer=setTimeout(tick,7600);
+}
+advance(0);
+playBtn.onclick=()=>{if(playing)stop();else{if(step===3)advance(0);autoplay()}};
+q('#replay').onclick=()=>{stop();advance(0);autoplay()};
+nextBtn.onclick=()=>{stop();advance((step+1)%4)};
+all('[data-phase]').forEach(b=>b.onclick=()=>{stop();advance(+b.dataset.phase)});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
+
+// The two engine selectors share one preference. Each skill links to its own tree.
+let engine='claude',expanded=false;
+const grid=q('#skill-grid'),search=q('#skill-search'),topic=q('#topic'),more=q('#show-skills');
+const extraNames={'research-orchestrator':'Lemvo Lens Lemvo Peers 文献检索 同行参照 论文检索 文献検索 연구 검색', 'paper-production':'Lemvo Peers 同行评审','autoresearch':'自动实验 内循环','experiment-forge':'实验包','paper-narrative':'论文写作'};
+const list=D.groups.flatMap(g=>g.skills.map(s=>({name:s.name,label:g[lang],group:g.id,index:[s.name,g.en,g[lang],extraNames[s.name]||""].join(' ').toLowerCase().replaceAll('-',' ')})));
+function filter(){
+ const query=search.value.toLowerCase().trim().replaceAll('-',' ').split(/\s+/);
+ const items=list.filter(s=>(!topic.value||s.group===topic.value)&&query.every(word=>s.index.includes(word)));
+ const limit=expanded?items.length:9;
+ grid.innerHTML=items.length?items.slice(0,limit).map(s=>`<a href="${base}${engine}/skills/${s.name}/SKILL.md" target="_blank" rel="noopener"><span>${s.label}</span><strong>${s.name}</strong>${ico('out',16)}</a>`).join(''):`<p class="empty">${t.none}</p>`;
+ q('#skills-count').textContent=items.length+' / '+D.sharedCount+' '+t.match;
+ more.hidden=items.length<=9;more.innerHTML=expanded?t.less+ico('up',16):t.show+' ('+items.length+') '+ico('chevron',16);
+}
+function choose(cli){
+ engine=cli;all('[data-engine]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.engine===engine));
+ q('#install-code').textContent=`git clone ${repo}.git\ncd lemvo/${cli}\nbash ${cli==='claude'?'install.sh':'setup.sh install'}`;
+ q('#resident-code').textContent=`RUN="$HOME/.${cli}/skills/research-orchestrator/templates/lemvo-run.sh"\nbash "$RUN" supervise "$PWD" --engine ${cli} --mode unattended`;
+ filter();
+}
+all('[data-engine]').forEach(b=>b.onclick=()=>choose(b.dataset.engine));
+more.onclick=()=>{expanded=!expanded;filter();if(!expanded)q('#skills').scrollIntoView()};
+search.oninput=topic.onchange=()=>{expanded=false;filter()};
+choose('claude');
+all('button[data-copy]').forEach(button=>button.onclick=async()=>{
+ const code=document.getElementById(button.dataset.copy);
+ let ok=false;
+ try{await navigator.clipboard.writeText(code.textContent);ok=true}catch{
+   const range=document.createRange();range.selectNodeContents(code);const sel=getSelection();sel.removeAllRanges();sel.addRange(range);
+   try{ok=document.execCommand('copy')}catch{}
+   if(ok)sel.removeAllRanges();
+ }
+ button.innerHTML=ok?ico('check',15)+t.copied:t.copyFail;
+ clearTimeout(button.restore);
+ button.restore=setTimeout(()=>button.innerHTML=ico('copy',15)+' '+t.copy,2000);
+});
+followAnchor();
+html.classList.remove('loading');
+})();
