@@ -6858,9 +6858,9 @@ def main(argv=None):
     p.add_argument('--reason', default='')
     p.add_argument('--lesson', action='append', default=[])
     p.add_argument('--reopen-when', default='')
-    p.add_argument('--insightpro-checked', action='store_true')
+    p.add_argument('--lens-checked', '--insightpro-checked', dest='insightpro_checked', action='store_true')
     p.add_argument('--frontier-revision', default=None, help='Ignore outdated automatic proposals after a direction edit')
-    p.add_argument('--insightpro-status', choices=('checked_hits', 'checked_empty', 'unavailable', 'not_checked'), default=None)
+    p.add_argument('--lens-status', '--insightpro-status', dest='insightpro_status', choices=('checked_hits', 'checked_empty', 'unavailable', 'not_checked'), default=None)
 
     p = sub.add_parser('direction-list')
     p.add_argument('--root', default='.')

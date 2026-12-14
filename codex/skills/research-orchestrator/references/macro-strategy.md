@@ -4,13 +4,13 @@
 
 ## 新课题怎样起步
 
-已有明确任务时，按目标复现、做对照、改善方法或续跑。对开放问题，用公开英文学术检索词联合查询最新论文、InsightPro 机制卡片与（配置了本地目录时的）往年顶会已录用同行（`peer-catalog.py`），尽早寻找有用的差异，包括最接近方案的适用前提、还缺的信息、反例和可以移植的机制。阅读关键原文或摘要，绝不凭标题脑补同行方法，区分原文观察与自己的猜想。相似研究提供直接对照。仅在相关工作已覆盖具体主张时收窄主张或改变机制。原始观察也可以直接产生可检验的想法。
+已有明确任务时，按目标复现、做对照、改善方法或续跑。对开放问题，用公开英文学术检索词联合查询最新论文、Lemvo Lens 机制卡片与（配置了本地目录时的）往年顶会已录用同行（Lemvo Peers，`lemvo-peers.py`），尽早寻找有用的差异，包括最接近方案的适用前提、还缺的信息、反例和可以移植的机制。阅读关键原文或摘要，绝不凭标题脑补同行方法，区分原文观察与自己的猜想。相似研究提供直接对照。仅在相关工作已覆盖具体主张时收窄主张或改变机制。原始观察也可以直接产生可检验的想法。
 
 从项目目录调用模板中的工具。`T` 指向当前安装的 `research-orchestrator/templates` 目录。
 
 ```bash
-python3 "$T/insightpro-client.py" scout "public english bottleneck or topic" --peers 5 --root . --save literature/scout.md
-python3 "$T/peer-catalog.py" search "public english terms" --venue NeurIPS --venue ICLR --limit 6 --enrich 2
+python3 "$T/lemvo-lens.py" scout "public english bottleneck or topic" --peers 5 --root . --save literature/scout.md
+python3 "$T/lemvo-peers.py" search "public english terms" --venue NeurIPS --venue ICLR --limit 6 --enrich 2
 python3 "$T/research-strategy.py" direction-add --root . --id A --status probing \
   --title "Test the missing signal" --public-query "public english academic terms" \
   --hypothesis "A matched intervention changes the error pattern"
@@ -50,6 +50,12 @@ python3 "$T/research-strategy.py" direction-pivot --root . --from A --to B \
 
 自动建议带有 `--frontier-revision` 时沿用该值，方向登记已变则基于最新记录重选。已登记的派发按激活期区分，旧作业迟到与撤回不会消耗重开方向的新尝试。缺少可关联身份的历史记录只能按已有信息恢复。显式换向不会终止在跑的训练。
 
-默认 `macro_review_mode` 与 `idea_checkpoint_mode` 为 `advisory`，`pi_arbiter_mode` 为 `off`，锦标赛关闭。保留旧项目显式启用的严格设置。事件监督器针对未解决问题、反复阻塞和明显停滞提供一次行动建议，结合实际证据决定继续、改变做法或补缺口。单次推理不授予资源权限。真正的授权缺口交由用户决定。等待训练、资源或答复时交给运行器。完整成稿且用户需要投稿定位时，可在 `paper-production` / `pre-submission-reviewer` 旁按需调用独立 `P-Accept` 环境做匿名同行盲审，将其具体证据缺口作为修改参考，绝不把录用概率设为自动淘汰、换向或停机门槛。
+默认 `macro_review_mode` 与 `idea_checkpoint_mode` 为 `advisory`，`pi_arbiter_mode` 为 `off`，锦标赛关闭。保留旧项目显式启用的严格设置。事件监督器针对未解决问题、反复阻塞和明显停滞提供一次行动建议，结合实际证据决定继续、改变做法或补缺口。单次推理不授予资源权限。真正的授权缺口交由用户决定。等待训练、资源或答复时交给运行器。完整成稿且用户需要投稿定位时，可在 `paper-production` / `pre-submission-reviewer` 旁按需调用Lemvo Peers 做授权后的外部同行比较，将其具体证据缺口作为修改参考，绝不把录用概率设为自动淘汰、换向或停机门槛。
 
 详见[工作单元](work-units.md)和[运行恢复](runtime-recovery.md)。
+
+## 文献与同行工具来源
+
+- **Lemvo Lens** 将论文查询与 [InsightPro](https://github.com/Einsia/InsightPro) 提供的机制卡片整合到研究工作单中。网络查询只用可公开的词。离线时继续使用已有材料。
+- **Lemvo Peers** 在本地检索 [P-Accept](https://github.com/mikutyan4/P-Accept) 格式的已录用论文目录。默认搜索无需联网。`--enrich` 会向论文检索服务查询公开题名或编号。仅在用户授权外部处理稿件后，`lemvo-peers.py evaluate` 可调用另行安装的 `p-accept`，参数和退出码沿用外部程序。自动预取不会提交稿件。
+- 旧版 `insightpro-client.py` 与 `peer-catalog.py` 命令继续可用。旧项目的配置、证据账本和方向记录无需迁移。

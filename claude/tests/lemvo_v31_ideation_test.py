@@ -432,7 +432,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
         self.assertIn('HARD_PIVOT_IDEATION_CHECKPOINT', prompt1)
         self.assertIn('DISTILLED EMPIRICAL & ANOMALY CARDS', prompt1)
         self.assertIn('DUAL-EXPLORER (G02 vs G03/G05 T3)', prompt1)
-        self.assertIn('insightpro-client.py', prompt1)
+        self.assertIn('lemvo-lens.py', prompt1)
         self.assertIn('idea-gate.py verify', prompt1)
         self.assertNotIn('HISTORICAL_TUNING_ANCHOR_MARKER', prompt1)
         self.assertTrue((self.root / '.lemvo-cards.jsonl').is_file())
@@ -801,7 +801,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
             self.assertEqual(plan_par['ideation_mode'], 'hard_pivot')
             clean_pkt = work.load(td_par / 'ideation-clean-packet.json')
             self.assertEqual(clean_pkt['prefetched_literature']['paper_cards'][0]['paper_id'], '9001')
-            self.assertIn('PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS', (td_par / 'out.md').read_text(encoding='utf-8'))
+            self.assertIn('PREFETCHED LITERATURE & LEMVO LENS PAPER CARDS', (td_par / 'out.md').read_text(encoding='utf-8'))
         finally:
             srv.shutdown()
             srv.server_close()

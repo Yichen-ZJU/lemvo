@@ -1059,7 +1059,7 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
         timeout_sec = max(15, int(os.environ.get('LEMVO_IDEATION_TIMEOUT_SEC') or 120))
         prompt_a = (
             'You are Isolated Explorer A (Mechanism Transfer & Literature Synthesis). You have ZERO tuning-log baggage.\n'
-            'Inspect `prefetched_literature` (real InsightPro paper cards with mechanism/works_when/fails_when/prior_attempts and local literature notes) BEFORE proposing routes.\n'
+            'Inspect `prefetched_literature` (Lemvo Lens paper cards with mechanism/works_when/fails_when/prior_attempts and local literature notes) BEFORE proposing routes.\n'
             'Propose 2 STRUCTURAL T2/T3 candidates (cross-domain OR justified strong same-domain neighbor refinement; NO blind LR/weight/prompt-wrapper sweeps) that target the root bottleneck and make a prediction distinguishable from prior attempts.\n'
             'Optionally include follow-up `insightpro_collide_queries` if gaps remain.\n'
             'Reply STRICT JSON ONLY:\n'
@@ -1397,7 +1397,7 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), expli
         return out
     ip_mod = _load_insightpro_module()
     if ip_mod is None or not hasattr(ip_mod, 'InsightProClient'):
-        out['errors'].append('InsightPro client unavailable')
+        out['errors'].append('Lemvo Lens client unavailable')
         return out
     if not external_queries:
         out['skipped_reason'] = qinfo.get('skipped_reason') or 'no_explicit_public_query'
@@ -1813,10 +1813,10 @@ def _select_ideation_mode(strategy, base_gate_eligible, has_pending_receipts, gr
 def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tournament, idea_rej, t1_locked, deferred_objective, prefetched_lit=None):
     """Build actionable de-anchored prompt block for v3.1 ideation / paper-matrix checkpoints."""
     base_dir = Path(__file__).resolve().parent
-    ip_tool = base_dir / 'insightpro-client.py'
+    ip_tool = base_dir / 'lemvo-lens.py'
     ps_tool = base_dir / 'paper-search.py'
     ig_tool = base_dir / 'idea-gate.py'
-    ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+    ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
     ps_cmd = 'python3 %s' % str(ps_tool) if ps_tool.is_file() else 'python3 paper-search.py'
     ig_cmd = 'python3 %s' % str(ig_tool) if ig_tool.is_file() else 'python3 idea-gate.py'
     dec_path = str(td / 'idea-decision.json')
@@ -1888,7 +1888,7 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
 
     if isinstance(prefetched_lit, dict) and (prefetched_lit.get('paper_cards') or prefetched_lit.get('entries') or prefetched_lit.get('peer_hits') or prefetched_lit.get('local_notes')):
         blocks.append(
-            'PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS + ACCEPTED PEERS (fetched BEFORE candidate ranking):\n'
+            'PREFETCHED LITERATURE & LEMVO LENS PAPER CARDS + LEMVO PEERS (fetched BEFORE candidate ranking):\n'
             + _literature_preview(prefetched_lit, (td / 'prefetched-literature.json').as_posix(), 3500)
         )
 
@@ -1904,7 +1904,7 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         )
 
     blocks.append(
-        'TWO-HOP INSIGHTPRO + LOCAL LITERATURE WORKFLOW:\n'
+        'TWO-HOP LEMVO LENS + LOCAL LITERATURE WORKFLOW:\n'
         '1. Note: citing a paper_id in evidence_refs requires opening the real paper card via `papers` / `paper`, not merely an entry.\n'
         '2. Cross-domain or targeted lookup: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<anomaly>" --exclude-domain "<same_domain>" --limit 10`\n'
         '3. Fetch real paper cards (records verified SHA-256 evidence in `.lemvo-evidence/ledger.jsonl`):\n'
@@ -4169,7 +4169,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 objective = 'HARD_PIVOT_SMOKE_CHURN_CHECKPOINT: break multi-family smoke-abortion loop; audit baseline on smoke screen, diagnose dev traces, and select T3 structural intervention'
             else:
                 origin = 'runtime-hard-pivot-checkpoint'
-                objective = 'HARD_PIVOT_IDEATION_CHECKPOINT: exit T1 sweep churn via cross-domain InsightPro collision and T2/T3 structural intervention (at least 1 T3)'
+                objective = 'HARD_PIVOT_IDEATION_CHECKPOINT: exit T1 sweep churn via cross-domain Lemvo Lens search and T2/T3 structural intervention (at least 1 T3)'
         else:
             origin = 'runtime-idea-checkpoint'
             objective = 'PROACTIVE_IDEATION_CHECKPOINT: distill anomaly/plateau evidence, retrieve cross-domain mechanisms, and select T2/T3 intervention'
@@ -4708,7 +4708,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if completed_exps_cnt and not has_directions and not active_job_running:
             parts.append('Resume from actual comparisons and remaining uncertainties. This older project has no direction register. '
                          'Recover the useful alternatives from notes or nearby work as needed, without repeating setup, inventing past assignments or delaying execution. '
-                         'If current alternatives no longer address the problem, use insightpro-client.py scout on the observed bottleneck '
+                         'If current alternatives no longer address the problem, use lemvo-lens.py scout on the observed bottleneck '
                          'and check the closest original papers. Use local evidence when retrieval is unavailable.')
     if kind_low in ('research', 'experiment', 'implementation', 'exploration', 'evaluation', 'analysis') or has_pending_receipts:
         parts.append('For comparisons log the actual resolved parameters inside the measurement process (effective_config), '
@@ -5111,10 +5111,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         parts.append(smod.render_ledger_text(strategy))
     if bootstrap_scout_suggested:
         base_dir = Path(__file__).resolve().parent
-        ip_tool = base_dir / 'insightpro-client.py'
+        ip_tool = base_dir / 'lemvo-lens.py'
         paper_tool = base_dir / 'paper-search.py'
         strat_tool = base_dir / 'research-strategy.py'
-        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
         existing_scouts = sorted(
@@ -5133,8 +5133,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             )
         else:
             parts.append(
-                'OPEN-EXPLORATION SCOUTING WORKFLOW (Paper x InsightPro x Accepted Peers -> Candidate Frontier -> Probe-First):\n'
-                '- For an open question, scout recent papers, InsightPro mechanism/pitfall cards, and accepted venue peers (when a local catalog is present) using clean public English academic terms. '
+                'OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers -> Candidate Frontier -> Probe-First):\n'
+                '- For an open question, scout recent papers, Lemvo Lens mechanism/pitfall cards, and accepted papers via Lemvo Peers (when a local catalog is present) using clean public English academic terms. '
                 'Use a supplied concrete approach directly, and continue with available sources if offline.\n'
                 '  1. Joint scout: `%s scout "<public english topic or bottleneck>" --papers 6 --collisions 6 --peers 5 --save literature/scout-initial.md`\n'
                 '  2. Read full method sections of key hits (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
@@ -5145,9 +5145,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             )
     if direction_pivot_suggested:
         base_dir = Path(__file__).resolve().parent
-        ip_tool = base_dir / 'insightpro-client.py'
+        ip_tool = base_dir / 'lemvo-lens.py'
         strat_tool = base_dir / 'research-strategy.py'
-        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
         strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
         df_doc = (strategy or {}).get('direction_frontier') or {}
         act_d = df_doc.get('active_direction') or {}
@@ -5190,7 +5190,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         ip_disabled = bool(isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('disabled')) or os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1'
         if has_ip_hits or has_peer_hits:
             piv_lines.append(
-                '- PREFETCHED INSIGHTPRO COLLISIONS & ACCEPTED PEERS (grounded in current bottleneck; read full records before citing):\n'
+                '- PREFETCHED LEMVO LENS COLLISIONS & LEMVO PEERS (grounded in current bottleneck; read full records before citing):\n'
                 + _literature_preview(pivot_prefetched_lit, (td / 'pivot-prefetched-literature.json').as_posix(), 2800)
             )
             if has_peer_hits:
@@ -5201,23 +5201,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if ip_errors:
                 piv_lines.append('Partial retrieval. Some channels were unavailable: ' + ', '.join(str(e)[:100] for e in ip_errors[:2]))
             if has_ip_hits:
-                ip_flag_hint = ' --insightpro-status checked_hits --insightpro-checked'
+                ip_flag_hint = ' --lens-status checked_hits --lens-checked'
             elif ip_errors:
-                ip_flag_hint = ' --insightpro-status unavailable'
+                ip_flag_hint = ' --lens-status unavailable'
             elif not ip_disabled and isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('searched'):
-                ip_flag_hint = ' --insightpro-status checked_empty --insightpro-checked'
+                ip_flag_hint = ' --lens-status checked_empty --lens-checked'
             else:
-                ip_flag_hint = ' --insightpro-status not_checked'
+                ip_flag_hint = ' --lens-status not_checked'
         elif ip_errors:
             err_msg = '; '.join(str(e)[:160] for e in ip_errors[:2])
             piv_lines.append(
-                '- INSIGHTPRO PREFETCH UNAVAILABLE (proceeding offline; do NOT block): %s' % err_msg
+                '- LEMVO LENS PREFETCH UNAVAILABLE (proceeding offline; do NOT block): %s' % err_msg
             )
-            ip_flag_hint = ' --insightpro-status unavailable'
+            ip_flag_hint = ' --lens-status unavailable'
         elif not ip_disabled and isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('searched'):
-            ip_flag_hint = ' --insightpro-status checked_empty --insightpro-checked'
+            ip_flag_hint = ' --lens-status checked_empty --lens-checked'
         else:
-            ip_flag_hint = ' --insightpro-status not_checked'
+            ip_flag_hint = ' --lens-status not_checked'
         if df_doc.get('revision'):
             ip_flag_hint += ' --frontier-revision ' + df_doc['revision']
         next_d = df_doc.get('next_queued_direction') or {}
@@ -5235,13 +5235,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if literature_trigger and not bootstrap_scout_suggested and not direction_pivot_suggested:
         paper_tool = Path(__file__).resolve().with_name('paper-search.py')
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
-        ip_tool = Path(__file__).resolve().with_name('insightpro-client.py')
-        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
+        ip_tool = Path(__file__).resolve().with_name('lemvo-lens.py')
+        ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
         parts.append(
             'CONSTRUCTIVE LITERATURE INSPIRATION (mechanism borrowing ONLY — NO post-breakthrough check, NO novelty-veto):\n'
             '- When diagnosing a bottleneck, designing a T2/T3 explore candidate, or needing external mechanism ideas, retrieve 2-4 relevant papers per bottleneck.\n'
-            '- Use InsightPro cross-domain knowledge cards OR alphaxiv/arxiv CLI (zero API key):\n'
-            '  * InsightPro domains/collide: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<bottleneck>" --exclude-domain "<same_domain>" --limit 10` | `%s entry <entry_id>`\n'
+            '- Use Lemvo Lens cross-domain knowledge cards OR alphaxiv/arxiv CLI (zero API key):\n'
+            '  * Lemvo Lens domains/collide: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<bottleneck>" --exclude-domain "<same_domain>" --limit 10` | `%s entry <entry_id>`\n'
             '  * ArXiv Search: `%s search "<bottleneck keywords>" --limit 5`\n'
             '  * Read overview or method section: `%s read <arxiv_id_or_url> --mode overview` or `--mode full --section "Method|Loss|Algorithm" --query "<keywords>" --save literature/<slug>.md`\n'
             '  * Similar mechanism neighbors: `%s similar <arxiv_id_or_url> --limit 5`\n'

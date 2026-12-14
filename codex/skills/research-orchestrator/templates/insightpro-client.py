@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only InsightPro client with SHA-256 snapshot ledger (Python 3.6+ stdlib).
+"""Lemvo Lens — search papers and compare mechanisms, limitations and accepted peers.
 
 Connects Lemvo ideation and paper-matrix checkpoints to the condensed InsightPro
 knowledge base (https://insightpro-api.einsia.ai, 105,159 problem/insight cards
@@ -656,7 +656,7 @@ class InsightProClient(object):
             pc_mod = _load_peer_catalog_module()
             if pc_mod is None or not hasattr(pc_mod, 'search_peers'):
                 peer_catalog_status = 'unavailable'
-                peer_catalog_note = 'peer-catalog.py unavailable'
+                peer_catalog_note = 'Lemvo Peers catalog unavailable'
             else:
                 try:
                     pc_res = pc_mod.search_peers(
@@ -805,7 +805,7 @@ def _format_human(cmd, res, requested=None):
     data = res.get('data') if isinstance(res, dict) else res
     lines = []
     if cmd == 'stats' and isinstance(data, dict):
-        lines.append('InsightPro Corpus Stats: papers=%s source_cards=%s domains=%s entries=%s (%s)' % (
+        lines.append('Lemvo Lens · Source corpus: papers=%s source_cards=%s domains=%s entries=%s (%s)' % (
             data.get('papers'), data.get('source_cards'), data.get('domains'),
             data.get('entries'), json.dumps(data.get('by_kind') or {}),
         ))
@@ -858,7 +858,7 @@ def _format_human(cmd, res, requested=None):
         peer_note = str(res.get('peer_catalog_note') or '')
         unidx = res.get('unindexed_arxiv_ids') or []
         errs = res.get('errors') or []
-        lines.append('# Paper x InsightPro Scout: %s' % (res.get('query') or ''))
+        lines.append('# Lemvo Lens · Literature scout — %s' % (res.get('query') or ''))
         lines.append(
             '- Counts: recent_papers=%d (backend=%s) | enriched_cards=%d | domains=%d | collisions=%d | collision_cards=%d | accepted_peers=%d (%s)' % (
                 len(rec_p), res.get('paper_search_backend') or 'none',
@@ -887,7 +887,7 @@ def _format_human(cmd, res, requested=None):
                     lines.append('- Abstract: %s' % ab)
         else:
             lines.append('(none)')
-        lines.extend(['', '## 2. InsightPro Cards for Found Papers'])
+        lines.extend(['', '## 2. Lemvo Lens · Mechanism cards'])
         if enr_p:
             for p in enr_p:
                 lines.append(_format_paper_card(p))
@@ -927,7 +927,7 @@ def _format_human(cmd, res, requested=None):
         if not cols and not col_p:
             lines.append('(none)')
         if acc_peers or peer_st in ('non_english_query', 'no_match', 'no_year_coverage', 'catalog_corrupt', 'catalog_missing'):
-            lines.extend(['', '## 5. Accepted Venue Peers (Local Catalog Reference)'])
+            lines.extend(['', '## 5. Lemvo Peers · Accepted venue papers'])
             if acc_peers:
                 for idx, ap in enumerate(acc_peers, 1):
                     lines.append('### %d. [%s %s | %s | sim=%.3f] %s' % (
@@ -965,6 +965,8 @@ def _format_human(cmd, res, requested=None):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--root', default=argparse.SUPPRESS, help='Project root directory')
     common.add_argument('--base-url', default=argparse.SUPPRESS, help='InsightPro root URL')
@@ -1019,7 +1021,7 @@ def main(argv=None):
     p_paps = sub.add_parser('papers', parents=[common])
     p_paps.add_argument('paper_ids', nargs='+')
 
-    p_sct = sub.add_parser('scout', parents=[common], help='Joint paper search + InsightPro domain & cross-domain mechanism scout')
+    p_sct = sub.add_parser('scout', parents=[common], help='Lemvo Lens paper search with mechanism cards and optional Lemvo Peers comparisons')
     p_sct.add_argument('query')
     p_sct.add_argument('--exclude-domain', action='append', default=[])
     p_sct.add_argument('--papers', type=int, default=6)

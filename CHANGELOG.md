@@ -1,3 +1,8 @@
+## 2026-12-14 (v3.6.0) — Lemvo Lens and Lemvo Peers
+
+- Use `lemvo-lens.py scout` for literature and mechanism cards, and `lemvo-peers.py search` for local accepted-paper comparisons. The existing clients, evidence records, and CLI options remain compatible.
+- Lemvo Lens uses the [InsightPro](https://github.com/Einsia/InsightPro) knowledge base. Lemvo Peers reads [P-Accept](https://github.com/mikutyan4/P-Accept) presets. For manuscripts authorized for external processing, `lemvo-peers.py evaluate` passes the supplied arguments to the separately installed evaluator. Experiments do not invoke it automatically.
+
 ## 2026-12-14 (v3.6.0) — InsightPro Card Recovery, Valid Literature Handoffs, Offline Accepted-Peer Grounding & Privacy-Safe Outer Loop
 
 - **`insightpro-client.py` (List-vs-Dict `/papers/by-arxiv` Fix, ID-Filtered `paper` View & Accepted-Peer Scout Integration)**: fixed `_paper_matches()` so list-shaped responses from `/api/v1/papers/by-arxiv` (e.g., arXiv hits returning `data: [...]`) are properly extracted, deduplicated across version suffixes, and filtered by requested ID in both `scout()` and `paper` CLI rendering without modifying raw `.lemvo-evidence/` SHA-256 snapshots. Extended `scout()` with optional `--peers-venue`, `--peers`, `--peers-dir`, and `--enrich-peers` flags to combine arXiv search, InsightPro cards, and local accepted venue peers in one command.

@@ -988,6 +988,7 @@ def doctor(controller, invoked=''):
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
             'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
+            'lemvo-lens.py','lemvo-peers.py',
             'research-strategy.py','research-evidence.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
@@ -1017,6 +1018,8 @@ def doctor(controller, invoked=''):
             peer_cat_usable = False
     report['retrieval_capabilities'] = {
         'paper_search': bool(report['bundle'].get('paper-search.py')),
+        'lemvo_lens': bool(report['bundle'].get('lemvo-lens.py') and report['bundle'].get('insightpro-client.py')),
+        'lemvo_peers': bool(report['bundle'].get('lemvo-peers.py') and report['bundle'].get('peer-catalog.py')),
         'insightpro_client': bool(report['bundle'].get('insightpro-client.py')),
         'peer_catalog_script': bool(report['bundle'].get('peer-catalog.py')),
         'peer_catalog_dir': peer_cat_dir,

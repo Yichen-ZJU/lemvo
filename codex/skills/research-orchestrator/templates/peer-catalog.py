@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib-only local accepted-paper peer catalog search for Lemvo 3.6.
+"""Lemvo Peers — find accepted papers in a local venue catalog.
 
 Reads P-Accept preset catalogs (manifest.json + *.json.gz) with Python 3.6+
 standard library only (zero sklearn/numpy/pymupdf dependencies).
@@ -785,16 +785,16 @@ def _format_human(cmd, res):
     lines = []
     if cmd == 'list':
         if not res.get('available'):
-            lines.append('Peer catalog unavailable: %s' % (res.get('error') or 'directory not found'))
+            lines.append('Lemvo Peers catalog unavailable: %s' % (res.get('error') or 'directory not found'))
         else:
-            lines.append('Peer catalog dir: %s (%d presets)' % (res.get('catalog_dir'), len(res.get('presets') or [])))
+            lines.append('Lemvo Peers catalog: %s (%d presets)' % (res.get('catalog_dir'), len(res.get('presets') or [])))
             for p in (res.get('presets') or []):
                 lines.append('  - %s: %s %s (%s papers, tiers=%s)' % (
                     p.get('key'), p.get('venue'), p.get('year'), p.get('count'), p.get('tiers'),
                 ))
         return '\n'.join(lines)
 
-    lines.append('# Accepted Venue Peer Catalog Search: %s' % (res.get('query') or ''))
+    lines.append('# Lemvo Peers · Accepted papers — %s' % (res.get('query') or ''))
     lines.append('- Status: %s | Catalogs: %s | Hits: %d' % (
         res.get('status'),
         ', '.join(res.get('catalogs_searched') or []) or 'none',
@@ -842,7 +842,11 @@ def main(argv=None):
             sys.stdout.reconfigure(encoding='utf-8')
         except Exception:
             pass
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='For an authorized manuscript, lemvo-peers.py evaluate delegates to '
+               'the optional external p-accept CLI. Local search never invokes it.',
+    )
     sub = parser.add_subparsers(dest='command')
 
     p_ls = sub.add_parser('list', help='List available local peer catalogs')

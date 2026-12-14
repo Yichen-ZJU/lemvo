@@ -1,0 +1,206 @@
+<p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="README.ja.md">日本語</a> &nbsp;·&nbsp; <strong>한국어</strong></p>
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko"><img src="assets/lemvo-cover.png" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></a></p>
+
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트</a> &nbsp;·&nbsp; <a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="#example">실험 사례</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬</a> &nbsp;·&nbsp; <a href="demonstration/">데모</a></p>
+
+# Lemvo
+
+**Claude Code와 Codex CLI에서 연구를 진행하세요.** 연구 질문 하나, 논문 한 편, 기존 코드나 진행 중인 실험에서 출발할 수 있습니다. Lemvo는 비교 실험을 설계하고 사용자의 컴퓨팅 환경에서 실행한 뒤, 결과를 바탕으로 다음 실험을 정합니다.
+
+어느 CLI를 쓰든 [Research Orchestrator](codex/skills/research-orchestrator/SKILL.md)가 **114개 스킬**을 작업에 맞게 조합합니다. 실제 실행 조건, 변경 사항, 결론을 뒷받침하는 근거는 프로젝트에 남습니다. 중요한 결정에 직접 참여하거나 허용한 범위 안에서 [Linux 상주 컨트롤러](#run-modes)에 진행을 맡길 수 있습니다.
+
+**[3.6의 새 기능](CHANGELOG.md)** · [Lemvo Lens](#research-tools)로 최신 논문에서 방법의 작동 원리와 알려진 한계를 찾습니다. [Lemvo Peers](#research-tools)로 채택 논문을 검색해 베이스라인 선정과 실험 설계에 참고할 수 있습니다.
+
+<a id="quickstart"></a>
+
+## 시작하기
+
+사용할 CLI에 로그인한 뒤 Linux 또는 WSL2의 Bash에서 **아래 두 방법 중 하나**를 실행하세요. 설치 프로그램은 이름이 같은 기존 파일을 백업한 후 스킬과 사용자 단위 연구 지침을 설치합니다.
+
+**Claude Code**
+
+```bash
+git clone https://github.com/Yichen-ZJU/lemvo.git
+cd lemvo/claude
+bash install.sh
+```
+
+**Codex CLI**
+
+```bash
+git clone https://github.com/Yichen-ZJU/lemvo.git
+cd lemvo/codex
+bash setup.sh install
+```
+
+**연구 프로젝트 폴더**에서 `claude` 또는 `codex` 를 실행하고 원하는 연구를 일상적인 표현으로 설명하세요.
+
+> 이미지가 흐려지면 손글씨 숫자 인식에 어떤 영향을 주는지 연구하고 싶어. 먼저 CPU에서 베이스라인을 측정하고, 흐림 정도가 달라져도 정확도를 유지하는 학습법을 찾아줘.
+
+안내에 따라 `guided` 또는 `unattended` 를 선택합니다. 이미 구현한 코드가 있다면 경로와 비교 조건을 알려 주세요. 기존 연구는 원래 프로젝트 폴더를 열고 이전 결과부터 이어서 진행하도록 요청하면 됩니다.
+
+<a id="core-capabilities"></a>
+
+### 지금 가진 자료에서 출발하기
+
+| 준비된 자료 | 첫 요청 예시 |
+|---|---|
+| 연구 주제 | 관련성이 높은 방법들을 비교해 줘. 연구마다 의견이 갈리는 부분 중 지금 가진 데이터로 검증할 수 있는 건 뭐야? |
+| 논문 한 편 | 방법론을 읽고 검증 가능한 가정 하나를 골라서 구현의 어느 부분을 바꿔야 할지 보여 줘. |
+| 실행 가능한 코드 | 베이스라인을 재현하고 내가 바꾼 내용의 효과를 같은 평가 조건에서 비교해 줘. |
+| 진행 중인 실험 | 완료한 실험들을 비교해 줘. 다음 계획을 바꿀 만한 결과가 있어? |
+
+<a id="example"></a>
+<a id="one-workflow-two-nested-loops"></a>
+
+## 한 연구에서 두 루프가 작동하는 방식
+
+[Codex 실행 기록](demonstration/example/)에 담긴 질문은 흐린 학습 예시를 추가하면 흐린 손글씨 숫자도 더 잘 읽을 수 있는지였습니다. UCI 손글씨 숫자 데이터의 8×8 특징에 가우시안 필터를 적용해 흐림을 모사하고 RBF 커널 SVM으로 분류했습니다.
+
+**내부 루프 · 방법을 바꾸고 측정하기.** 목표 흐림 강도와 같은 조건의 예시를 훈련 데이터에 추가하자 개발 세트 정확도가 91.76%에서 98.04%로 높아졌습니다.
+
+**외부 루프 · 결과에서 다음 질문 찾기.** 예상보다 더 흐려지면 어떻게 될까요? 에이전트는 개발 세트의 흐림 강도를 세 단계로 나누고 두 가지 훈련 방법을 비교했습니다.
+
+| 훈련 데이터 증강 방식 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 평균 정확도 |
+|---|---:|---:|---:|---:|
+| 단일 강도 | **99.09%** | **98.04%** | 91.63% | 96.25% |
+| 여러 강도 | 98.04% | 96.86% | **96.99%** | **97.30%** |
+
+목표 조건에서는 단일 강도가 앞섰습니다. 실제로 흐림의 정도가 달라질 수 있어 세 조건의 평균이 더 높은 다중 강도 방식을 선택했습니다. 별도 테스트 세트에서 σ = 0.8로 평가한 결과, 원본만으로 훈련한 베이스라인은 **90.26%**, 선택한 모델은 **93.77%**로 **1,797건 중 오분류가 63건 줄었습니다**. 이번 결과의 범위는 이 데이터에서 모사한 흐림까지입니다. 실제 카메라의 초점 이탈은 추가 검증이 필요합니다.
+
+[실험 코드](demonstration/example/outer_trial.py) · [비교 그래프](demonstration/example/comparison.png) · [측정 결과](demonstration/example/results.json) · [기록 재생 또는 실시간 실행](demonstration/)
+
+기록 재생은 모델을 호출하지 않습니다. 새 실험을 실시간으로 실행하면 설정한 Codex 계정을 사용합니다.
+
+<a id="research-tools"></a>
+<a id="from-literature-to-an-actionable-idea"></a>
+
+## 논문에서 실험으로
+
+**Lemvo Lens**는 최근 연구를 검색하고 작동 원리, 근거 논문, 실패 조건을 정리한 카드를 가져옵니다. **Lemvo Peers**는 로컬 채택 논문 목록에서 학회와 연도별로 검색합니다. 비슷한 논문은 직접 비교할 베이스라인이 될 수 있습니다. 원문에서 방법과 한계를 확인한 뒤 무엇을 바꿀지 결정하세요.
+
+<details>
+<summary><strong>프로젝트에서 Lens와 Peers 실행하기</strong></summary>
+
+설치한 CLI에 맞는 경로를 선택하세요. 예시는 Codex 기준입니다.
+
+```bash
+T="$HOME/.codex/skills/research-orchestrator/templates"     # Codex CLI
+# T="$HOME/.claude/skills/research-orchestrator/templates"  # Claude Code
+```
+
+Lens는 외부 서비스를 호출하므로 공개 가능한 영어 학술 검색어만 입력하세요. 채택 논문 검색에는 별도 [목록](https://github.com/mikutyan4/P-Accept/tree/main/data/presets)이 필요합니다. `manifest.json` 과 압축 데이터 파일이 있는 폴더를 `LEMVO_PEER_CATALOG_DIR` 로 지정하거나 해당 파일을 `~/.lemvo/peer-catalog/` 에 넣으세요.
+
+```bash
+python3 "$T/lemvo-lens.py" scout "handwritten digit recognition blur robustness" \
+  --peers 5 --save literature/scout-initial.md
+python3 "$T/lemvo-peers.py" search "handwritten digit recognition" \
+  --venue CVPR --year 2025 --limit 5
+```
+
+두 번째 명령은 로컬에서 실행됩니다. 초록을 추가로 가져오는 기능을 켜면 외부 검색을 이용합니다. 서비스나 목록을 이용할 수 없을 때도 기존 자료와 실험 결과를 바탕으로 가설을 세울 수 있습니다.
+
+</details>
+
+<details>
+<summary><strong>선택 사항인 arXiv MCP 원문 검색 설정</strong></summary>
+
+[uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치한 후 검색 서버를 설치합니다.
+
+```bash
+uv tool install arxiv-mcp-server
+```
+
+Claude Code에서는 필요에 따라 실행 파일 경로를 조정하세요.
+
+```bash
+claude mcp add --scope user arxiv -- "$HOME/.local/bin/arxiv-mcp-server"
+```
+
+Codex CLI에서는 한 번 로그인한 후 `lemvo/codex/` 에서 다음 명령을 실행하세요.
+
+```bash
+bash scripts/register-arxiv-mcp.sh
+```
+
+CLI를 다시 시작하고 arXiv 도구가 로드됐는지 확인합니다.
+
+</details>
+
+<a id="run-modes"></a>
+
+## 진행 방식 선택하기
+
+| 모드 | 실험 사이의 동작 |
+|---|---|
+| **반자동** · `guided` | 허용한 실험 묶음은 자동으로 실행하고 주요 단계가 바뀔 때 사용자의 의견을 기다립니다. |
+| **자동** · `unattended` | 상주 컨트롤러가 완료된 결과를 다음 연구 단계에 전달합니다. 새로운 권한이 필요한 경우 승인을 요청합니다. |
+
+<a id="concrete-tasks-compact-handoffs"></a>
+
+프로젝트는 `research-state.yaml` 에 진행 상황을, `findings.md` 에 발견한 내용을, `logs/experiments.jsonl` 에 측정값을 기록합니다. 등록된 작업을 기다리는 동안 로컬 프로그램이 상태를 관찰하므로 모델을 반복 호출할 필요가 없습니다. 모드 변경은 실행 중인 작업과 기존 결과를 유지하면서 다음 안전한 인계 시점에 적용됩니다.
+
+<details>
+<summary><strong>Linux에서 여러 턴에 걸쳐 실행하기</strong></summary>
+
+프로젝트를 초기화하고 현재 대화의 실행을 마칩니다. tmux처럼 연결을 끊어도 유지되는 터미널에서 프로젝트 폴더로 이동한 후 CLI를 선택하고 컨트롤러를 하나만 시작하세요.
+
+```bash
+ENGINE=codex  # codex | claude
+RUN="$HOME/.$ENGINE/skills/research-orchestrator/templates/lemvo-run.sh"
+bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
+```
+
+다른 터미널에서 같은 폴더로 이동하고 위와 동일하게 `ENGINE` 과 `RUN` 을 설정한 다음 필요한 명령을 선택하세요.
+
+| 작업 | 명령 |
+|---|---|
+| 상태 확인 | `bash "$RUN" status "$PWD"` |
+| 다음 인계 시 일시 정지 | `bash "$RUN" switch "$PWD" guided` |
+| 자동 실행 재개 | `bash "$RUN" switch "$PWD" unattended` |
+| 지시 파일 전달 | `bash "$RUN" steer "$PWD" guidance.md` |
+
+감시를 담당하는 부모 프로세스가 살아 있는 동안에는 비정상 종료된 컨트롤러를 복구할 수 있습니다. 호스트 재부팅, 인증 만료, 계정 사용량 한도 도달 시에는 직접 조치해야 할 수 있습니다. [복구 안내](codex/skills/research-orchestrator/references/runtime-recovery.md) · [작업 인계](claude/skills/research-orchestrator/references/work-units.md)
+
+</details>
+
+<a id="single-server-research-console"></a>
+<a id="windows-decisions-ssh-experiments"></a>
+
+**[서버 콘솔](console/)** · SSH 터널을 통해 Linux 서버 한 대의 여러 세션과 작업을 관찰할 수 있습니다. **[Windows에서 작업 관리](desktop/)** · Windows의 Codex로 등록된 SSH 프로젝트를 관리합니다. 서버에서 실험을 실행하고 원본 기록을 보관합니다.
+
+<a id="commands"></a>
+<a id="skills"></a>
+<a id="114-research-skills"></a>
+<a id="commands--core-skills-quick-reference"></a>
+
+## 114개 스킬 둘러보기
+
+[Claude Code](claude/skills/)와 [Codex CLI](codex/skills/)는 스킬 이름을 공유하며 각각의 도구와 설정에 맞게 동작합니다.
+
+<a id="make-every-experiment-answer-a-research-question"></a>
+
+| 작업 | 스킬과 참고 문서 |
+|---|---|
+| 논문 읽기와 비교 | [심층 조사](claude/skills/deep-research/SKILL.md) · [문헌 검토](claude/skills/literature-review/SKILL.md) |
+| 방법 설계 | [논문에서 방법 도출하기](claude/skills/shared-references/paper-to-method.md) · [근거를 활용한 아이디어 구상](claude/skills/shared-references/grounded-ideation.md) |
+| 구현과 실험 | [Experiment Forge](claude/skills/experiment-forge/SKILL.md) · [Autoresearch](claude/skills/autoresearch/SKILL.md) |
+| 결과 해석 | [연구 총괄](claude/skills/research-orchestrator/SKILL.md) · [연구 방향 결정](codex/skills/research-orchestrator/references/macro-strategy.md) |
+
+<a id="writing"></a>
+<a id="paper-narrative-a-coherent-scientific-story"></a>
+
+### 실험 결과로 논문 쓰기
+
+[Paper Narrative](claude/skills/paper-narrative/SKILL.md)는 각 주장과 이를 뒷받침하는 결과나 그림을 연결합니다. [Paper Production](claude/skills/paper-production/SKILL.md)은 집필, 인용 확인, [투고 전 검토](claude/skills/pre-submission-reviewer/SKILL.md)를 조율합니다. 완성 원고와 채택 논문을 외부에서 비교하려면 별도 설정과 원고 전송에 대한 명시적 승인이 필요합니다. 검토 점수는 원고 수정에만 참고하며 실험 지속 여부에 영향을 주지 않습니다.
+
+[스킬 목록](https://yichen-zju.github.io/lemvo/?lang=ko#skills) · [명령어 안내서(영어)](docs/USAGE.md) · [Claude 설치](claude/README.md) · [Codex 설치](codex/README.md)
+
+<a id="license"></a>
+
+## 라이선스와 감사의 글
+
+Lemvo의 자체 제작 부분은 MIT 라이선스를 따릅니다. [Claude 버전](claude/LICENSE)과 [Codex 버전](codex/LICENSE)을 확인하세요. 외부 구성 요소에는 각각의 라이선스가 적용됩니다. 포함된 [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)(Cheng-I Wu)는 **CC BY-NC 4.0**에 따라 비상업적 목적으로만 사용할 수 있습니다.
+
+[autoresearch](https://github.com/karpathy/autoresearch), [Feynman](https://github.com/Companion-Inc/feynman), [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)에 감사드립니다. Lens는 [InsightPro](https://github.com/Einsia/InsightPro)의 연구 카드를 활용합니다. Peers는 [P-Accept](https://github.com/mikutyan4/P-Accept)의 논문 목록과 선택형 검토 도구를 사용합니다.

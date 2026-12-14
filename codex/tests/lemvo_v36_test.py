@@ -403,9 +403,9 @@ class LemvoV36Tests(unittest.TestCase):
             self.assertEqual(res['peer_catalog_status'], 'ok')
             self.assertGreaterEqual(len(res['accepted_peers']), 2)
             md = self.ip._format_human('scout', res)
-            self.assertIn('## 2. InsightPro Cards for Found Papers', md)
+            self.assertIn('## 2. Lemvo Lens · Mechanism cards', md)
             self.assertIn('PAPER CARD [paper_id=339284', md)
-            self.assertIn('## 5. Accepted Venue Peers', md)
+            self.assertIn('## 5. Lemvo Peers · Accepted venue papers', md)
             self.assertIn('The Mirage of Performance Gains', md)
             self.assertIn('--public-query', md)
 
@@ -529,7 +529,7 @@ class LemvoV36Tests(unittest.TestCase):
             self.assertIn('turns/t_piv/pivot-prefetched-literature.json', prompt_txt.replace('\\', '/'))
             self.assertIn('domain-shift-adaptation-I0468', prompt_txt)
             self.assertIn('The Mirage of Performance Gains', prompt_txt)
-            self.assertIn('--insightpro-status checked_hits --insightpro-checked', prompt_txt)
+            self.assertIn('--lens-status checked_hits --lens-checked', prompt_txt)
 
     def test_chinese_only_project_skips_external_api_without_leaking_or_failing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -583,21 +583,44 @@ class LemvoV36Tests(unittest.TestCase):
                 os.chdir(old_cwd)
             self.assertIn('The Mirage of Performance Gains', prompt_txt)
             # Must NOT claim --insightpro-checked when InsightPro was disabled!
-            self.assertIn('--insightpro-status not_checked', prompt_txt)
-            self.assertNotIn('--insightpro-checked', prompt_txt)
+            self.assertIn('--lens-status not_checked', prompt_txt)
+            self.assertNotIn('--lens-checked', prompt_txt)
 
     def test_bootstrap_and_paper_skill_docs_stay_non_gating(self):
         pp = (TREE_ROOT / 'skills' / 'paper-production' / 'SKILL.md').read_text(encoding='utf-8')
         psr = (TREE_ROOT / 'skills' / 'pre-submission-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
         macro = (TREE_ROOT / 'skills' / 'research-orchestrator' / 'references' / 'macro-strategy.md').read_text(encoding='utf-8')
         self.assertIn('Stage 5.3', pp)
-        self.assertIn('p-accept evaluate', pp)
+        self.assertIn('lemvo-peers.py" evaluate', pp)
         self.assertIn('严禁把', pp)
-        self.assertIn('p-accept evaluate', psr)
+        self.assertIn('lemvo-peers.py evaluate', psr)
         self.assertIn('never as an automated rejection gate', psr)
         self.assertIn('Lemvo 3.6', macro)
-        self.assertIn('peer-catalog.py', macro)
+        self.assertIn('lemvo-peers.py', macro)
+        self.assertIn('lemvo-lens.py', macro)
         self.assertIn('--public-query', macro)
+
+    def test_lemvo_lens_and_peers_cli_compatibility(self):
+        import subprocess
+        for name, label in [('lemvo-lens.py', 'Lemvo Lens'), ('lemvo-peers.py', 'Lemvo Peers')]:
+            help_text = subprocess.check_output([sys.executable, str(TPL_DIR / name), '--help'],
+                                                env=dict(os.environ, PYTHONIOENCODING='utf-8')).decode('utf-8')
+            self.assertIn(name, help_text)
+            self.assertIn(label, help_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_sample_peer_catalog(tmp)
+            args = ['search', 'visual contrastive decoding', '--catalog-dir', tmp, '--limit', '1', '--json']
+            def hits(name):
+                raw = subprocess.check_output([sys.executable, str(TPL_DIR / name)] + args)
+                return json.loads(raw.decode('utf-8'))['hits']
+            found = hits('lemvo-peers.py')
+            self.assertTrue(found)
+            self.assertEqual(found, hits('peer-catalog.py'))
+        peers = _load_tpl('lemvo-peers.py', 'lemvo_peers_cli')
+        with mock.patch.object(peers.shutil, 'which', return_value='/bin/p-accept'), \
+                mock.patch.object(peers.subprocess, 'call', return_value=2) as invoke:
+            self.assertEqual(peers.main(['evaluate', '--candidate', 'paper draft.pdf']), 2)
+            invoke.assert_called_once_with(['/bin/p-accept', 'evaluate', '--candidate', 'paper draft.pdf'])
 
     def test_v36_templates_python36_ast_clean(self):
         drift_path = TREE_ROOT.parent / 'scripts' / 'check-runtime-drift.py'
@@ -607,7 +630,7 @@ class LemvoV36Tests(unittest.TestCase):
         drift = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(drift)
         errs = []
-        for fname in ('peer-catalog.py', 'insightpro-client.py', 'research-strategy.py', 'work-unit.py', 'runtime-support.py'):
+        for fname in ('lemvo-lens.py', 'lemvo-peers.py', 'peer-catalog.py', 'insightpro-client.py', 'research-strategy.py', 'work-unit.py', 'runtime-support.py'):
             drift.check_py36_compat(TPL_DIR / fname, errs)
         self.assertEqual(errs, [])
 

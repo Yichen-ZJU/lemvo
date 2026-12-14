@@ -32,13 +32,14 @@ The output is not a rewrite. It is a prioritised list of findings
 with severity tags; the author decides which to fix. CRITICAL items
 should block submission until addressed.
 
-**Optional external peer-anchored calibration:** This skill performs
+**Lemvo Peers · optional external calibration.** This skill performs
 single-manuscript internal verification (logic, provenance, writing,
 LaTeX, figures). When a full compiled PDF is ready and the user
 explicitly wants calibrated acceptance positioning against prior-year
 accepted papers from a target venue (e.g., ICLR/NeurIPS/ICML/CVPR/ACL),
-invoke the standalone `p-accept` CLI (`p-accept evaluate`) as an
-optional companion check after internal issues are fixed. Treat its
+resolve internal issues first. Only with authorization for external processing
+of this manuscript, use `lemvo-peers.py evaluate` in `research-orchestrator/templates`.
+This optional action delegates to the separately installed `p-accept` CLI. Treat its
 probability and duel weaknesses as diagnostic guidance for the author,
 never as an automated rejection gate or experiment-loop stopping rule.
 

@@ -1,163 +1,24 @@
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/"><img src="assets/lemvo-cover.png" alt="Lemvo — One research system. Two CLI engines: Claude Code and Codex CLI." width="100%"></a></p>
+<p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="README.ja.md">日本語</a> &nbsp;·&nbsp; <a href="README.ko.md">한국어</a></p>
 
-<h1 align="center">Lemvo</h1>
-<p align="center"><strong>会思考、会行动的科研 Agent。</strong><br>一套科研体系，两种 CLI 引擎。</p>
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh"><img src="assets/lemvo-cover.png" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></a></p>
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/USAGE.zh-CN.md">指令与 Skill 详细手册</a> · <a href="docs/USAGE.md">Usage Guide (EN)</a></p>
-<p align="center">
-  <a href="https://yichen-zju.github.io/lemvo/?lang=zh">网页主页</a> ·
-  <a href="#quickstart">快速开始</a> ·
-  <a href="#commands">指令与 Skill 速查</a> ·
-  <a href="#run-modes">运行模式</a> ·
-  <a href="demonstration/">实时演示</a>
-</p>
+<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh">项目主页</a> &nbsp;·&nbsp; <a href="#quickstart">快速开始</a> &nbsp;·&nbsp; <a href="#example">实验实录</a> &nbsp;·&nbsp; <a href="#research-tools">文献工具</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="#commands">技能目录</a> &nbsp;·&nbsp; <a href="demonstration/README.zh-CN.md">现场演示</a></p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/skills-114-B7F7D4?style=flat-square&amp;labelColor=101312" alt="114 research skills">
-  <img src="https://img.shields.io/badge/engines-Claude%20Code%20%2B%20Codex%20CLI-B7F7D4?style=flat-square&amp;labelColor=101312" alt="Claude Code and Codex CLI">
-  <img src="https://img.shields.io/badge/modes-guided%20%2F%20unattended-B7F7D4?style=flat-square&amp;labelColor=101312" alt="Guided and unattended modes">
-  <img src="https://img.shields.io/badge/workflow-research%20%E2%86%92%20experiments%20%E2%86%92%20papers-B7F7D4?style=flat-square&amp;labelColor=101312" alt="Research to experiments to papers">
-</p>
+# Lemvo
 
-**Lemvo 将研究思考与实际行动接在一起。** 理解问题、读透文献、构建方法、选择实验，并根据结果修订下一步。Research Orchestrator 协调 **114 个科研技能**，让 Claude Code 与 Codex CLI 推进从构想到发现、再到论文的研究过程。
+**在 Claude Code 或 Codex CLI 里做研究。** 你可以从一句问题、一篇论文、一套代码或几组跑到一半的实验开始。Lemvo 帮你设计对照、在自己的计算环境里运行实验，再根据结果决定下一步。
 
-从一个研究方向开始，也可以从已有论文、代码或实验结果接续。Lemvo 会根据目标与现有资产选择路线：调研构思、复现并改进已有方法，或构建可独立运行的实验任务包。你可以在关键节点参与，也可以让常驻控制器在授权范围内持续推进。
+两个终端各有 **114 个科研技能**，由[研究总控](codex/skills/research-orchestrator/SKILL.md)按需调用。项目目录会留下实际运行的配置、结果和支持结论的证据。你可以参与关键决策，也可以让 [Linux 常驻控制器](#run-modes)在授权范围内继续推进。
 
-给 Lemvo 一篇论文，说“基于这篇文章发散具体可实施的 idea”。它将近邻方法的实际机制带入生成，从可复用操作和本任务条件出发构造适配，给出实现接口与直接父方法比较。见[从论文到方法](claude/skills/shared-references/paper-to-method.md)。
-
-
-## 具体任务与精简交接
-
-运行时围绕一项具体科研任务派发执行，再将有用结果接到下一项工作。同一实现的连续调试可以保留会话；阶段或方法分支交接时，可以带着项目状态、相关发现、当前指导和产物路径开启新会话。授权、累计记录与在跑实验仍属于同一个项目。旧项目不用先补新表格，也不增加 Idea 审核门。
-
-Lemvo 3.5 把同条件实验、代价和未解决的问题一起交给下一轮。值得追踪的趋势可以继续验证，单次实现故障不会给整个方向下结论。完整日志和原始资料仍留在磁盘。如何记录实际生效的参数请看[工作单元与交接](claude/skills/research-orchestrator/references/work-units.md)。
-
-Linux 长任务可以选择 [`supervise` 启动器](claude/skills/research-orchestrator/references/runtime-recovery.md#optional-controller-recovery-on-linux)。父进程仍在时，它能接回意外崩溃的控制器。事件等待由本地程序处理，无需反复调用模型。已在运行的课题可继续使用原控制器。
-
-## 核心能力
-
-| 能力 | 它如何推进研究 | 主要入口 |
-|---|---|---|
-| **自主科研编排** | 连接文献、假说、方法、实验和写作；根据结果选择深挖、拓宽、修订或收尾 | [Research Orchestrator](claude/skills/research-orchestrator/SKILL.md) |
-| **全文文献调研与构思** | 广度扫描研究版图，深入原文核对关键结论；把可复用方法和机制转化为候选方案 | [Deep Research](claude/skills/deep-research/SKILL.md) · [Grounded Ideation](claude/skills/shared-references/grounded-ideation.md) |
-| **方法建设与自动实验** | 从已有代码迭代，或锻造 Karpathy 式自驱任务包；执行修改、测量、保留与回滚 | [Experiment Forge](claude/skills/experiment-forge/SKILL.md) · [Autoresearch](claude/skills/autoresearch/SKILL.md) |
-| **结果驱动的外循环** | 将发现落实为下一步方法改动和实验设计，保留正信号、负结果及其适用范围 | [Research Orchestrator](codex/skills/research-orchestrator/SKILL.md) |
-| **论文叙事与总装** | 用共享叙事计划组织摘要、Introduction、章节、图序和结尾，再连接绘图、引用核验与评审 | [Paper Narrative](claude/skills/paper-narrative/SKILL.md) · [Paper Production](claude/skills/paper-production/SKILL.md) |
-| **持续推进与人工介入** | 保存项目状态，续接会话，等待后台实验；半自动与全自动共用结果和记录，随时切换 | [运行模式](#run-modes) |
-
-## 一套流程，两层循环
-
-**内循环推进实验，外循环推进认识。** 内循环构建并测试方法；外循环解释结果、更新假说，决定接下来值得做什么。写作从已经形成的发现出发，将问题、洞察、方法和证据组织成同一条主线。
-
-```mermaid
-flowchart TD
-    Q[研究问题与已有资产] --> L[文献调研与构思]
-    L --> H[假说 · 方法 · 实验设计]
-    H --> I
-    subgraph I[内循环 · 构建与实验]
-        B[实施或修改方法] --> T[训练与评测]
-        T --> K[记录结果 · 保留或回滚]
-        K --> B
-    end
-    I --> R[外循环 · 综合发现与解释结果]
-    R --> N[深挖 · 拓宽 · 修订]
-    N --> H
-    R --> S[综合与交付]
-    S --> W[共享叙事计划 · 论文写作与评审]
-    M[(项目状态 · 发现 · 实验记录)] -.-> H
-    K -.-> M
-    R -.-> M
-    M -.-> W
-```
-
-研究可以从任意已有进展接入：有可跑代码时进入实验；有结果时进入分析与修订；有成熟贡献时进入写作。调研和构思按任务需要展开。
-
-## 从文献到可执行的 Idea
-
-文献调研同时服务于**理解领域**和**建设方法**：
-
-- **广度**：比较问题定义、方法谱系、研究分歧与尚未解决的缺口。
-- **深度**：通过 ArXiv MCP 下载全文、搜索文内证据，保留论文版本和关键结论的来源。
-- **迁移**：提取可采用的基线、可复用的实现和可迁移机制，说明具体搬什么、改哪里、为何可能有效。
-- **构思**：把缺口与机制连接成可检验提案；需要时扩展跨领域检索，选择依据是机制是否契合问题。
-
-已有方法的互补组合也可以成为候选：写清互补理由，用 A、B 与 A+B 对照检验新增价值。结果回流到下一轮构思，已有观测、预测和待检验解释各有位置。
-
-相关技能：[Literature Review](claude/skills/literature-review/SKILL.md) · [Brainstorming](claude/skills/brainstorming-research-ideas/SKILL.md) · [Creative Thinking](claude/skills/creative-thinking-for-research/SKILL.md) · [Idea Evaluator](claude/skills/idea-evaluator/SKILL.md)
-
-## 让每次实验回答一个研究问题
-
-Orchestrator 根据课题选择实验路线：
-
-| 起点 | 工作方式 | 典型产出 |
-|---|---|---|
-| 从零开始的研究 | 围绕研究方向调研文献、构思方案，构建方法与评测，再通过自主实验和外循环反思逐步推进 | 文献与候选构想、可跑方法、实验结果与研究发现 |
-| 已有问题与假说 | 构建方法，运行最小真实实验，再根据观测修订 | 可跑实现、诊断结果与下一步方法设计 |
-| 已有模型与代码 | 复现基线，在现有实现上迭代方法与训练配方 | 基线、候选改动、评测结果与改进记录 |
-| 已有实验与记录 | 读取原项目状态与结果，续跑分析或实验循环 | 延续已有进展与累计资源记录 |
-
-从零起步时，Lemvo 将研究方向逐步推进为可检验的构想、方法实现和真实实验。需要自驱任务包时，**Experiment Forge** 把构想与实验设计锻造成 Karpathy 式任务包：研究目标、评测契约、可编辑代码、依赖与运行指令一并就绪。**Autoresearch** 在这个包或已有代码中执行“改 → 测 → 留 / 回滚”的内循环；外循环综合结果、修订假说与方法，让研究沿着新发现继续推进。
-
-探索与确认各有用途：开发实验帮助建设方法，确认实验支撑论文结论。测量和实现问题先在对应层面处理；一次负结果保留其测试条件与范围，已有正信号继续作为开发依据。诊断产出应连接到具体的方法决策。
-
-<details>
-<summary>一个简单例子：改进手写数字分类器</summary>
-
-1. **提出问题**：希望改善一个已有分类器的鲁棒性。
-2. **调研与构思**：阅读相关方法，找出一个可尝试的训练或模型改动。
-3. **建立基线**：跑通已有实现，确定要观察的指标与对照。
-4. **内循环**：修改方法、训练、评测，保存有效改动并记录未奏效的尝试。
-5. **外循环**：分析哪些错误减少、哪些仍在；据此提出更具体的假说，修订方法并回到实验。
-6. **形成贡献**：用相应对照与分析建立贡献的证据，把代码、结果和发现组织成论文。
-
-同一个课题可以经历多次内外循环：每轮实验留下结果，每轮反思选择下一步。
-
-</details>
-
-## Paper Narrative：让发现成为一篇有主线的论文
-
-写作由**核心贡献和证据**驱动。Paper Narrative 建立一份共享的轻量叙事计划，连接论文中的核心问题、现有缺口、关键洞察、方法设计与结果。摘要、Introduction、正文、图序和结尾沿用同一条主线，并随发现更新。
-
-| 写作环节 | Lemvo 如何组织 |
-|---|---|
-| **摘要** | 凝练问题、关键洞察、方法与核心发现，让读者迅速理解贡献 |
-| **Introduction** | 从具体问题建立研究动机，解释现有认识的缺口与方案的必要性 |
-| **正文与图序** | 每个章节推进一个论证功能，每张图支撑相应主张 |
-| **Conclusion** | 回答开篇问题，明确已建立的新认识及其意义 |
-| **总装与评审** | 衔接科研绘图、引用核验、结构审查与写作评审，完成稿件交付 |
-
-六种叙事视角可按贡献选择与组合：**根因定位、反直觉重构、理论解释经验、基准暴露失效、现实应用价值、极简统一**。纯效率改进、理论稿、基准稿和方法稿都可以采用适合自身证据的组织方式。
-
-相关技能：[Paper Narrative](claude/skills/paper-narrative/SKILL.md) · [Intro Drafter](claude/skills/intro-drafter/SKILL.md) · [Paper Writing](claude/skills/paper-writing/SKILL.md) · [Figure Composer](claude/skills/figure-composer/SKILL.md) · [Pre-submission Reviewer](claude/skills/pre-submission-reviewer/SKILL.md)
-
-## 114 个科研技能
-
-同一套 **114 个技能名称**分别适配两种 CLI，覆盖科研流程和领域方法。两端实现保存在 [`claude/`](claude/) 与 [`codex/`](codex/)，工具调用、代理协作和配置按宿主适配。
-
-| 主题 | 数量 | 代表技能 |
-|---|---:|---|
-| 研究设计与文献 | 12 | research-orchestrator · deep-research · literature-review · idea-evaluator |
-| 实验闭环 | 8 | experiment-forge · autoresearch · replication · experiment-queue |
-| 论文与学术表达 | 13 | paper-narrative · paper-production · intro-drafter · ml-paper-writing |
-| 评审与披露 | 7 | research-review · paper-code-audit · pre-submission-reviewer |
-| 生物与分子模型 | 15 | alphafold2 · boltz · proteinmpnn · scvi-tools |
-| 训练、微调与对齐 | 13 | deepspeed · peft · unsloth · grpo-rl-training |
-| 多模态模型 | 6 | clip · llava · whisper · segment-anything |
-| 模型架构与训练优化 | 11 | flash-attention · knowledge-distillation · model-pruning · awq |
-| 机制可解释性 | 2 | transformer-lens · saelens |
-| 科研图表 | 3 | academic-plotting · figure-style · figure-composer |
-| 评测 | 2 | lm-evaluation-harness · nemo-evaluator |
-| 算力、追踪与研究管理 | 22 | compute-env-setup · remote-compute-ssh · weights-and-biases · session-log |
-
-12 组是方便浏览的主题分类；数量分别依据两端 `skills/<name>/SKILL.md` 计数。完整列表：[Claude 技能](claude/skills/) · [Codex 技能](codex/skills/) · [主页交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills)
+**[3.6 新功能](CHANGELOG.md)** · [Lemvo Lens](#research-tools) 帮你从近期论文中寻找可借用的机制和已知局限。[Lemvo Peers](#research-tools) 检索已录用的相关论文，为基线选择和实验设计提供参照。
 
 <a id="quickstart"></a>
+
 ## 快速开始
 
-先安装并登录所选的 Claude Code 或 Codex CLI。以下在 **Linux / WSL2 的 Bash** 中运行，任选一端，也可以分别安装两端。
+先登录你常用的 CLI。在 Linux 或 WSL2 的 Bash 里，**任选下面一组命令**。安装器会备份同名文件，再安装技能与用户级研究约定。
 
-<details open>
-<summary><strong>Claude Code</strong></summary>
+**Claude Code**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -165,12 +26,7 @@ cd lemvo/claude
 bash install.sh
 ```
 
-安装技能、专业代理与 `~/.claude/CLAUDE.md`，同名原件自动备份。配置论文检索可使用 `bash install.sh --with-mcp`，或按下方手动配置 ArXiv MCP。
-
-</details>
-
-<details>
-<summary><strong>Codex CLI</strong></summary>
+**Codex CLI**
 
 ```bash
 git clone https://github.com/Yichen-ZJU/lemvo.git
@@ -178,151 +34,173 @@ cd lemvo/codex
 bash setup.sh install
 ```
 
-安装技能与 `~/.codex/AGENTS.md`，同名原件自动备份；已有可用 ArXiv MCP 程序与 Codex 配置时注册检索服务。
+**进入自己的研究项目目录**，打开 `claude` 或 `codex`，直接说你想研究的问题。
+
+> 我想研究图像模糊对手写数字识别的影响。先用 CPU 跑出基线，再找一种能适应不同模糊程度的训练方法。
+
+按提示选择半自动 `guided` 或全自动 `unattended`。有现成代码就告诉它路径和想比较的方案。已有课题可以直接在原目录要求续跑。
+
+<a id="core-capabilities"></a>
+
+### 从你手头已有的东西开始
+
+| 手头有什么 | 可以这样说 |
+|---|---|
+| 一个方向 | 找到最接近的几种方法。用我现有的数据，能验证它们之间的哪处分歧？ |
+| 一篇论文 | 读完方法部分，找一个可以检验的关键假设，指出要改哪段实现。 |
+| 一套代码 | 复现基线，再用相同的评测条件比较我的改动。 |
+| 几组实验 | 对照已完成的结果。哪条新发现值得改变接下来的实验计划？ |
+
+<a id="example"></a>
+<a id="one-workflow-two-nested-loops"></a>
+
+## 一次研究里的双循环
+
+[这段 Codex 实录](demonstration/example/)研究了一个小问题。训练时加入模糊样本，分类器能否读准模糊的手写数字？实验使用 RBF 核支持向量机，在 UCI 手写数字的 8×8 特征上模拟高斯模糊。
+
+**内循环 · 改方法、看结果。** 在目标模糊强度下，加入相同强度的模糊训练样本后，开发集准确率从 91.76% 升到 98.04%。
+
+**外循环 · 换个角度看结果。** 要是输入比预期更模糊呢？研究助手在开发集上选了三档模糊强度，重新比较两种训练策略。
+
+| 训练增强 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均准确率 |
+|---|---:|---:|---:|---:|
+| 单一强度 | **99.09%** | **98.04%** | 91.63% | 96.25% |
+| 多种强度 | 98.04% | 96.86% | **96.99%** | **97.30%** |
+
+单一强度在目标条件下赢了，多种强度的平均表现更好。考虑到实际模糊程度会变，研究助手选择了后者。最后才在独立测试集上按 σ = 0.8 评测，准确率为 **93.77%**，原始训练基线为 **90.26%**，在 **1,797 个样本中少错了 63 个**。这组结果适用于该数据集的模拟模糊，真实镜头失焦的表现仍待验证。
+
+[实验代码](demonstration/example/outer_trial.py) · [对比图](demonstration/example/comparison.png) · [原始结果](demonstration/example/results.json) · [回放或现场运行](demonstration/README.zh-CN.md)
+
+回放无需调用模型。启动新的实时研究会使用你配置的 Codex 账户。
+
+<a id="research-tools"></a>
+<a id="from-literature-to-an-actionable-idea"></a>
+
+## 从论文走向实验
+
+**Lemvo Lens** 检索近期论文，提取有关方法机制、支持证据和失败条件的卡片。**Lemvo Peers** 按会议和年份搜索本地已录用论文目录。与现有工作接近时，可以先把它作为直接对照。读过原文的方法与局限，再决定具体改哪里。
+
+<details>
+<summary><strong>在项目里直接调用 Lens 和 Peers</strong></summary>
+
+按所装的 CLI 选择路径。示例默认 Codex。
+
+```bash
+T="$HOME/.codex/skills/research-orchestrator/templates"     # Codex CLI
+# T="$HOME/.claude/skills/research-orchestrator/templates"  # Claude Code
+```
+
+Lens 会请求外部服务，请只使用允许公开的英文学术关键词。同行检索需另行准备[本地目录](https://github.com/mikutyan4/P-Accept/tree/main/data/presets)。将 `LEMVO_PEER_CATALOG_DIR` 指向存有 `manifest.json` 和压缩数据包的文件夹，或把它们放在 `~/.lemvo/peer-catalog/`。
+
+```bash
+python3 "$T/lemvo-lens.py" scout "handwritten digit recognition blur robustness" \
+  --peers 5 --save literature/scout-initial.md
+python3 "$T/lemvo-peers.py" search "handwritten digit recognition" \
+  --venue CVPR --year 2025 --limit 5
+```
+
+第二条命令在本地运行。选用摘要补全时会访问外部服务。缺少目录或网络不可用时，仍可沿用手头材料，直接从已有结果提出新假设。
 
 </details>
 
-然后在你的项目目录打开 `claude` 或 `codex`，说出研究目标：
+<details>
+<summary><strong>可选的 arXiv MCP 全文检索</strong></summary>
 
-> 我要研究 X 方向。
-
-也可以从已有资产出发：
-
-> 这篇论文的代码在这里，先跑通基线，再尝试改进方法。每个实验方案先给我确认。
->
-> 继续这个项目，自主分析已有结果并推进下一轮实验，保留每轮的发现和改动。
-
-Lemvo 会调用 Research Orchestrator，梳理目标与可用资源、建立 `research-state.yaml`，开始双循环；已有项目则读取原状态接续。
-
-### 配置 ArXiv MCP 全文检索
-
-安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后运行：
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再安装检索服务。
 
 ```bash
 uv tool install arxiv-mcp-server
 ```
 
-Claude Code：
+Claude Code 用户可按实际安装位置调整可执行文件路径。
 
 ```bash
 claude mcp add --scope user arxiv -- "$HOME/.local/bin/arxiv-mcp-server"
 ```
 
-Codex CLI：先启动并登录一次以生成配置，再从 `lemvo/codex/` 目录运行：
+Codex CLI 用户先完成一次登录，再在 `lemvo/codex/` 目录中执行。
 
 ```bash
 bash scripts/register-arxiv-mcp.sh
 ```
 
-重启 CLI，确认 arxiv 工具已加载。自定义工具安装路径可通过 `ARXIV_MCP_SERVER` 传给 Codex 注册脚本；Claude 注册命令使用对应的实际路径。
-
-<a id="run-modes"></a>
-## 半自动与全自动，随时切换
-
-| 模式 | 推进方式 | 适合的工作节奏 |
-|---|---|---|
-| **半自动 · guided** | 在主要阶段交接点汇报，等你确认或 steer；已授权的实验批次自主完成 | 共同探索方向，亲自把握关键决策 |
-| **全自动 · unattended** | 常驻控制器衔接调研、构思、实验、分析和修订，实验完成后继续下一轮 | 目标明确，希望研究跨会话持续推进 |
-
-两种模式共享项目状态、结果、发现与累计资源记录。切换在安全交接点生效，在跑训练继续执行。你可以随时提交指导、调整方向或切回半自动。
-
-交互式入口只需说明偏好：“每个实验先给我确认”或“自主推进，卡住再找我”。**跨轮次无人值守使用 `lemvo-run.sh` 常驻控制器**：先在项目目录完成初始化，结束当前交互执行，再启动控制器。
-
-<details>
-<summary><strong>启动、切换与提交指导</strong></summary>
-
-在已经初始化的研究项目目录运行，选择已安装的引擎：
-
-```bash
-# Claude Code
-ENGINE=claude
-RUN="$HOME/.claude/skills/research-orchestrator/templates/lemvo-run.sh"
-
-# 若使用 Codex CLI，改为：
-# ENGINE=codex
-# RUN="$HOME/.codex/skills/research-orchestrator/templates/lemvo-run.sh"
-
-# --mode guided 可从半自动开始
-nohup bash "$RUN" start "$PWD" --engine "$ENGINE" --mode unattended \
-  > lemvo-controller.log 2>&1 &
-
-bash "$RUN" status "$PWD"
-bash "$RUN" switch "$PWD" guided
-bash "$RUN" advance "$PWD"
-bash "$RUN" switch "$PWD" unattended
-
-# 将指导文件加入队列，下轮读取
-bash "$RUN" steer "$PWD" /path/to/guidance.md
-```
-
-控制器读取项目内的运行模式并派发当前任务，按上下文策略续接会话或将保存的研究状态交给新会话。等待已登记的后台实验时由普通程序观察，**不额外调用模型**；作业结束后将结果回执交给引擎分析。状态保存在项目目录，`status` 可查看当前等待或暂停原因。
-
-GPU 小时与模型费用默认用于统计；用户明确授权的限额、准备停滞决策点和运行器轮数上限按配置执行。暂停保留已有进展，继续时无需重开课题。
-
-运行实现：[Claude 控制器](claude/skills/research-orchestrator/templates/lemvo-run.sh) · [Codex 控制器](codex/skills/research-orchestrator/templates/lemvo-run.sh)
+重启 CLI，确认 arXiv 工具已加载。
 
 </details>
 
-## 单服务器研究控制台
+<a id="run-modes"></a>
 
-在一个本地页面查看多个 Claude / Codex 会话、项目实验与服务器资源。区分等待回复、工具请求、加载和训练计数；长时间等待会提示关注，不自动中断实验。对已有 Lemvo 常驻控制器，还可启用模式切换与指导投递。
+## 选择运行模式
+
+| 模式 | 两次实验之间如何推进 |
+|---|---|
+| **半自动** · `guided` | 已授权的实验批次自主跑完，在主要阶段交接时停下，听取你的意见。 |
+| **全自动** · `unattended` | 常驻控制器把实验结果交给下一轮研究，超出原有权限的操作仍需你授权。 |
+
+<a id="concrete-tasks-compact-handoffs"></a>
+
+项目用 `research-state.yaml` 保存状态，`findings.md` 记录发现，`logs/experiments.jsonl` 保存实验指标。等待已登记的后台作业时由本地程序监听，无需反复调用模型。切换模式会在安全交接点生效，保留运行中的作业和已有结果。
+
+<details>
+<summary><strong>在 Linux 上跨轮持续运行</strong></summary>
+
+先初始化项目，结束当前交互轮次。在 tmux 等持久终端中进入项目目录，选好 CLI，为该项目启动一个控制器。
 
 ```bash
-python3 console/install.py
-~/.local/bin/lemvo-console start
-~/.local/bin/lemvo-console url
+ENGINE=codex  # codex | claude
+RUN="$HOME/.$ENGINE/skills/research-orchestrator/templates/lemvo-run.sh"
+bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 ```
 
-通过 SSH 端口转发打开页面；监控使用普通程序，不消耗模型调用。[安装、Windows 访问与功能范围](console/README.zh-CN.md)。
+另开终端进入同一目录，按上方设置 `ENGINE` 和 `RUN`，再选择所需操作。
+
+| 操作 | 命令 |
+|---|---|
+| 查看进度 | `bash "$RUN" status "$PWD"` |
+| 下次交接时暂停 | `bash "$RUN" switch "$PWD" guided` |
+| 恢复自主推进 | `bash "$RUN" switch "$PWD" unattended` |
+| 提交指导文件 | `bash "$RUN" steer "$PWD" guidance.md` |
+
+守护进程存活时可以恢复异常退出的控制器。主机重启、登录失效或账户额度耗尽时，可能需要人工介入。[恢复指南](codex/skills/research-orchestrator/references/runtime-recovery.md) · [任务交接](claude/skills/research-orchestrator/references/work-units.md)
+
+</details>
+
+<a id="single-server-research-console"></a>
+<a id="windows-decisions-ssh-experiments"></a>
+
+**[单机控制台](console/README.zh-CN.md)** · 通过 SSH 隧道在浏览器里查看同一台 Linux 主机的多个会话与作业。**[Windows 调度](desktop/)** · 让本地 Codex 协调已登记的 SSH 项目，实验与主记录留在服务器上。
 
 <a id="commands"></a>
-## 核心指令与 Skill 速查
+<a id="skills"></a>
+<a id="114-research-skills"></a>
+<a id="commands--core-skills-quick-reference"></a>
 
-完整参数说明、v3.0.7 四重防空转门控、控制台与 Windows 跨端命令以及 114 个技能说明，请查阅 **[详细使用指南（中文）](docs/USAGE.zh-CN.md)** 或 **[Commands & Skills Manual (English)](docs/USAGE.md)**。
+## 探索 114 个科研技能
 
-| 类别 | 核心命令 / 入口 | 作用 |
-|---|---|---|
-| **安装卸载** | `bash install.sh [--with-mcp]`（`claude/`） · `bash setup.sh install\|uninstall`（`codex/`） | 自动备份后安装 114 个科研技能、指令规范及可选 ArXiv MCP |
-| **自然语言入口** | `“我想研究 X 方向”` · `“继续上次的项目”` · `“把 experiments/ 整理写成 NeurIPS 初稿”` | 自动路由至 `research-orchestrator`、`deep-research`、`autoresearch`、`paper-production` |
-| **常驻控制器** | `bash "$RUN" start\|status\|switch\|advance\|steer\|purge <项目目录>` | 等待 GPU 时零模型调用（15 秒 CPU 心跳）、半/全自动热切换、原子投递人工指导 |
-| **策略门控 (`v3.0.7`)** | `python3 .../research-strategy.py analyze\|check-dup\|log-experiment\|portfolio-set\|record-failure-taxonomy` | `T0`–`T3` 分级与指纹去重；内置平台期、微缩沙盒、`&lt;2B` 小模型升级、反诊断空转四重门控及未记账作业回填 |
-| **文献检索** | `python3 .../paper-search.py search\|read\|similar` + ArXiv MCP | 优先 ArXiv 全文检索与版本号固定，自动落盘 `.provenance.md` 溯源 |
-| **单机监控台** | `~/.local/bin/lemvo-console start [--allow-controls] \| url \| status \| stop` | 同机多对话、作业与显卡浏览器看板（`python3 console/install.py`） |
-| **Windows 跨端调度** | `& "$HOME/.lemvo-desktop/lemvo.ps1" register\|start-worker\|start\|steer\|status\|handoff` | Windows 本地 Codex 负责决策，实验与台账留驻远程 SSH GPU 服务器 |
+[Claude Code](claude/skills/) 和 [Codex CLI](codex/skills/) 具备同一套技能名称，分别适配各自的工具和配置。
 
-## 仓库结构与项目记忆
+<a id="make-every-experiment-answer-a-research-question"></a>
 
-```text
-lemvo/
-├── README.md                英文项目介绍与双端入口
-├── README.zh-CN.md          中文项目介绍与双端入口
-├── docs/
-│   ├── USAGE.md             完整指令与 Skill 手册（英文）
-│   └── USAGE.zh-CN.md       完整指令与 Skill 手册（简体中文）
-├── assets/                  共用品牌素材
-├── claude/                  Claude Code 适配
-│   ├── install.sh
-│   ├── CLAUDE.md
-│   ├── agents/
-│   └── skills/
-└── codex/                   Codex CLI 适配
-    ├── setup.sh
-    ├── AGENTS.md
-    └── skills/
-```
+| 任务 | 技能与参考 |
+|---|---|
+| 阅读、对照论文 | [深度调研](claude/skills/deep-research/SKILL.md) · [文献综述](claude/skills/literature-review/SKILL.md) |
+| 构建方法 | [从论文到方法](claude/skills/shared-references/paper-to-method.md) · [基于证据构思](claude/skills/shared-references/grounded-ideation.md) |
+| 编写与运行实验 | [Experiment Forge](claude/skills/experiment-forge/SKILL.md) · [Autoresearch](claude/skills/autoresearch/SKILL.md) |
+| 解读结果 | [研究总控](claude/skills/research-orchestrator/SKILL.md) · [研究决策](codex/skills/research-orchestrator/references/macro-strategy.md) |
 
-研究状态与产物存放在**你的项目目录**：`research-state.yaml` 保存课题状态；发现、实验日志与结果文件承接后续分析；`outputs/.plans/` 中的叙事计划连接论文各部分。常驻控制器还维护作业登记、轮次与指导回执，让下一轮接着已有进展工作。
+<a id="writing"></a>
+<a id="paper-narrative-a-coherent-scientific-story"></a>
 
-更新时在克隆目录执行 `git pull`，然后重新运行所选引擎的安装器。安装备份与恢复方式：[Claude 安装说明](claude/README.md#安装说明--install-notes) · [Codex 安装说明](codex/README.md#安装说明--install-notes)
+### 从实验结果到论文
 
-## 许可证
+[论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
 
-本仓原创内容以 MIT 发布，见 [Claude LICENSE](claude/LICENSE) 与 [Codex LICENSE](codex/LICENSE)。第三方组件保留各自许可证；`academic-research-suite` 中的 vendored ARS（© Cheng-I Wu）以 **CC BY-NC 4.0** 发布，仅限非商业使用，详情见其目录内许可文件。
+[交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills) · [指令手册](docs/USAGE.zh-CN.md) · [Claude 安装说明](claude/README.md) · [Codex 安装说明](codex/README.md)
 
-<sub>感谢开源仓库：[autoresearch](https://github.com/karpathy/autoresearch)、[Feynman](https://github.com/Companion-Inc/feynman) 和 [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)。更多组件来源见各引擎目录与原始文件。</sub>
+<a id="license"></a>
 
-## Windows 调度与 SSH 实验
+## 许可与致谢
 
-Windows 也可以作为持续运行的决策端：本地 Codex CLI 自动推进研究，训练与研究记录仍留在 SSH 服务器。一个后台调度程序可管理多个服务器上的已注册项目。准备关机时，先完成向服务器 Codex 的安全交接；训练无需重启。
+Lemvo 原创部分采用 MIT 许可，见 [Claude 版](claude/LICENSE)与 [Codex 版](codex/LICENSE)。第三方组件保留原许可。内含 Cheng-I Wu 的 [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)，采用 **CC BY-NC 4.0**，限非商业使用。
 
-此入口目前支持两侧 Codex，独立于半自动／全自动模式选择。已有服务器工作方式保持兼容。安装、项目注册与交接命令见 [Windows 调度指南](desktop/README.md)。
+感谢 [autoresearch](https://github.com/karpathy/autoresearch)、[Feynman](https://github.com/Companion-Inc/feynman) 和 [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)。Lens 使用 [InsightPro](https://github.com/Einsia/InsightPro) 的研究卡片，Peers 可接入 [P-Accept](https://github.com/mikutyan4/P-Accept) 的论文目录及可选评审工具。

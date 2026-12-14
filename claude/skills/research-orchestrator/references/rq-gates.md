@@ -9,9 +9,9 @@
 - **A 类 — 受托任务 / 基线复现 / 明确方法起点**（存在明确 `CHARTER.md` / 任务书、既有基准、指定指标与**待验证的明确方法假设**或父实现）：
   **跳过 Gate 0 与多候选 RQ 发散循环**。只做一段紧凑 **Scope & Eval Contract 核对**（目标指标 + 方向、基线/parent 实现与数据源、资源/授权边界、明显风险），写入 `docs/<slug>-rq-brief.md` 后直接进入基线复现与代码验证。
 - **B 类 — 模糊 / 开放探索 / 寻向课题**（用户输入研究大方向、仅给定数据集/代码资产希望寻找高价值方向与机制，或尚未锁定具体切入方法）：
-  依次执行下方 Gate 0（Paper × InsightPro 联合侦察与候选方向入池）与轻量 Gate 1 FINER 摸底，优先通过轻量踩坑验证筛选高价值方向。
+  依次执行下方 Gate 0（Paper × Lemvo Lens 联合侦察与候选方向入池）与轻量 Gate 1 FINER 摸底，优先通过轻量踩坑验证筛选高价值方向。
 
-## Gate 0 — Paper × InsightPro 联合侦察与候选方向入池（探索寻向必走）
+## Gate 0 — Paper × Lemvo Lens 联合侦察与候选方向入池（探索寻向必走）
 
 触发条件：用户输入大方向或仅有既有代码/数据资产、尚未锁定具体研究方法与首个验证切片（"我对 X 感兴趣"/"基于这份数据看什么方向最有价值"）。
 
@@ -19,13 +19,13 @@
 1. AI 侦察（不问用户）：若当前会话具备 alphaxiv MCP / WebSearch / arXiv 等联网
    检索工具则先快速扫描（否则诚实基于本地代码与文献资产并说明限制，绝不伪造检索）
    —— 领域最近在做什么、什么已饱和、公开 gap 在哪
-   同时用公开英文学术词运行 `insightpro-client.py scout "<public english topic or bottleneck>" --peers 5 --save literature/scout-initial.md`（联合 arXiv/alphaXiv 新鲜论文搜索 + InsightPro 论文卡/同域图谱/跨域 `collide` + 本机可选已录用顶会同行目录 `peer-catalog.py`，落盘 `.lemvo-evidence/`；InsightPro 或本地同行目录不可达时自动优雅降级并明示限制）
-2. 结合论文（对命中的同行标题必读摘要/方法段，不凭标题脑补）与 InsightPro 避坑/跨域机制提示，按需整理若干有实质差异的候选研究方向/问题（不强求凑满固定个数），每个附证据（相关论文、缺口、entry_probe、success_signal、exit_criteria 与风险），并写入 `.lemvo-directions.json`：
+   同时用公开英文学术词运行 `lemvo-lens.py scout "<public english topic or bottleneck>" --peers 5 --save literature/scout-initial.md`（联合 arXiv/alphaXiv 新鲜论文搜索 + Lemvo Lens 论文卡/同域图谱/跨域 `collide` + 本机可选的 Lemvo Peers 已录用同行目录 `lemvo-peers.py`，落盘 `.lemvo-evidence/`；Lemvo Lens 或本地同行目录不可达时自动优雅降级并明示限制）
+2. 结合论文（对命中的同行标题必读摘要/方法段，不凭标题脑补）与 Lemvo Lens 避坑/跨域机制提示，按需整理若干有实质差异的候选研究方向/问题（不强求凑满固定个数），每个附证据（相关论文、缺口、entry_probe、success_signal、exit_criteria 与风险），并写入 `.lemvo-directions.json`：
    `python3 templates/research-strategy.py direction-add --root . --id D1 --title "..." --priority 1 --status queued --public-query "<public english terms>" --hypothesis "..." --entry-probe "..." --success-signal "..." --exit-criteria "..."`（依此录入有实质差异的候选 `D1`..`Dk`）
 3. AI 对每个候选做 FINER 打分（见下），选出最有价值方向，先标为探针态并用低成本踩坑实验验证核心猜想（而非盲目全量刷点）：
    `python3 templates/research-strategy.py direction-update --root . --id D1 --status probing --set-active`
 4. 在 `guided` 模式下，给用户一张对比表（推荐首探方向 + 理由 + 其余入池备用方向与撤出判据），用户只需反应（"B 有意思"/"换 A"/"先探 D1"）；在已获授权的 `unattended` 模式下，直接按证据选定最高价值方向并启动首个验证实验，不因等待用户拍板停机
-5. 若某一方向用尽 `probe_budget` 证伪或陷入局部瓶颈，结合新收获的实验教训与 `work-unit.py` 预取的 InsightPro 碰撞/同行参照结果，通过 `direction-pivot` 记下教训与重启条件（`--from-status exhausted`），回溯重选池中既有方向（`parked`/`queued`）或补充新方向
+5. 若某一方向用尽 `probe_budget` 证伪或陷入局部瓶颈，结合新收获的实验教训与 `work-unit.py` 预取的 Lemvo Lens 碰撞/同行参照结果，通过 `direction-pivot` 记下教训与重启条件（`--from-status exhausted`），回溯重选池中既有方向（`parked`/`queued`）或补充新方向
    （`guided` 模式下最多 1-2 轮用户对齐 → 收敛；超过 3 轮不收敛 → 摆明分歧点请用户拍板；`unattended` 模式下自主按证据推进）
 ```
 

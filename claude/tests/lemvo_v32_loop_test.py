@@ -2809,7 +2809,7 @@ class LemvoV32LoopTests(unittest.TestCase):
                 p_w2 = (td_w2 / 'prompt.md').read_text(encoding='utf-8')
                 self.assertTrue(plan_w2['direction_pivot_suggested'])
                 self.assertIn('DIRECTION FRONTIER & PIVOT CHECK', p_w2)
-                self.assertIn('PREFETCHED INSIGHTPRO COLLISIONS', p_w2)
+                self.assertIn('PREFETCHED LEMVO LENS COLLISIONS', p_w2)
                 self.assertFalse((td_w2 / 'supervisor-verdict.json').is_file())
                 pref_path = td_w2 / 'pivot-prefetched-literature.json'
                 self.assertTrue(pref_path.is_file())
@@ -3121,9 +3121,9 @@ class LemvoV32LoopTests(unittest.TestCase):
                     calls_after_o1 = len(ip_hits)
                     self.assertGreater(calls_after_o1, 0)
                     p_o1 = (td_o1 / 'prompt.md').read_text(encoding='utf-8')
-                    self.assertIn('INSIGHTPRO PREFETCH UNAVAILABLE', p_o1)
-                    self.assertNotIn('--insightpro-checked', p_o1)
-                    self.assertIn('--insightpro-status unavailable', p_o1)
+                    self.assertIn('LEMVO LENS PREFETCH UNAVAILABLE', p_o1)
+                    self.assertNotIn('--lens-checked', p_o1)
+                    self.assertIn('--lens-status unavailable', p_o1)
 
                     td_o2 = d_out / 'turns/to2'
                     work.prepare(td_o2, Path('input.md'), td_o2 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
