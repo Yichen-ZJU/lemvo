@@ -2,7 +2,7 @@
 
 **English** · [简体中文](USAGE.zh-CN.md) · [Repository Home](../README.md) · [中文主页](../README.zh-CN.md)
 
-This manual covers every operational command, natural-language entrypoint, runtime script, quality gate (`v3.0.7`), and skill group across **Claude Code** and **Codex CLI** in the unified **Lemvo** repository (**114 shared skills per engine**).
+This guide covers **Lemvo 3.6** for Claude Code and Codex CLI. It explains how to start a study, use Lemvo Lens and Lemvo Peers, interpret results and run experiments across turns. Each CLI has 114 skills.
 
 ---
 
@@ -11,8 +11,8 @@ This manual covers every operational command, natural-language entrypoint, runti
 1. [Installation & Setup](#1-installation--setup)
 2. [Natural-Language Entry Points & Run Modes](#2-natural-language-entry-points--run-modes)
 3. [Resident Controller (`lemvo-run.sh`)](#3-resident-controller-lemvo-runsh)
-4. [Strategy Engine & Anti-Stagnation Gates (`research-strategy.py`, v3.0.7)](#4-strategy-engine--anti-stagnation-gates-research-strategypy-v307)
-5. [Literature Retrieval (`paper-search.py` & ArXiv MCP)](#5-literature-retrieval-paper-searchpy--arxiv-mcp)
+4. [Research decisions and experiment records](#research-decisions)
+5. [Lemvo Lens, Lemvo Peers and full-text retrieval](#research-tools)
 6. [Single-Server Web Console (`lemvo-console`)](#6-single-server-web-console-lemvo-console)
 7. [Windows Workstation + SSH Server Dispatch (`lemvo.ps1`)](#7-windows-workstation--ssh-server-dispatch-lemvops1)
 8. [Core Skills Reference (114 Shared Skills)](#8-core-skills-reference-114-shared-skills)
@@ -31,7 +31,7 @@ git clone https://github.com/Yichen-ZJU/lemvo.git
 cd lemvo/claude
 
 bash install.sh             # Install 114 skills, 4 subagents, and ~/.claude/CLAUDE.md
-bash install.sh --with-mcp  # Also configure paper-retrieval MCP (arxiv + optional alphaxiv)
+# Optional alternative: bash install.sh --with-mcp
 bash install.sh --help
 ```
 
@@ -44,7 +44,7 @@ git clone https://github.com/Yichen-ZJU/lemvo.git
 cd lemvo/codex
 
 bash setup.sh install       # Back up existing ~/.codex/skills and AGENTS.md, then install
-bash setup.sh uninstall     # Remove installed skills cleanly using manifest
+# To uninstall later, run bash setup.sh uninstall
 bash setup.sh --help
 ```
 
@@ -68,11 +68,11 @@ bash scripts/register-arxiv-mcp.sh
 
 ## 2. Natural-Language Entry Points & Run Modes
 
-Inside your project directory, open `claude` or `codex` and describe your goal naturally—no need to memorize skill names (`research-orchestrator` selects and composes the required skills):
+Start `claude` or `codex` in your project directory. Describe the goal and any existing code, papers or data. These examples show possible routes.
 
-| Goal | Example Prompt | Routed Skills / Workflow |
+| Goal | Example Prompt | Possible tools |
 |---|---|---|
-| Open-ended research | `"I want to research why VLMs hallucinate during long reasoning chains."` | `research-orchestrator` → `deep-research` → `brainstorming-research-ideas` → `experiment-forge` / `autoresearch` |
+| Open-ended research | `"I want to research why VLMs hallucinate during long reasoning chains."` | Lemvo Lens · Lemvo Peers · `deep-research` · `brainstorming-research-ideas` |
 | Paper-to-method ideation | `"Develop concrete, implementable method ideas based on this paper."` | [paper-to-method](../claude/skills/shared-references/paper-to-method.md) → `literature-review` / `grounded-ideation` |
 | Replicate & improve codebase | `"Reproduce the baseline here first, then propose improvements. Confirm each plan with me."` | `replication` → `autoresearch` (`guided` mode) |
 | Resume existing campaign | `"Continue this project, analyze the latest logs, and run the next experiment."` | `research-orchestrator` + `research-strategy.py` |
@@ -80,109 +80,103 @@ Inside your project directory, open `claude` or `codex` and describe your goal n
 
 ### Dual Modes (`.lemvo-mode`)
 
-- **`guided`**: Pauses at major handoffs or strategy review gates to wait for user confirmation (`advance` triggers the next turn). Approved experiment runs still execute autonomously.
-- **`unattended`**: Runs continuously under the resident controller (`lemvo-run.sh`), sleeping in pure CPU code while GPU jobs execute and waking automatically when job receipts or user steers arrive.
-- Switch modes at any time without restarting active GPU jobs.
+- **`guided`** pauses at major handoffs for your input. Authorized experiment batches can finish in the meantime.
+- **`unattended`** lets the resident controller continue across turns within your authorization. A registered job can finish while a local process waits for its result without polling a model.
+- A mode change takes effect at a safe handoff. Both modes use the same project state, measurements and cumulative resource records.
 
 ---
 
 ## 3. Resident Controller (`lemvo-run.sh`)
 
-The resident controller runs zero model calls while waiting for background GPU/CPU jobs (`LEMVO_POLL_SEC=15`, `/proc/<pid>/stat` PID-reuse verification, atomic locks, and immutable steer queues).
-
-Script location:
-- **Claude**: `RUN="$HOME/.claude/skills/research-orchestrator/templates/lemvo-run.sh"`
-- **Codex**: `RUN="$HOME/.codex/skills/research-orchestrator/templates/lemvo-run.sh"`
+Initialize the project, finish the interactive turn and open a persistent Linux terminal such as tmux in the project directory. Select your installed engine. Run one controller per project.
 
 ### Subcommands
 
 ```bash
-# Start background resident controller (unattended or guided)
-nohup bash "$RUN" start /abs/path/to/project --engine codex --mode unattended --max-turns 500 > lemvo-controller.log 2>&1 &
-# Resume existing campaign after restart
-nohup bash "$RUN" start /abs/path/to/project --engine claude --mode unattended --resume > lemvo-controller.log 2>&1 &
+ENGINE=codex  # codex | claude
+T="$HOME/.$ENGINE/skills/research-orchestrator/templates"
+RUN="$T/lemvo-run.sh"
 
-# Inspect live mode, owner PID, active jobs, wait contract, unconsumed receipts, and queue
-bash "$RUN" status /abs/path/to/project
-
-# Switch mode dynamically (takes effect at safe handoff; spawning unattended starts controller if needed)
-bash "$RUN" switch /abs/path/to/project guided
-bash "$RUN" switch /abs/path/to/project unattended
-
-# Enqueue a steer/guidance markdown note (atomically delivered on next safe turn)
-bash "$RUN" steer /abs/path/to/project /path/to/guidance.md
-
-# Advance one turn manually in guided mode (optionally with a steer file)
-bash "$RUN" advance /abs/path/to/project [/path/to/guidance.md]
-
-# Rescue a poisoned/looping CLI session while preserving research-state.yaml, budgets, and artifacts
-bash "$RUN" purge /abs/path/to/project
+bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 ```
+
+`supervise` keeps a foreground parent that can restart a crashed controller while the parent survives. Use `start` instead for a regular controller. The default turn limit is `unlimited`. Add `--max-turns N` for an explicit cap. After a host reboot or loss of the parent, check status before restarting. See [runtime recovery](../codex/skills/research-orchestrator/references/runtime-recovery.md).
+
+In another terminal, set `ENGINE`, `T` and `RUN` as above in the same project. Choose the command you need.
+
+| Action | Command |
+|---|---|
+| Check status or inspect the installed runtime | `bash "$RUN" status "$PWD"` or `bash "$RUN" doctor "$PWD"` |
+| Pause at the next handoff | `bash "$RUN" switch "$PWD" guided` |
+| Allow one guided turn | `bash "$RUN" advance "$PWD"` |
+| Resume automatic work | `bash "$RUN" switch "$PWD" unattended` |
+| Queue instructions for the next eligible turn | `bash "$RUN" steer "$PWD" guidance.md` |
 
 ### Runtime Sentinel Files & Exit Semantics
 
-- Project sentinel files: `.lemvo-mode` (`guided`/`unattended`), `.lemvo-engine` (`codex`/`claude`), `.lemvo-status`, `.lemvo-jobs.json`, `.lemvo-jobs-history.jsonl`, `.lemvo-steer-queue/q-*.md`, `.lemvo-receipts/*.json`.
-- Control terminal markers recognized by `lemvo-run.sh`: `CAMPAIGN-DONE` (`COMPLETED`), `HOLD*` (`WAITING_USER`), `BLOCKED*` (`BLOCKED`), `STOP`.
+The controller reads `.lemvo-mode` and `.lemvo-engine`, reports its state in `.lemvo-status` and tracks registered jobs in `.lemvo-jobs.json`. Guidance and result receipts are queued separately. A healthy training job continues through a mode change. Quota, authentication or permission problems can require intervention.
 
 ---
 
-## 4. Strategy Engine & Anti-Stagnation Gates (`research-strategy.py`, v3.0.7)
+<a id="4-strategy-engine--anti-stagnation-gates-research-strategypy-v307"></a>
+<a id="research-decisions"></a>
 
-Path: `skills/research-orchestrator/templates/research-strategy.py` (invoked automatically by `work-unit.py prepare/settle` on every turn, and callable directly).
+## 4. Research decisions and experiment records
+
+The **inner loop** changes an implementation and measures it against a suitable baseline. The **outer loop** revisits the question when results arrive. Compare runs with matching evaluation conditions, include costs and trade-offs, and distinguish an implementation error from evidence about a hypothesis. A failure applies to the conditions tested. An informative comparison or simpler method can change the next decision even when the best score stays flat.
 
 ### CLI Subcommands
 
+Use the installed templates from your project directory. The same `T` works for the retrieval commands below.
+
 ```bash
-STRAT="$HOME/.codex/skills/research-orchestrator/templates/research-strategy.py"
-
-# 1. Analyze full ledger (outputs human-readable RESEARCH STRATEGY LEDGER or JSON)
-python3 "$STRAT" analyze --root . [--json]
-
-# 2. Check duplicate experiment config fingerprint before launching GPU jobs (exit 0=new, exit 2=duplicate)
-python3 "$STRAT" check-dup --root . --family <family_id> --config-json '{"lr":1e-5,"seed":42}'
-
-# 3. Record structured experiment outcome into logs/experiments.jsonl
-python3 "$STRAT" log-experiment --root . --exp-id <exp_id> --family <family_id> \
-  --tier T2 --config-json '{"method":"crop_opd"}' --metric 0.68 --outcome KEEP --significant true
-
-# 4. Manage orthogonal exploit/explore portfolio slots
-python3 "$STRAT" portfolio-set --root . --slot explore --family latent_ctrl \
-  --tier T3 --incubation-budget 3 --hypothesis "Contrastive visual gating" --status active
-
-# 5. Record error failure taxonomy
-python3 "$STRAT" record-failure-taxonomy --root . --turn-id <turn_id> \
-  --summary "Errors concentrated on small-object counting" --modes-json '[{"mode":"small_object","count":18}]'
+ENGINE=codex  # codex | claude
+T="$HOME/.$ENGINE/skills/research-orchestrator/templates"
+STRAT="$T/research-strategy.py"
+python3 "$STRAT" analyze --root . --json
+python3 "$STRAT" direction-list --root . --json
+python3 "$STRAT" check-dup --root . --family blur --config-json '{"sigma":0.8,"seed":42}'
 ```
 
-### Intervention Tiers (`T0`–`T3`) & Four Automatic Gates (v3.0.7)
+The last command compares an example configuration with existing records. For real measurements, use `log-experiment --help` to inspect the fields. Record actual run IDs, controls, split, metric direction and cost. Directions and alternatives can be recorded with `direction-add` and revisited with `direction-pivot`.
 
-- **`T0`**: Baselines, seed replications, pure step/compute scaling (`seedvar`, `budget2x`), bug fixes, diagnostics.
-- **`T1`**: Hyperparameters, loss weights, checkpoint soups, curriculum order tweaks.
-- **`T2`**: New objective/loss formulation, counterfactual data/supervision construction, new verifier/decoding mechanism.
-- **`T3`**: Architectural redesign, representation/activation-space intervention, multi-stage problem reformulation.
+<a id="intervention-tiers-t0t3--four-automatic-gates-v307"></a>
 
-`work-unit.py` automatically injects warnings or triggers a fresh `macro_review` turn when stagnation is detected:
+### Reading the recommendations
 
-| Gate | Trigger Condition (Default Policy) | What It Forces | Opt-Out / Knob (`.lemvo-strategy-policy.json`) |
-|---|---|---|---|
-| **Plateau Review (`OUTER_MACRO_REVIEW`)** | `streak_since_last_review >= 5` (advisory default; auto-escalates to hard gate after sustained non-`T0` stagnation) | Synthesize failure taxonomy, close saturated families, pivot to `T2`/`T3` | `macro_review_threshold`, `macro_review_mode` (`advisory` / `gate`), `noise_band` |
-| **Sandbox Graduation (`SANDBOX_GRADUATION_GATE`)** | `>= 6` toy/synthetic/micro-scale runs (including `scenes`/`pairs`/`n_pairs`/`reviewed_targets <= 64`, `<= 20` steps, and interleaved `T0` retention checks) | Graduate from toy/micro checks to the full charter benchmark | `max_consecutive_toy_runs` (`6`), `allow_synthetic_campaign: true` |
-| **Model-Scale Graduation (`MODEL_SCALE_GRADUATION_GATE`)** | `>= 5` consecutive `< 2.0B` proxy runs when `CHARTER.md` declares larger VRAM-feasible target models (`2B`/`4B`/`7B+`) | Promote intervention to target-scale model instead of tuning `<2B` proxies | `max_small_model_runs` (`5`), `target_min_model_b`, `allow_small_model_campaign: true` |
-| **Diagnostic Churn (`DIAGNOSTIC_CHURN_GATE`)** | `>= 8` consecutive diagnostic/factorial/probe/sensitivity/smoke runs (also prevents metric-scope rotation from clearing `incremental_streak`) | Converge diagnostics into one falsifiable `T2`/`T3` test on locked primary metric | `max_consecutive_diagnostic_runs` (`8`) |
-| **Unlogged Job Backfill** | `completed_experiments == 0` with `>= 3` succeeded `.lemvo-jobs-history.jsonl` runs (or heavily under-logged ratio) | Backfills scale/fidelity/diagnostic telemetry and emits `UNLOGGED JOB TELEMETRY WARNING` | Log every completed run to `logs/experiments.jsonl` |
+Lemvo 3.6 defaults to `advisory` for `macro_review_mode` and `idea_checkpoint_mode`. The PI arbiter and ideation tournament are off by default. Earlier projects can retain explicit settings in `.lemvo-strategy-policy.json`.
+
+Tier labels (`T0`–`T3`), repeated diagnostics, proxy scale and plateaus help identify where work may be stuck. They do not impose a universal sequence of experiment sizes. New results can justify a different mechanism, a stronger comparison, another diagnostic, or a draft. Explicit replication and confirmation protocols still apply. See [research decisions](../codex/skills/research-orchestrator/references/macro-strategy.md) and [task handoffs](../codex/skills/research-orchestrator/references/work-units.md).
 
 ---
 
-## 5. Literature Retrieval (`paper-search.py` & ArXiv MCP)
+<a id="5-literature-retrieval-paper-searchpy--arxiv-mcp"></a>
+<a id="research-tools"></a>
 
-Search order: **ArXiv MCP** (`mcp__arxiv__*`, local, zero API key) → **AlphaXiv MCP** (if configured) → **CLI / Web fallback** (with `.provenance.md` recording).
+## 5. Lemvo Lens, Lemvo Peers and full-text retrieval
+
+Set `T` as in [section 4](#research-decisions). **Lemvo Lens** combines recent papers, mechanism and failure-mode cards, and available local peer matches. It uses external services including [InsightPro](https://github.com/Einsia/InsightPro). Use only public English keywords. For automatic lookups, specify a safe `public_query` on the project or `--public-query` on a direction. Keep private hypotheses, logs and file paths out of queries.
 
 ```bash
-PSEARCH="$HOME/.codex/skills/research-orchestrator/templates/paper-search.py"
+python3 "$T/lemvo-lens.py" scout "visual contrastive decoding object hallucination" \
+  --peers 5 --root . --save literature/scout-initial.md
+```
 
-python3 "$PSEARCH" search "visual on-policy distillation grounding" --limit 5
-python3 "$PSEARCH" read 2505.21523 --mode full --section "Method|Experiments" --query "attention" --save literature/paper-notes.md
-python3 "$PSEARCH" similar 2505.21523 --limit 5
+**Lemvo Peers** can search accepted papers locally. Obtain the optional [P-Accept catalog](https://github.com/mikutyan4/P-Accept/tree/main/data/presets) separately. Place `manifest.json` and the compressed data files in `~/.lemvo/peer-catalog/` or set `LEMVO_PEER_CATALOG_DIR` to their directory. The following commands run offline. `--year` selects the latest covered year up to the year supplied.
+
+```bash
+python3 "$T/lemvo-peers.py" list
+python3 "$T/lemvo-peers.py" search "visual contrastive decoding" --venue CVPR --year 2025 --limit 5
+```
+
+Adding `--enrich 2` requests metadata online for the top two hits. A title helps locate a paper. Read its methods and limitations before choosing a baseline. If a source is unavailable, continue with available evidence and record the gap. Optional external manuscript review via `lemvo-peers.py evaluate` requires a separate `p-accept` executable and explicit permission to share the manuscript. Its scores inform revisions without controlling experiments.
+
+**Full text.** Use the optional arXiv MCP setup in section 1 or the online paper reader. The following examples use a public paper ID.
+
+```bash
+python3 "$T/paper-search.py" search "visual contrastive decoding" --limit 5
+python3 "$T/paper-search.py" read 2311.16922 --mode full --section "Method|Experiments" --save literature/vcd.md
+python3 "$T/paper-search.py" similar 2311.16922 --limit 5
 ```
 
 ---
@@ -193,13 +187,13 @@ Zero-LLM local web dashboard for monitoring all live Claude/Codex conversations,
 
 ```bash
 python3 console/install.py
-~/.local/bin/lemvo-console start [--allow-controls] [--warn-seconds 1800]
-~/.local/bin/lemvo-console url        # Prints http://127.0.0.1:8765/?token=...
+~/.local/bin/lemvo-console start
+~/.local/bin/lemvo-console url        # Prints http://127.0.0.1:8765/#token=...
 ~/.local/bin/lemvo-console status
 ~/.local/bin/lemvo-console stop       # Stops only the dashboard; training continues
 ```
 
-Optional explicit process/progress binding from scripts:
+Open the full URL through an SSH tunnel. The console is read-only by default. To enable guidance and mode changes, start it with `--allow-controls`. Examples of explicit process and progress binding follow.
 
 ```bash
 lemvo-console register /path/to/project
@@ -223,7 +217,7 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 & $Lemvo register proj-a --host user@server --port 22 --project /home/user/proj-a `
   --runtime /home/user/.codex/skills/research-orchestrator/templates/lemvo-run.sh
 & $Lemvo start-worker
-& $Lemvo steer proj-a --message "Start 4B baseline on GPUs 0-1."
+& $Lemvo steer proj-a --message "Reproduce the baseline using the approved resources."
 & $Lemvo start proj-a --mode unattended
 & $Lemvo status proj-a
 & $Lemvo mode proj-a --mode guided
@@ -241,12 +235,12 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 Both `claude/skills/` and `codex/skills/` ship the exact same **114 skills** across 10 topic groups (`14 + 9 + 16 + 7 + 13 + 6 + 10 + 4 + 15 + 20 = 114`):
 
 ### Research Strategy, Literature & Ideation (14)
-- `research-orchestrator`: Top-level double-loop coordinator (`INNER LOOP` experiments + `OUTER_MACRO_REVIEW` synthesis + strategy gates).
+- `research-orchestrator` coordinates the inner experiment loop and revisits the research question in the outer loop.
 - `deep-research`: Multi-source full-text investigation outputting cited reports + `.provenance.md`.
 - `literature-review` / `systematic-review`: Narrative literature synthesis, PRISMA 2020 systematic reviews, bias appraisal (RoB 2 / ROBINS-I), and meta-analysis.
 - `source-comparison` / `summarize` / `pdf-explore`: Side-by-side claim comparison across papers, windowed long-PDF summarization, and cross-page evidence extraction.
 - `brainstorming-research-ideas` / `creative-thinking-for-research`: Structured ideation via mechanism transfer, inversion, and bottleneck analysis.
-- `idea-evaluator` / `alpha-research` / `academic-research-suite` / `watch` / `a-evolve`: Five-dimension proposal gating, AlphaXiv semantic lookup, recurring topic tracking, and LLM-driven agent evolution.
+- `idea-evaluator` / `alpha-research` / `academic-research-suite` / `watch` / `a-evolve`: Proposal evaluation, AlphaXiv semantic lookup, recurring topic tracking, and LLM-driven agent evolution.
 
 ### Experiment Execution, Recipes & Packages (9)
 - `autoresearch`: In-place modify → measure → keep/revert optimization loop with `incubate`/`leap` moves and regression checks.
@@ -279,6 +273,8 @@ Both `claude/skills/` and `codex/skills/` ship the exact same **114 skills** acr
 
 ## 9. Project Workspace Layout
 
+Files are created as needed.
+
 ```text
 <your-research-project>/
 ├── CHARTER.md                    # Research mission, target models, VRAM budget, mode authorization
@@ -289,10 +285,12 @@ Both `claude/skills/` and `codex/skills/` ship the exact same **114 skills** acr
 │   ├── experiments.jsonl         # Structured experiment ledger (tier, family, config, CI, metrics)
 │   └── failure-taxonomy.jsonl    # Root-cause error breakdown records
 ├── results.tsv                   # Tabular iteration summary
+├── .lemvo-directions.json        # Candidate directions and observations
+├── .lemvo-evidence/              # Lens retrieval snapshots and ledger
 ├── .lemvo-portfolio.json         # exploit / explore slot state & incubation budget
 ├── .lemvo-strategy-policy.json   # Optional threshold & opt-out overrides
 ├── .lemvo-jobs.json              # Currently tracked background jobs
-├── .lemvo-jobs-history.jsonl     # Append-only terminal job archive (auto-backfilled in v3.0.7)
+├── .lemvo-jobs-history.jsonl     # Append-only terminal job archive
 ├── .lemvo-steer-queue/           # Pending atomic guidance messages
 ├── turns/                        # Per-turn work-unit.json, prompt, strategy snapshots, receipts
 ├── literature/                   # Full-text paper notes & transfer maps
