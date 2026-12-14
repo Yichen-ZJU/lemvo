@@ -53,8 +53,7 @@ h1 em{color:var(--red);letter-spacing:-.055em}
 .intro p{max-width:min(90%,25em)}
 .ctas{gap:14px;margin-top:35px}
 .plate{position:absolute;right:-4.5%;width:59%;aspect-ratio:10/7;isolation:isolate}
-.axis,.orbits,.dot-grid,.form,.particles{position:absolute;width:100%;height:100%;inset:0}
-.particles{pointer-events:none}
+.axis,.orbits,.dot-grid,.form{position:absolute;width:100%;height:100%;inset:0}
 .dot-grid{background-image:radial-gradient(#bec6bc .8px,transparent .9px);background-size:18px 18px;opacity:.68;mask-image:radial-gradient(ellipse,#000 26%,transparent 76%)}
 .axis{stroke:#234840;fill:none;opacity:.42}
 .form{mix-blend-mode:multiply;user-select:none}

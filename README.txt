@@ -14,9 +14,8 @@ Languages
 Reading the site
   index.html, styles.css and app.js provide navigation, the research loop,
   the interactive walkthrough, the library and the installation tabs.
-  assets/loops.js and assets/loops.webp illustrate the two research loops.
-  The particle layer in app.js follows the same curves. It responds to the
-  pointer, pauses offscreen and respects reduced motion.
+  assets/flow.js draws the moving strands of the research loops.
+  The animation pauses offscreen and respects reduced motion.
   The cover source and renderer are maintained in main under assets/.
   skills-data.js and demo/release-snapshot.json record the catalog from
   the two public SKILL.md trees. Update both when the inventory changes.
