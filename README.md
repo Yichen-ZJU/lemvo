@@ -64,7 +64,7 @@ The [recorded Codex demo](demonstration/example/) asks whether training with blu
 
 | Training augmentation | σ = 0.5 | σ = 0.8 | σ = 1.1 | Mean |
 |---|---:|---:|---:|---:|
-| Single strength | **99.09%** | **98.04%** | 91.63% | 96.25% |
+| Single strength | **99.08%** | **98.04%** | 91.63% | 96.25% |
 | Multiple strengths | 98.04% | 96.86% | **96.99%** | **97.30%** |
 
 The single-strength model won at the target setting. The stronger average across conditions led the agent to choose the multiscale model. On the separate test set at σ = 0.8, that model scored **93.77%** against **90.26%** for the clean-trained baseline, with **63 fewer errors in 1,797 cases**. This result covers simulated blur on this dataset. Real camera blur remains an open question.
