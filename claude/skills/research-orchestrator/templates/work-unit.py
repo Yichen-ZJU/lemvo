@@ -1137,9 +1137,227 @@ def _load_insightpro_module():
         return None
 
 
-def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.')):
-    """Retrieve local literature notes + InsightPro mechanism/paper cards BEFORE candidate ranking."""
-    out = {'local_notes': [], 'queries': [], 'entries': [], 'paper_cards': [], 'errors': []}
+def _load_peer_catalog_module():
+    try:
+        return _lc.load_sibling(__file__, 'peer-catalog.py', _MOD_CACHE)
+    except OSError:
+        return None
+
+
+def _inspect_public_query(raw, pc_mod=None, max_terms=14):
+    raw_txt = ' '.join(str(raw or '').split())
+    if not raw_txt:
+        return {'clean_query': '', 'outbound_query': '', 'status': 'empty', 'contaminated': False, 'reasons': []}
+    if pc_mod is not None and hasattr(pc_mod, 'inspect_public_query'):
+        return pc_mod.inspect_public_query(raw_txt, max_terms=max_terms)
+    reasons = []
+    non_ascii = len(re.findall(r'[^\x00-\x7f]', raw_txt))
+    if non_ascii > 0:
+        reasons.append('non_ascii')
+    noise_re = re.compile(
+        r'(?:https?://\S+'
+        r'|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b'
+        r'|[A-Za-z]:[/\\][^\s,;|]+'
+        r'|(?:^|(?<=[\s,;|(\'"]))(?:~|\.{1,2})?[/\\][^\s,;|]+'
+        r'|\b[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[^\s,;|]+'
+        r'|\bt20\d{6}T\d{6}Z[-_a-zA-Z0-9]*\b'
+        r'|\b(?:exp|run|turn|seed|arm|job|ckpt|step)[-_]?\d+[a-zA-Z0-9_-]*\b'
+        r'|\b(?:exp|run|turn|seed|arm|job|ckpt|step|fam|dir|pred)[-_][a-zA-Z0-9_-]+\b'
+        r'|\b[\w.-]+\.(?:py|json|jsonl|tsv|csv|yaml|yml|log|pt|pth|ckpt|bin|sh|md|txt|pdf|safetensors|gguf|onnx|parquet|npz|npy|pkl|pickle|tar|gz|zip|env|key|pem)\b'
+        r'|\b(?:dev|val|test)\d{2,4}\b'
+        r'|\b\d+(?:\.\d+)?%)',
+        re.I,
+    )
+    snake_re = re.compile(r'\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b')
+    if noise_re.search(raw_txt):
+        reasons.append('private_noise')
+    if snake_re.search(raw_txt):
+        reasons.append('snake_case_id')
+    stripped = snake_re.sub(' ', noise_re.sub(' ', raw_txt))
+    toks = re.findall(r'[A-Za-z][A-Za-z0-9]{1,}', stripped)
+    seen = set()
+    dedup = []
+    for tok in toks:
+        tl = tok.lower()
+        if tl not in seen:
+            seen.add(tl)
+            dedup.append(tl)
+        if len(dedup) >= max_terms:
+            break
+    clean_local = '' if (not dedup or (non_ascii >= 6 and len(dedup) < 2)) else ' '.join(dedup)
+    if reasons:
+        st = 'non_english' if ('non_ascii' in reasons and not clean_local) else 'contaminated'
+        return {'clean_query': clean_local, 'outbound_query': '', 'status': st, 'contaminated': True, 'reasons': reasons}
+    if len(dedup) < 2:
+        return {'clean_query': clean_local, 'outbound_query': '', 'status': 'empty' if not dedup else 'too_short', 'contaminated': False, 'reasons': []}
+    return {'clean_query': clean_local, 'outbound_query': raw_txt[:180], 'status': 'ok', 'contaminated': False, 'reasons': []}
+
+
+def _sanitize_public_query(raw, pc_mod=None, max_terms=12):
+    info = _inspect_public_query(raw, pc_mod=pc_mod, max_terms=max_terms)
+    if info['clean_query']:
+        return info['clean_query'], 'ok'
+    if info['status'] == 'non_english' or 'non_ascii' in info['reasons']:
+        return '', 'non_english'
+    return '', 'empty'
+
+
+def _is_safe_outbound_query(q_str, pc_mod=None):
+    info = _inspect_public_query(q_str, pc_mod=pc_mod, max_terms=14)
+    return bool(info['status'] == 'ok' and not info['contaminated'] and info['outbound_query'])
+
+
+def _resolve_automated_queries(fields, strategy, cards, explicit_public_queries=None, pc_mod=None):
+    """Single source of truth for automated external vs local-only prefetch queries.
+
+    Privacy invariant:
+      - External HTTP queries ONLY accept explicitly designated `public_query` fields
+        (`direction.public_query`, `project.public_query`, `public_query`, `card.public_query`)
+        that pass strict clean-English verification with ZERO paths, emails, file artifacts,
+        run IDs, snake_case IDs, or non-ASCII text. Never forwards raw uncleaned strings,
+        legacy `search_keywords`, or private titles/hypotheses/lessons/anomaly cards/objectives.
+      - Local offline peer-catalog search may fall back to sanitized English tokens derived
+        from `search_keywords` or local direction/card/objective context since it never leaves disk.
+    """
+    external_queries = []
+    local_queries = []
+    seen_ext = set()
+    seen_loc = set()
+    contaminated_reasons = []
+
+    def _add_local(val):
+        if not val:
+            return
+        k = val.lower()
+        if k not in seen_loc and len(local_queries) < 2:
+            seen_loc.add(k)
+            local_queries.append(val)
+
+    def _consider_explicit(raw_val):
+        if not raw_val:
+            return
+        info = _inspect_public_query(raw_val, pc_mod=pc_mod, max_terms=14)
+        if info['outbound_query'] and not info['contaminated']:
+            q_out = info['outbound_query']
+            kl = q_out.lower()
+            if kl not in seen_ext and len(external_queries) < 2:
+                seen_ext.add(kl)
+                external_queries.append(q_out)
+            _add_local(q_out)
+        else:
+            if info['contaminated']:
+                for r in info.get('reasons') or []:
+                    if r not in contaminated_reasons:
+                        contaminated_reasons.append(r)
+            if info['clean_query']:
+                _add_local(info['clean_query'])
+
+    # 1. Explicit `public_query` ONLY (direction.public_query -> project.public_query -> card.public_query)
+    # Legacy `project.search_keywords` / `search_keywords` are strictly restricted to local offline search.
+    for pq in (explicit_public_queries or ()):
+        _consider_explicit(pq)
+    act_d = ((strategy or {}).get('direction_frontier') or {}).get('active_direction') if isinstance(strategy, dict) else None
+    if isinstance(act_d, dict) and str(act_d.get('public_query') or '').strip():
+        _consider_explicit(act_d.get('public_query'))
+    state_pq = first(fields, ['project.public_query', 'public_query'])
+    if state_pq:
+        _consider_explicit(state_pq)
+    for c in (cards or []):
+        if isinstance(c, dict) and c.get('public_query'):
+            _consider_explicit(c.get('public_query'))
+
+    # 2. Local-only fallback queries for offline peer-catalog.py (never sent over network)
+    if not local_queries:
+        legacy_kw = first(fields, ['project.search_keywords', 'search_keywords'])
+        if legacy_kw:
+            loc_q, _ = _sanitize_public_query(legacy_kw, pc_mod=pc_mod, max_terms=12)
+            _add_local(loc_q)
+    if not local_queries:
+        if isinstance(act_d, dict):
+            df_topic = str(((strategy or {}).get('direction_frontier') or {}).get('topic') or '').strip()
+            pub_s = ' '.join(x for x in (df_topic, str(act_d.get('title') or '').strip()) if x)[:180]
+            if pub_s:
+                loc_q, _ = _sanitize_public_query(pub_s, pc_mod=pc_mod, max_terms=12)
+                _add_local(loc_q)
+        for c in (cards or []):
+            if isinstance(c, dict) and c.get('kind') == 'ANOMALY_PROBLEM' and c.get('statement'):
+                loc_q, _ = _sanitize_public_query(c.get('statement'), pc_mod=pc_mod, max_terms=12)
+                _add_local(loc_q)
+                if len(local_queries) >= 2:
+                    break
+        if not local_queries:
+            pobj = first(fields, ['project.objective', 'project.question', 'objective', 'question'])
+            if pobj:
+                loc_q, _ = _sanitize_public_query(pobj, pc_mod=pc_mod, max_terms=12)
+                _add_local(loc_q)
+
+    skipped_reason = ''
+    if not external_queries:
+        skipped_reason = 'contaminated_public_query' if contaminated_reasons else 'no_explicit_public_query'
+    return {
+        'external_queries': external_queries,
+        'local_queries': local_queries,
+        'skipped_reason': skipped_reason,
+        'contaminated_reasons': contaminated_reasons,
+    }
+
+
+def _literature_preview(packet, source_file, limit):
+    """Short inline cues only. Keep full records in the turn file and never cut JSON."""
+    def render(value):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+    def cue(value, n):
+        s_txt = ' '.join(str(value or '').split())
+        n = max(8, int(n))
+        return s_txt if len(s_txt) <= n else s_txt[:n - 1].rstrip() + '…'
+
+    def rows(key, cap=3):
+        return [row for row in (packet.get(key) or [])[:cap] if isinstance(row, dict)]
+
+    # Retain entries, paper cards and accepted peer anchors even when one paper has long caveats.
+    for scale in (100, 85, 70, 55, 40, 25):
+        def field(v, size):
+            return cue(v, max(12, size * scale // 100))
+        view = {'full_records': source_file, 'excerpts_only': True,
+                'queries': [field(q, 100) for q in (packet.get('queries') or [])[:2]],
+                'entries': [], 'paper_cards': []}
+        for item in rows('entries', 3):
+            view['entries'].append({
+                'id': item.get('id'), 'kind': item.get('kind'),
+                'cue': field(item.get('mechanism') or item.get('statement'), 178),
+                'scope': field(item.get('scope'), 80),
+            })
+        for item in rows('paper_cards', 3):
+            ins = item.get('insight') if isinstance(item.get('insight'), dict) else item
+            view['paper_cards'].append({
+                'paper_id': item.get('paper_id') or item.get('id'), 'arxiv': item.get('arxiv'),
+                'title': field(item.get('title'), 100),
+                'mechanism': field(ins.get('mechanism') or item.get('mechanism'), 220),
+                'works_when': field(ins.get('works_when') or item.get('works_when'), 105),
+                'fails_when': field(ins.get('fails_when') or item.get('fails_when'), 125),
+            })
+        peers = rows('peer_hits', 3)
+        if peers:
+            view['accepted_peers'] = [{
+                'venue': '%s %s' % (p.get('venue', ''), p.get('year', '')),
+                'tier': p.get('tier'),
+                'sim': p.get('similarity'),
+                'title': field(p.get('title'), 110),
+                'ref': p.get('arxiv_id') or p.get('pdf_url') or p.get('id'),
+            } for p in peers]
+        if packet.get('local_notes'):
+            view['local_notes'] = [n.get('path') for n in rows('local_notes', 3)]
+        serialized = render(view)
+        if len(serialized) <= limit:
+            return serialized
+    return render({'full_records': source_file, 'excerpts_only': True})
+
+
+def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), explicit_public_queries=None):
+    """Retrieve local literature notes, local peer catalog hits + InsightPro mechanism/paper cards."""
+    out = {'local_notes': [], 'queries': [], 'external_queries': [], 'local_queries': [],
+           'entries': [], 'paper_cards': [], 'peer_hits': [], 'peer_catalog_status': 'disabled', 'errors': []}
     lit_dir = Path(root) / 'literature'
     if lit_dir.is_dir():
         notes = sorted(
@@ -1151,6 +1369,29 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.')):
             if len(raw) >= 40:
                 out['local_notes'].append({'path': lp.as_posix(), 'excerpt': excerpt(raw, 1200)[0]})
 
+    pc_mod = _load_peer_catalog_module()
+    qinfo = _resolve_automated_queries(
+        fields, strategy, cards, explicit_public_queries=explicit_public_queries, pc_mod=pc_mod,
+    )
+    external_queries = qinfo['external_queries']
+    local_queries = qinfo['local_queries']
+    out['external_queries'] = list(external_queries)
+    out['local_queries'] = list(local_queries)
+    out['queries'] = list(external_queries or local_queries)
+    if qinfo.get('contaminated_reasons'):
+        out['contaminated_public_query_reasons'] = list(qinfo['contaminated_reasons'])
+
+    if local_queries and pc_mod is not None and hasattr(pc_mod, 'search_peers'):
+        try:
+            pc_res = pc_mod.search_peers(local_queries[0], limit=3, enrich=0)
+            out['peer_catalog_status'] = str(pc_res.get('status') or 'unavailable')
+            out['peer_hits'] = list(pc_res.get('hits') or [])
+            if pc_res.get('catalog_warnings'):
+                out['errors'].extend('peer_catalog: ' + str(w) for w in pc_res['catalog_warnings'])
+        except Exception as exc:
+            out['peer_catalog_status'] = 'error'
+            out['errors'].append('peer_catalog: %s' % exc)
+
     if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
         out['disabled'] = True
         return out
@@ -1158,24 +1399,9 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.')):
     if ip_mod is None or not hasattr(ip_mod, 'InsightProClient'):
         out['errors'].append('InsightPro client unavailable')
         return out
-
-    queries = []
-    for c in (cards or []):
-        if not isinstance(c, dict):
-            continue
-        if c.get('kind') == 'ANOMALY_PROBLEM' and c.get('statement'):
-            q = str(c['statement']).strip()[:180]
-            if q and q not in queries:
-                queries.append(q)
-            if len(queries) >= 2:
-                break
-    if not queries:
-        pobj = first(fields, ['project.objective', 'project.question', 'objective', 'question'])
-        if pobj:
-            queries.append(str(pobj).strip()[:180])
-    if not queries:
+    if not external_queries:
+        out['skipped_reason'] = qinfo.get('skipped_reason') or 'no_explicit_public_query'
         return out
-    out['queries'] = queries
 
     try:
         timeout_s = max(2, int(os.environ.get('LEMVO_INSIGHTPRO_PREFETCH_TIMEOUT_SEC') or 6))
@@ -1186,7 +1412,9 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.')):
 
     seen_eids = set()
     cand_pids = []
-    for q in queries[:2]:
+    for q in external_queries[:2]:
+        if not _is_safe_outbound_query(q, pc_mod=pc_mod):
+            continue
         try:
             col = client.collide(q, limit=6)
             for issue in col.get('errors') or []:
@@ -1658,15 +1886,10 @@ def _build_ideation_checkpoint_prompt(td, ideation_mode, strategy, cards, tourna
         card_lines = ['- [%s] (%s) %s' % (c.get('kind'), c.get('card_id'), str(c.get('statement') or '')[:220]) for c in cards[:10]]
         blocks.append('DISTILLED EMPIRICAL & ANOMALY CARDS (.lemvo-cards.jsonl):\n' + '\n'.join(card_lines))
 
-    if isinstance(prefetched_lit, dict) and (prefetched_lit.get('paper_cards') or prefetched_lit.get('entries') or prefetched_lit.get('local_notes')):
+    if isinstance(prefetched_lit, dict) and (prefetched_lit.get('paper_cards') or prefetched_lit.get('entries') or prefetched_lit.get('peer_hits') or prefetched_lit.get('local_notes')):
         blocks.append(
-            'PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS (fetched BEFORE candidate ranking):\n'
-            + json.dumps({
-                'queries': prefetched_lit.get('queries') or [],
-                'paper_cards': (prefetched_lit.get('paper_cards') or [])[:3],
-                'entries': (prefetched_lit.get('entries') or [])[:3],
-                'local_notes': [n.get('path') for n in (prefetched_lit.get('local_notes') or [])],
-            }, ensure_ascii=False, indent=2)[:3500]
+            'PREFETCHED LITERATURE & INSIGHTPRO PAPER CARDS + ACCEPTED PEERS (fetched BEFORE candidate ranking):\n'
+            + _literature_preview(prefetched_lit, (td / 'prefetched-literature.json').as_posix(), 3500)
         )
 
     if isinstance(tournament, dict):
@@ -3918,7 +4141,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             except Exception:
                 cards = []
         if ideation_mode in ('hard_pivot', 'idea_checkpoint'):
-            prefetched_lit = _prefetch_ideation_literature(fields, strategy, cards or [], root=Path('.'))
+            ic_pub = []
+            ic_act = ((strategy or {}).get('direction_frontier') or {}).get('active_direction') if isinstance(strategy, dict) else None
+            if isinstance(ic_act, dict) and str(ic_act.get('public_query') or '').strip():
+                ic_pub.append(str(ic_act['public_query']).strip())
+            prefetched_lit = _prefetch_ideation_literature(
+                fields, strategy, cards or [], root=Path('.'),
+                explicit_public_queries=ic_pub or None,
+            )
             atomic(td / 'prefetched-literature.json', prefetched_lit)
         if ideation_mode == 'hard_pivot':
             tournament = _run_hard_pivot_tournament(
@@ -4057,39 +4287,48 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     pivot_prefetched_lit = None
     if direction_pivot_suggested:
         pivot_cards = []
+        pivot_public_queries = []
         act_d = (dir_frontier or {}).get('active_direction') if isinstance(dir_frontier, dict) else None
         if isinstance(act_d, dict) and act_d:
-            lessons_txt = '; '.join(str(x) for x in (act_d.get('lessons') or [])[-2:])
-            stmt_parts = [
-                str(act_d.get('title') or act_d.get('id') or '').strip(),
-                str(act_d.get('core_hypothesis') or '').strip(),
-                lessons_txt,
-                str(act_d.get('exit_criteria') or '').strip(),
-            ]
-            stmt_s = ' | '.join(x for x in stmt_parts if x)[:180]
-            if stmt_s:
-                pivot_cards.append({
-                    'card_id': 'dir_pivot_' + str(act_d.get('id') or 'active'),
-                    'kind': 'ANOMALY_PROBLEM',
-                    'statement': stmt_s,
-                })
-        if smod is not None and hasattr(smod, 'distill_empirical_cards'):
+            # Prefer explicit public_query so automated outer-loop retrieval never
+            # forwards raw unpublished hypotheses, private lessons or Chinese text.
+            if str(act_d.get('public_query') or '').strip():
+                pivot_public_queries.append(str(act_d['public_query']).strip())
+            else:
+                pub_parts = [
+                    str((dir_frontier or {}).get('topic') or '').strip(),
+                    str(act_d.get('title') or '').strip(),
+                ]
+                pub_s = ' '.join(x for x in pub_parts if x)[:180]
+                if pub_s:
+                    pivot_cards.append({
+                        'card_id': 'dir_pivot_' + str(act_d.get('id') or 'active'),
+                        'kind': 'ANOMALY_PROBLEM',
+                        'statement': pub_s,
+                    })
+        if smod is not None and hasattr(smod, 'distill_empirical_cards') and not pivot_public_queries:
             try:
                 pivot_cards.extend(smod.distill_empirical_cards(Path('.'), snapshot=strategy) or [])
             except Exception:
                 pass
-        if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
-            pivot_prefetched_lit = {'local_notes': [], 'queries': [], 'entries': [], 'paper_cards': [], 'errors': [], 'disabled': True}
+        if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1' and _load_peer_catalog_module() is None:
+            pivot_prefetched_lit = {'local_notes': [], 'queries': [], 'external_queries': [], 'local_queries': [], 'entries': [], 'paper_cards': [], 'peer_hits': [], 'errors': [], 'disabled': True}
         else:
+            pc_for_key = _load_peer_catalog_module()
+            qinfo_key = _resolve_automated_queries(
+                fields, strategy, pivot_cards,
+                explicit_public_queries=pivot_public_queries or None,
+                pc_mod=pc_for_key,
+            )
             pref_key = hashlib.sha256(json.dumps({
                 'base_url': str(os.environ.get('INSIGHTPRO_API_BASE_URL') or '').strip(),
+                'peer_dir': str(os.environ.get('LEMVO_PEER_CATALOG_DIR') or os.environ.get('P_ACCEPT_PRESETS_DIR') or '').strip(),
+                'ip_disabled': os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1',
                 'dir': (act_d or {}).get('id') if isinstance(act_d, dict) else '',
+                'external_queries': qinfo_key['external_queries'],
+                'local_queries': qinfo_key['local_queries'],
                 'runs': int((act_d or {}).get('completed_runs') or 0) if isinstance(act_d, dict) else 0,
-                'cards': [str(c.get('statement') or '') for c in pivot_cards if isinstance(c, dict)],
-                'hypothesis': (act_d or {}).get('core_hypothesis'),
-                'lessons': (act_d or {}).get('lessons'),
                 'evidence': (strategy.get('evidence_brief') or {}).get('evidence_id'),
-                'goal': _read_project_goal(fields),
             }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
             try:
                 backoff_sec = max(10, int(os.environ.get('LEMVO_PIVOT_PREFETCH_BACKOFF_SEC') or 300))
@@ -4107,7 +4346,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             ):
                 pivot_prefetched_lit = cent['result']
             else:
-                pivot_prefetched_lit = _prefetch_ideation_literature(fields, strategy, pivot_cards, root=Path('.'))
+                pivot_prefetched_lit = _prefetch_ideation_literature(
+                    fields, strategy, pivot_cards, root=Path('.'),
+                    explicit_public_queries=pivot_public_queries or None,
+                )
                 if isinstance(pivot_prefetched_lit, dict):
                     pcache[pref_key] = {'ts': round(now_ep, 3), 'result': pivot_prefetched_lit}
                     if len(pcache) > 16:
@@ -4117,7 +4359,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     atomic(PIVOT_PREFETCH_CACHE, pcache)
         if (
             isinstance(pivot_prefetched_lit, dict)
-            and (pivot_prefetched_lit.get('entries') or pivot_prefetched_lit.get('paper_cards') or pivot_prefetched_lit.get('errors'))
+            and (pivot_prefetched_lit.get('entries') or pivot_prefetched_lit.get('paper_cards') or pivot_prefetched_lit.get('peer_hits') or pivot_prefetched_lit.get('errors'))
         ):
             atomic(td / 'pivot-prefetched-literature.json', pivot_prefetched_lit)
     if ideation_checkpoint_triggered:
@@ -4457,7 +4699,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'MEASURED EVIDENCE (scope = contract, split, metric, direction). Observations and confirmed claims are separate. '
                 'Check newly delivered results before following an older suggestion. Preserve useful effects and localize failures. '
                 'Choose the action that best changes what we know or improves the method. A repeat diagnostic should distinguish live alternatives. '
-                'For open work, reason from the biggest unresolved discrepancy or missing comparison to a concrete change. '
+                'For open work, weigh the strongest supporting evidence against the strongest competing explanation or closest accepted peer before choosing the next experiment. '
                 'If another parameter tweak would not explain or close that gap, use what the strongest nearby method does differently '
                 'to construct an alternative. A simple causal change can be sufficient. Similarity alone calls for a fair comparison. '
                 'When the mechanism already works, resolve the evidence most material to a credible claim rather than chasing another best score. '
@@ -4875,17 +5117,32 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 insightpro-client.py'
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
-        parts.append(
-            'OPEN-EXPLORATION SCOUTING WORKFLOW (Paper x InsightPro -> Candidate Frontier -> Probe-First):\n'
-            '- For an open question, scout the closest papers and InsightPro mechanism/pitfall cards early. '
-            'Use a supplied concrete approach directly, and continue with available sources if offline.\n'
-            '  1. Joint scout: `%s scout "<topic or bottleneck>" --papers 6 --collisions 6 --save literature/scout-initial.md`\n'
-            '  2. Read full method sections of key hits: `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
-            '  3. Turn the evidence into genuinely different candidates as useful. Save promising alternatives with their distinguishing predictions:\n'
-            '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
-            '  4. Act on the strongest candidate. Prefer a comparison that changes the next decision, at a scale fit to see the effect.'
-            % (ip_cmd, tool_cmd, strat_cmd)
+        existing_scouts = sorted(
+            p.as_posix() for p in (Path('literature').glob('scout*.md') if Path('literature').is_dir() else [])
+            if p.is_file() and p.stat().st_size >= 80
         )
+        if existing_scouts:
+            parts.append(
+                'OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected: %s):\n'
+                '- Reuse matching findings from the existing scout note(s) rather than repeating the same initial search; re-scout only if the research question shifted or key method details are missing.\n'
+                '  1. Read full method/limitation sections of the most relevant paper(s) (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm|Limitations" --save literature/<slug>.md`\n'
+                '  2. Record genuinely distinct candidate direction(s) as useful with clean public English keywords:\n'
+                '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
+                '  3. Act directly on the strongest discriminating comparison or mechanism test.'
+                % (', '.join(existing_scouts[:3]), tool_cmd, strat_cmd)
+            )
+        else:
+            parts.append(
+                'OPEN-EXPLORATION SCOUTING WORKFLOW (Paper x InsightPro x Accepted Peers -> Candidate Frontier -> Probe-First):\n'
+                '- For an open question, scout recent papers, InsightPro mechanism/pitfall cards, and accepted venue peers (when a local catalog is present) using clean public English academic terms. '
+                'Use a supplied concrete approach directly, and continue with available sources if offline.\n'
+                '  1. Joint scout: `%s scout "<public english topic or bottleneck>" --papers 6 --collisions 6 --peers 5 --save literature/scout-initial.md`\n'
+                '  2. Read full method sections of key hits (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
+                '  3. Turn the evidence into genuinely different candidates as useful. Save promising alternatives with their distinguishing predictions and safe public keywords:\n'
+                '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
+                '  4. Act on the strongest candidate. Prefer a comparison that changes the next decision, at a scale fit to see the effect.'
+                % (ip_cmd, tool_cmd, strat_cmd)
+            )
     if direction_pivot_suggested:
         base_dir = Path(__file__).resolve().parent
         ip_tool = base_dir / 'insightpro-client.py'
@@ -4928,20 +5185,29 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 ex_summaries.append('%s(%s)' % (ex_d.get('id'), ex_l[:100] if ex_l else 'exhausted'))
             piv_lines.append('- Exhausted directions & scoped lessons: ' + '; '.join(ex_summaries))
         has_ip_hits = bool(isinstance(pivot_prefetched_lit, dict) and (pivot_prefetched_lit.get('paper_cards') or pivot_prefetched_lit.get('entries')))
+        has_peer_hits = bool(isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('peer_hits'))
         ip_errors = (pivot_prefetched_lit.get('errors') or []) if isinstance(pivot_prefetched_lit, dict) else []
         ip_disabled = bool(isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('disabled')) or os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1'
-        if has_ip_hits:
+        if has_ip_hits or has_peer_hits:
             piv_lines.append(
-                '- PREFETCHED INSIGHTPRO COLLISIONS (grounded in current bottleneck):\n'
-                + json.dumps({
-                    'queries': pivot_prefetched_lit.get('queries') or [],
-                    'paper_cards': (pivot_prefetched_lit.get('paper_cards') or [])[:3],
-                    'entries': (pivot_prefetched_lit.get('entries') or [])[:3],
-                }, ensure_ascii=False, indent=2)[:2800]
+                '- PREFETCHED INSIGHTPRO COLLISIONS & ACCEPTED PEERS (grounded in current bottleneck; read full records before citing):\n'
+                + _literature_preview(pivot_prefetched_lit, (td / 'pivot-prefetched-literature.json').as_posix(), 2800)
             )
+            if has_peer_hits:
+                piv_lines.append(
+                    '- Peer entries above are title/reference locators (automatic prefetch runs offline without abstract fetch): '
+                    'read the closest peer method/limitations via `paper-search.py` before citing, and translate its mechanism or failure mode into a concrete method/objective/comparison change rather than a scalar tweak.'
+                )
             if ip_errors:
                 piv_lines.append('Partial retrieval. Some channels were unavailable: ' + ', '.join(str(e)[:100] for e in ip_errors[:2]))
-            ip_flag_hint = ' --insightpro-status checked_hits --insightpro-checked'
+            if has_ip_hits:
+                ip_flag_hint = ' --insightpro-status checked_hits --insightpro-checked'
+            elif ip_errors:
+                ip_flag_hint = ' --insightpro-status unavailable'
+            elif not ip_disabled and isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('searched'):
+                ip_flag_hint = ' --insightpro-status checked_empty --insightpro-checked'
+            else:
+                ip_flag_hint = ' --insightpro-status not_checked'
         elif ip_errors:
             err_msg = '; '.join(str(e)[:160] for e in ip_errors[:2])
             piv_lines.append(

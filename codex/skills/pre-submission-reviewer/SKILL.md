@@ -32,6 +32,16 @@ The output is not a rewrite. It is a prioritised list of findings
 with severity tags; the author decides which to fix. CRITICAL items
 should block submission until addressed.
 
+**Optional external peer-anchored calibration:** This skill performs
+single-manuscript internal verification (logic, provenance, writing,
+LaTeX, figures). When a full compiled PDF is ready and the user
+explicitly wants calibrated acceptance positioning against prior-year
+accepted papers from a target venue (e.g., ICLR/NeurIPS/ICML/CVPR/ACL),
+invoke the standalone `p-accept` CLI (`p-accept evaluate`) as an
+optional companion check after internal issues are fixed. Treat its
+probability and duel weaknesses as diagnostic guidance for the author,
+never as an automated rejection gate or experiment-loop stopping rule.
+
 ## When to use this skill
 
 - Three to five days before a submission deadline.

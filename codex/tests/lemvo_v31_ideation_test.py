@@ -778,7 +778,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
                 'rationale': 'Uses prefetched paper card 9001',
             })
             Path('CHARTER.md').write_text('# Charter\nPrimary metric: accuracy (maximize)\n', encoding='utf-8')
-            Path('research-state.yaml').write_text('research_plan:\n  method_branch: dec\nprep:\n  next_min_probe: refine dec\n', encoding='utf-8')
+            Path('research-state.yaml').write_text('project:\n  public_query: visual grounding crop zoom\nresearch_plan:\n  method_branch: dec\nprep:\n  next_min_probe: refine dec\n', encoding='utf-8')
             Path('inp.md').write_text('runtime tick', encoding='utf-8')
             (self.root / '.lemvo-strategy-policy.json').write_text(json.dumps({
                 'idea_cadence_logical_runs': 4, 'noise_band': 0.02, 'idea_checkpoint_mode': 'gate',

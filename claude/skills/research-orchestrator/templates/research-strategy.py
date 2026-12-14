@@ -34,7 +34,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
-VERSION = '3.5.0'
+VERSION = '3.6.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -4263,6 +4263,7 @@ def _normalize_direction_entry(raw, default_priority=1, default_probe_budget=3):
         'source_refs': _clean_str_list(raw.get('source_refs'), limit=24),
         'lessons': _clean_str_list(raw.get('lessons'), limit=24),
         'reopen_when': str(raw.get('reopen_when') or '').strip(),
+        'public_query': str(raw.get('public_query') or '').strip(),
         'activation_epoch': raw.get('activation_epoch'),
         'deactivation_epoch': raw.get('deactivation_epoch'),
         'exp_count_at_activation': exp_act,
@@ -4321,7 +4322,8 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
                      core_hypothesis=None, entry_probe=None, success_signal=None,
                      exit_criteria=None, probe_budget=None, linked_families=None,
                      add_families=None, source_refs=None, add_source_refs=None,
-                     add_lessons=None, reopen_when=None, topic=None, set_active=False):
+                     add_lessons=None, reopen_when=None, topic=None, public_query=None,
+                     set_active=False):
     root = Path(root)
     did = str(direction_id or '').strip()
     if not did:
@@ -4412,6 +4414,8 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
             entry['lessons'] = _clean_str_list(list(entry.get('lessons') or []) + list(add_lessons), limit=24)
         if reopen_when is not None:
             entry['reopen_when'] = str(reopen_when).strip()
+        if public_query is not None:
+            entry['public_query'] = str(public_query).strip()
 
         new_st = entry['status']
         if (new_st in ('probing', 'active') and prev_st not in ('probing', 'active')) or (
@@ -6824,6 +6828,7 @@ def main(argv=None):
     p.add_argument('--lesson', action='append', default=[])
     p.add_argument('--reopen-when')
     p.add_argument('--topic')
+    p.add_argument('--public-query', default=None, help='Safe public English academic keywords for automated prefetch')
     p.add_argument('--set-active', action='store_true')
 
     p = sub.add_parser('direction-update')
@@ -6841,6 +6846,7 @@ def main(argv=None):
     p.add_argument('--add-source-ref', action='append', default=[])
     p.add_argument('--lesson', action='append', default=[])
     p.add_argument('--reopen-when')
+    p.add_argument('--public-query', default=None, help='Safe public English academic keywords for automated prefetch')
     p.add_argument('--set-active', action='store_true')
 
     p = sub.add_parser('direction-pivot')
@@ -6949,6 +6955,7 @@ def main(argv=None):
             add_lessons=a.lesson or None,
             reopen_when=a.reopen_when,
             topic=a.topic,
+            public_query=a.public_query,
             set_active=bool(a.set_active),
         )
         print(json.dumps(doc, ensure_ascii=False))
@@ -6969,6 +6976,7 @@ def main(argv=None):
             add_source_refs=a.add_source_ref or None,
             add_lessons=a.lesson or None,
             reopen_when=a.reopen_when,
+            public_query=a.public_query,
             set_active=bool(a.set_active),
         )
         print(json.dumps(doc, ensure_ascii=False))

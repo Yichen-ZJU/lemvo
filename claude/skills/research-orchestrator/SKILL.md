@@ -37,13 +37,13 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`insightpro-client.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 从研究问题到下一步（Lemvo 3.5）
+## 从研究问题到下一步（Lemvo 3.6）
 
-**从用户要解决的问题出发。** 开放选题尽早用 `insightpro-client.py scout` 联合检索论文与机制卡片，精读相近工作的关键做法与失败条件。结合现有数据提出有实质差异的解释或做法，按需要用 `direction-add` 保存备选。断网时利用已有材料继续。给定可运行方案、明确复现或确认任务时直接执行约定的比较。
+**从用户要解决的问题出发。** 开放选题尽早用英文公开学术词运行 `insightpro-client.py scout`，联合检索最新论文、InsightPro 机制卡片与（本机已安装目录时的）往年顶会已录用同行（`peer-catalog.py`），精读相近工作的关键做法、适用前提与失败条件（不凭标题猜测方法）。结合现有数据提出有实质差异的解释或做法，按需要用 `direction-add --public-query` 保存备选与公开检索词。断网时利用已有材料继续。给定可运行方案、明确复现或确认任务时直接执行约定的比较。
 
 **内循环把想法变成可观察的差异。** 找到影响结论的瓶颈，设计能改变判断的对照。一次小改动能区分因果解释时就用小改动。若现有输入、目标或测量根本看不到预期效果，优先改变信息来源、方法或测量条件。按问题选择实验规模，允许直接跑有判别力的完整实验。记录实际运行配置、比较对象、可比指标和代价。区分实现失败、测量不足与假说不符。
 
-**外循环在结果回来后重新决定。** 先看新证据改变了什么，原问题还差哪一块证据。数值以同条件对照为准，考虑不确定性、计算开销和次要指标。保留仍成立的结果，负结论限定在已测条件。若重复诊断只改变局部细节，把精力移回关键对照、可实施的新机制或能支撑论文的证据。若现有方案已足够，直接扩展验证、解释或成文。开放探索中的旧计划可改，在同一轮思考并动手，无需等用户说“继续”。
+**外循环在结果回来后重新决定。** 先看新证据改变了什么，原问题还差哪一块证据，并把最强支持证据与最强竞争解释或最接近的已录用同行对照着看。数值以同条件对照为准，考虑不确定性、计算开销和次要指标。保留仍成立的结果，负结论限定在已测条件。若重复诊断只改变局部细节，把精力移回关键对照、可实施的新机制或能支撑论文的证据。若现有方案已足够，直接扩展验证、解释或成文；完整成稿后如用户需要投稿定位，可按需调用独立 `P-Accept` 做匿名同行盲审定标（绝不作为自动淘汰或停机门槛）。开放探索中的旧计划可改，在同一轮思考并动手，无需等用户说“继续”。
 
 遵守明确授权、用户指导和锁定的确认协议。计数、重复配置和方向建议默认只提醒。只在遇到实际权限缺口或用户选择的交接点等待。详见[研究决策与方向管理](references/macro-strategy.md)、[结果交接](references/work-units.md)。
 

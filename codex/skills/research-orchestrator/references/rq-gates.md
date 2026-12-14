@@ -19,15 +19,14 @@
 1. AI 侦察（不问用户）：若当前会话具备 arxiv MCP / web_search 等联网检索工具
    则先快速扫描（否则诚实基于本地代码与文献资产并说明限制，绝不伪造检索）
    —— 领域最近在做什么、什么已饱和、公开 gap 在哪
-   同时运行 `insightpro-client.py scout "<核心研究主题与瓶颈>" --save scout-report.md`（联合 arXiv/alphaXiv 新鲜论文搜索 + InsightPro 同域图谱 + 跨域 `collide` 避坑/机制卡并落盘 `.lemvo-evidence/`；InsightPro 不可达时自动优雅降级为纯论文检索并明示限制）
-2. 结合论文与 InsightPro 避坑/跨域机制提示，生成 3-5 个候选研究方向/问题，每个附证据（相关论文、缺口、entry_probe、success_signal、exit_criteria 与风险），并写入 `.lemvo-directions.json`：
-   `python3 templates/research-strategy.py direction-add --root . --id D1 --title "..." --priority 1 --status queued --hypothesis "..." --entry-probe "..." --success-signal "..." --exit-criteria "..."`（依此录入 `D1`..`Dk`）
+   同时用公开英文学术词运行 `insightpro-client.py scout "<public english topic or bottleneck>" --peers 5 --save literature/scout-initial.md`（联合 arXiv/alphaXiv 新鲜论文搜索 + InsightPro 论文卡/同域图谱/跨域 `collide` + 本机可选已录用顶会同行目录 `peer-catalog.py`，落盘 `.lemvo-evidence/`；InsightPro 或本地同行目录不可达时自动优雅降级并明示限制）
+2. 结合论文（对命中的同行标题必读摘要/方法段，不凭标题脑补）与 InsightPro 避坑/跨域机制提示，按需整理若干有实质差异的候选研究方向/问题（不强求凑满固定个数），每个附证据（相关论文、缺口、entry_probe、success_signal、exit_criteria 与风险），并写入 `.lemvo-directions.json`：
+   `python3 templates/research-strategy.py direction-add --root . --id D1 --title "..." --priority 1 --status queued --public-query "<public english terms>" --hypothesis "..." --entry-probe "..." --success-signal "..." --exit-criteria "..."`（依此录入有实质差异的候选 `D1`..`Dk`）
 3. AI 对每个候选做 FINER 打分（见下），选出最有价值方向，先标为探针态并用低成本踩坑实验验证核心猜想（而非盲目全量刷点）：
    `python3 templates/research-strategy.py direction-update --root . --id D1 --status probing --set-active`
-4. 给用户一张对比表：推荐首探方向 + 理由 + 其余入池备用方向与撤出判据
-   用户只需反应（"B 有意思"/"换 A"/"先探 D1"）
-5. 若某一方向用尽 `probe_budget` 证伪或陷入局部瓶颈，结合新收获的实验教训与 `work-unit.py` 预取的 InsightPro 碰撞结果，通过 `direction-pivot` 记下教训与重启条件（`--from-status exhausted`），回溯重选池中既有方向（`parked`/`queued`）或补充新方向
-   最多 1-2 轮用户对齐 → 收敛；超过 3 轮不收敛 → 摆明分歧点请用户拍板
+4. 在 `guided` 模式下，给用户一张对比表（推荐首探方向 + 理由 + 其余入池备用方向与撤出判据），用户只需反应（"B 有意思"/"换 A"/"先探 D1"）；在已获授权的 `unattended` 模式下，直接按证据选定最高价值方向并启动首个验证实验，不因等待用户拍板停机
+5. 若某一方向用尽 `probe_budget` 证伪或陷入局部瓶颈，结合新收获的实验教训与 `work-unit.py` 预取的 InsightPro 碰撞/同行参照结果，通过 `direction-pivot` 记下教训与重启条件（`--from-status exhausted`），回溯重选池中既有方向（`parked`/`queued`）或补充新方向
+   （`guided` 模式下最多 1-2 轮用户对齐 → 收敛；超过 3 轮不收敛 → 摆明分歧点请用户拍板；`unattended` 模式下自主按证据推进）
 ```
 
 原则：能查证的 AI 先查，能推理的 AI 先推，只把品味判断和拍板留给用户。
@@ -37,7 +36,7 @@
 ## Gate 1 — FINER 问题摸底（仅 B 类开放探索课题触发）
 
 ```
-1. 主题分解 → 生成 3-5 个候选 RQ（描述/比较/因果/评估型混编）
+1. 主题分解 → 按需整理有实质差异的候选 RQ（不强求凑满 3–5 个；描述/比较/因果/评估型混编）
 2. FINER 打分（1-5 分/维，附一句理由）：
    | 维度 | 1 分 | 5 分 |
    | Feasible  | 现有方法/数据答不了 | 方法明确、数据可得 |
@@ -62,4 +61,4 @@
    - 方法论蓝图 → experiment-forge 的任务包输入
 ```
 
-用户确认点：RQ Brief 给用户看一眼（一段话总结），无重大异议即继续——不为每个细节打断用户。
+用户确认点（仅 `guided` 模式）：RQ Brief 给用户看一眼（一段话总结），无重大异议即继续——不为每个细节打断用户；已获授权的 `unattended` 模式记录 RQ Brief 后直接进入首个验证实验，不因等待确认停机。

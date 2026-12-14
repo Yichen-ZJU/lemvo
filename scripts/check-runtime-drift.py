@@ -22,6 +22,7 @@ CANONICAL_FILES = (
     'lemvo_common.py',
     'native-event-owner.py',
     'paper-search.py',
+    'peer-catalog.py',
     'research-strategy.py',
     'research-evidence.py',
     'runtime-contract.py',

@@ -38,6 +38,7 @@ TESTS=(
   tests/lemvo_v31_ideation_test.py
   tests/lemvo_v32_loop_test.py
   tests/lemvo_v35_test.py
+  tests/lemvo_v36_test.py
   tests/paper_search_test.py
 )
 for opt in tests/arbor_construction_test.py tests/pro_context_test.py tests/team_classification_test.py tests/gpu_pool_test.py; do

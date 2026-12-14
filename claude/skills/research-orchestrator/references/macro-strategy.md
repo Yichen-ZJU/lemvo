@@ -1,25 +1,27 @@
-# Lemvo 3.5 研究决策与方向管理
+# Lemvo 3.6 研究决策与方向管理
 
 开放探索时，研究者根据新证据选择下一步。程序负责可靠交接、可比性提示、授权边界和故障恢复。`guided` 在约定交接点等回复，`unattended` 在现有授权内直接执行。两种模式使用同一份项目状态与研究方法。下面的例子可按任务选用。
 
 ## 新课题怎样起步
 
-已有明确任务时，按目标复现、做对照、改善方法或续跑。对开放问题，利用论文和 InsightPro 尽早寻找有用的差异，包括最接近方案的适用前提、还缺的信息、反例和可以移植的机制。阅读关键原文，区分原文观察与自己的猜想。相似研究提供直接对照。仅在相关工作已覆盖具体主张时收窄主张或改变机制。原始观察也可以直接产生可检验的想法。
+已有明确任务时，按目标复现、做对照、改善方法或续跑。对开放问题，用公开英文学术检索词联合查询最新论文、InsightPro 机制卡片与（配置了本地目录时的）往年顶会已录用同行（`peer-catalog.py`），尽早寻找有用的差异，包括最接近方案的适用前提、还缺的信息、反例和可以移植的机制。阅读关键原文或摘要，绝不凭标题脑补同行方法，区分原文观察与自己的猜想。相似研究提供直接对照。仅在相关工作已覆盖具体主张时收窄主张或改变机制。原始观察也可以直接产生可检验的想法。
 
 从项目目录调用模板中的工具。`T` 指向当前安装的 `research-orchestrator/templates` 目录。
 
 ```bash
-python3 "$T/insightpro-client.py" scout "bottleneck or topic" --root . --save literature/scout.md
+python3 "$T/insightpro-client.py" scout "public english bottleneck or topic" --peers 5 --root . --save literature/scout.md
+python3 "$T/peer-catalog.py" search "public english terms" --venue NeurIPS --venue ICLR --limit 6 --enrich 2
 python3 "$T/research-strategy.py" direction-add --root . --id A --status probing \
-  --title "Test the missing signal" --hypothesis "A matched intervention changes the error pattern"
+  --title "Test the missing signal" --public-query "public english academic terms" \
+  --hypothesis "A matched intervention changes the error pattern"
 python3 "$T/research-strategy.py" direction-list --root . --json
 ```
 
-按需要保留有价值的备选，避免用不同名称重复同一做法。检索失败、覆盖不全、未查到、已查到分别记录。离线时使用可用材料。只向外部服务发送允许公开的检索词，保护未公开数据与私密信息。
+按需要保留有价值的备选，避免用不同名称重复同一做法。检索失败、覆盖不全、未查到、中文查询无英文匹配、已查到分别记录。离线时使用可用材料。**只向外部服务发送允许公开的英文学术检索词**（建议在方向或 `research-state.yaml` 中维护 `public_query`），保护未公开假设、实验日志与私密信息。
 
 ## 下一步围绕原问题
 
-看新结果与已有对照一起改变了哪个判断。定位影响目标的瓶颈，再把想法落实成改变信息、结构、训练信号、干预条件或测量的操作。判断方法价值时考虑收益、代价、适用条件与能排除的解释。允许少量改动直接解决大问题，也允许离开当前脚手架，采用真正不同的机制。
+看新结果与已有对照一起改变了哪个判断，并把最强支持证据与最强竞争解释或最接近的已录用同行放在一起权衡。定位影响目标的瓶颈，再把想法落实成改变信息、结构、训练信号、干预条件或测量的操作。判断方法价值时考虑收益、代价、适用条件与能排除的解释。允许少量改动直接解决大问题，也允许离开当前脚手架，采用真正不同的机制。
 
 - **已有可信趋势**。追踪同一口径下的变化，选择能把趋势变成可信结论的下一步。可补公平对照、测试适用边界、放大训练、做减法或直接写作。
 - **连续微调只产生噪声**。保留已有最佳结果，把同一假说的变体放在一起看。根据失效条件选另一种可区分的解释或更有信息量的实验。改名、调单个比例或整理更多日志本身不能证明进步。
@@ -48,6 +50,6 @@ python3 "$T/research-strategy.py" direction-pivot --root . --from A --to B \
 
 自动建议带有 `--frontier-revision` 时沿用该值，方向登记已变则基于最新记录重选。已登记的派发按激活期区分，旧作业迟到与撤回不会消耗重开方向的新尝试。缺少可关联身份的历史记录只能按已有信息恢复。显式换向不会终止在跑的训练。
 
-默认 `macro_review_mode` 与 `idea_checkpoint_mode` 为 `advisory`，`pi_arbiter_mode` 为 `off`，锦标赛关闭。保留旧项目显式启用的严格设置。事件监督器针对未解决问题、反复阻塞和明显停滞提供一次行动建议，结合实际证据决定继续、改变做法或补缺口。单次推理不授予资源权限。真正的授权缺口交由用户决定。等待训练、资源或答复时交给运行器。
+默认 `macro_review_mode` 与 `idea_checkpoint_mode` 为 `advisory`，`pi_arbiter_mode` 为 `off`，锦标赛关闭。保留旧项目显式启用的严格设置。事件监督器针对未解决问题、反复阻塞和明显停滞提供一次行动建议，结合实际证据决定继续、改变做法或补缺口。单次推理不授予资源权限。真正的授权缺口交由用户决定。等待训练、资源或答复时交给运行器。完整成稿且用户需要投稿定位时，可在 `paper-production` / `pre-submission-reviewer` 旁按需调用独立 `P-Accept` 环境做匿名同行盲审，将其具体证据缺口作为修改参考，绝不把录用概率设为自动淘汰、换向或停机门槛。
 
 详见[工作单元](work-units.md)和[运行恢复](runtime-recovery.md)。

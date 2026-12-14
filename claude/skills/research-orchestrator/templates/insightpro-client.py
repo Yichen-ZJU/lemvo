@@ -74,6 +74,22 @@ def _load_paper_search_module():
     return mod
 
 
+def _load_peer_catalog_module():
+    key = str(Path(__file__).resolve().with_name('peer-catalog.py'))
+    if key in _PS_MOD_CACHE:
+        return _PS_MOD_CACHE[key]
+    p = Path(key)
+    if not p.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('lemvo_peer_catalog_sibling', str(p))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _PS_MOD_CACHE[key] = mod
+    return mod
+
+
 class InsightProError(RuntimeError):
     """Raised when an InsightPro API configuration or request fails."""
 
@@ -520,7 +536,8 @@ class InsightProClient(object):
         return self.request('/api/v1/papers/batch', body={'ids': clean_ids[:50]}, cmd='papers_batch')
 
     def scout(self, query, exclude_domains=(), papers_limit=6, domains_limit=4,
-              collisions_limit=6, paper_backend='auto', enrich_papers=3):
+              collisions_limit=6, paper_backend='auto', enrich_papers=3,
+              peers_venues=None, peers_limit=5, peers_dir=None, enrich_peers=2):
         q = ' '.join(str(query or '').split())
         if not q:
             raise InsightProError('Query must not be empty')
@@ -537,6 +554,10 @@ class InsightProClient(object):
         domain_hits = []
         collisions = []
         collision_paper_cards = []
+        accepted_peers = []
+        peer_catalog_status = 'disabled'
+        peer_catalog_note = ''
+        peer_catalogs_searched = []
         unindexed_arxiv_ids = []
         errors = []
         seen_pids = set()
@@ -567,10 +588,13 @@ class InsightProClient(object):
                 continue
             try:
                 p_resp = self.paper(pid_raw)
-                p_data = p_resp.get('data') if isinstance(p_resp, dict) else None
-                if isinstance(p_data, dict):
+                data = p_resp.get('data') if isinstance(p_resp, dict) else None
+                matches = list(_paper_matches(data, pid_raw))
+                if not matches:
+                    errors.append('enrich(%s): no matching paper record in response' % pid_raw)
+                for p_data in matches:
                     canon_pid = str(p_data.get('paper_id') or p_data.get('id') or '').strip()
-                    canon_ax = str(p_data.get('arxiv') or '').strip()
+                    canon_ax = normalize_arxiv_id(p_data['arxiv']) if str(p_data.get('arxiv') or '').strip() else ''
                     if (canon_pid and canon_pid in seen_pids) or (canon_ax and canon_ax in seen_arxiv):
                         continue
                     enriched_paper_cards.append(p_data)
@@ -628,7 +652,33 @@ class InsightProClient(object):
         except Exception as exc:
             errors.append('collide: %s' % exc)
 
-        if not (recent_papers or enriched_paper_cards or domain_hits or collisions or collision_paper_cards):
+        if int(peers_limit or 0) > 0:
+            pc_mod = _load_peer_catalog_module()
+            if pc_mod is None or not hasattr(pc_mod, 'search_peers'):
+                peer_catalog_status = 'unavailable'
+                peer_catalog_note = 'peer-catalog.py unavailable'
+            else:
+                try:
+                    pc_res = pc_mod.search_peers(
+                        q,
+                        venues=peers_venues or None,
+                        limit=max(1, min(20, int(peers_limit))),
+                        catalog_dir=peers_dir,
+                        enrich=(max(0, int(enrich_peers)) if paper_backend != 'none' else 0),
+                        paper_backend=paper_backend,
+                    )
+                    peer_catalog_status = str(pc_res.get('status') or 'unavailable')
+                    peer_catalog_note = str(pc_res.get('note') or '')
+                    peer_catalogs_searched = list(pc_res.get('catalogs_searched') or [])
+                    accepted_peers = list(pc_res.get('hits') or [])
+                    for pe in (pc_res.get('enrich_errors') or []):
+                        errors.append('peer_enrich: %s' % pe)
+                except Exception as exc:
+                    peer_catalog_status = 'error'
+                    peer_catalog_note = str(exc)
+                    errors.append('peer_catalog: %s' % exc)
+
+        if not (recent_papers or enriched_paper_cards or domain_hits or collisions or collision_paper_cards or accepted_peers):
             raise InsightProError('; '.join(errors) or 'scout returned no results')
 
         return {
@@ -641,6 +691,10 @@ class InsightProClient(object):
             'domains': domain_hits,
             'collisions': collisions,
             'collision_paper_cards': collision_paper_cards,
+            'accepted_peers': accepted_peers,
+            'peer_catalog_status': peer_catalog_status,
+            'peer_catalog_note': peer_catalog_note,
+            'peer_catalogs_searched': peer_catalogs_searched,
             'unindexed_arxiv_ids': unindexed_arxiv_ids,
             'errors': errors,
         }
@@ -671,6 +725,31 @@ def _format_entry_short(row):
     if row.get('supporting_papers'):
         lines.append('  supporting_papers: %s' % ', '.join(str(x) for x in row['supporting_papers'][:8]))
     return '\n'.join(lines)
+
+
+def _paper_matches(data, requested=None):
+    """Read both /papers/:id objects and /papers/by-arxiv lists without editing raw responses."""
+    rows = data if isinstance(data, list) else [data]
+    wanted = normalize_arxiv_id(requested) if requested and not str(requested).isdigit() else ''
+    seen_keys = set()
+    for card in rows:
+        if not isinstance(card, dict) or not card:
+            continue
+        ident = str(card.get('paper_id') or card.get('id') or '').strip()
+        ax = str(card.get('arxiv') or '').strip()
+        if not (ident or ax):
+            continue
+        norm_ax = normalize_arxiv_id(ax) if ax else ''
+        if wanted:
+            if not norm_ax or norm_ax != wanted:
+                continue
+        elif requested and ident != str(requested):
+            continue
+        dedup_key = (ident, norm_ax) if ident else ('', norm_ax)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        yield card
 
 
 def _format_paper_card(p):
@@ -722,7 +801,7 @@ def _format_paper_card(p):
     return '\n'.join(lines)
 
 
-def _format_human(cmd, res):
+def _format_human(cmd, res, requested=None):
     data = res.get('data') if isinstance(res, dict) else res
     lines = []
     if cmd == 'stats' and isinstance(data, dict):
@@ -753,8 +832,12 @@ def _format_human(cmd, res):
             lines.append(_format_entry_short(item))
     elif cmd == 'entry' and isinstance(data, dict):
         lines.append(_format_entry_short(data))
-    elif cmd == 'paper' and isinstance(data, dict):
-        lines.append(_format_paper_card(data))
+    elif cmd == 'paper':
+        matches = list(_paper_matches(data, requested=requested))
+        if matches:
+            lines.extend(_format_paper_card(p) for p in matches)
+        else:
+            lines.append('No paper card available for this lookup.')
     elif cmd == 'papers':
         plist = data.get('papers') if isinstance(data, dict) else data
         if isinstance(plist, list):
@@ -770,13 +853,16 @@ def _format_human(cmd, res):
         doms = res.get('domains') or []
         cols = res.get('collisions') or []
         col_p = res.get('collision_paper_cards') or []
+        acc_peers = res.get('accepted_peers') or []
+        peer_st = str(res.get('peer_catalog_status') or '')
+        peer_note = str(res.get('peer_catalog_note') or '')
         unidx = res.get('unindexed_arxiv_ids') or []
         errs = res.get('errors') or []
         lines.append('# Paper x InsightPro Scout: %s' % (res.get('query') or ''))
         lines.append(
-            '- Counts: recent_papers=%d (backend=%s) | enriched_cards=%d | domains=%d | collisions=%d | collision_cards=%d' % (
+            '- Counts: recent_papers=%d (backend=%s) | enriched_cards=%d | domains=%d | collisions=%d | collision_cards=%d | accepted_peers=%d (%s)' % (
                 len(rec_p), res.get('paper_search_backend') or 'none',
-                len(enr_p), len(doms), len(cols), len(col_p),
+                len(enr_p), len(doms), len(cols), len(col_p), len(acc_peers), peer_st or 'disabled',
             )
         )
         if unidx:
@@ -840,10 +926,36 @@ def _format_human(cmd, res):
                 lines.append('---')
         if not cols and not col_p:
             lines.append('(none)')
+        if acc_peers or peer_st in ('non_english_query', 'no_match', 'no_year_coverage', 'catalog_corrupt', 'catalog_missing'):
+            lines.extend(['', '## 5. Accepted Venue Peers (Local Catalog Reference)'])
+            if acc_peers:
+                for idx, ap in enumerate(acc_peers, 1):
+                    lines.append('### %d. [%s %s | %s | sim=%.3f] %s' % (
+                        idx, ap.get('venue', '?'), ap.get('year', ''), ap.get('tier', 'main'),
+                        float(ap.get('similarity') or 0.0), ap.get('title', 'Untitled'),
+                    ))
+                    refs = [x for x in (('arXiv:' + str(ap['arxiv_id'])) if ap.get('arxiv_id') else '', ap.get('pdf_url')) if x]
+                    if refs:
+                        lines.append('- Links: %s' % ' | '.join(refs))
+                    if ap.get('abstract'):
+                        src_val = str(ap.get('abstract_source') or '')
+                        lbl_name = 'Platform summary' if src_val.startswith('platform-summary:') else 'Abstract'
+                        src_lbl = (' (%s)' % src_val) if src_val else ''
+                        lines.append('- %s%s: %s' % (lbl_name, src_lbl, ap['abstract']))
+                    if ap.get('candidate_links'):
+                        c_txt = '; '.join(
+                            '%s [%s] %s (title_sim=%.2f)' % (c.get('paper_id') or '?', c.get('title') or '', c.get('url') or '', float(c.get('title_similarity') or 0.0))
+                            for c in ap['candidate_links']
+                        )
+                        lines.append('- Unverified candidate links (verify identity before citing): %s' % c_txt)
+                    if ap.get('read_command'):
+                        lines.append('- Two-hop read: `%s`' % ap['read_command'])
+            elif peer_note:
+                lines.append('(%s)' % peer_note)
         lines.extend([
             '',
-            'Next step: synthesize 3-5 orthogonal candidate directions (each with a cheap entry_probe and exit_criteria) via:',
-            '  python3 %s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --entry-probe "<probe>" --exit-criteria "<when to pivot>"' % strat_tpl,
+            'Next step: synthesize genuinely distinct candidate direction(s) as useful (no fixed count required), recording a safe --public-query and cheap entry_probe via:',
+            '  python3 %s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --entry-probe "<probe>" --exit-criteria "<when to pivot>"' % strat_tpl,
         ])
     else:
         lines.append(json.dumps(res, ensure_ascii=False, indent=2))
@@ -915,6 +1027,10 @@ def main(argv=None):
     p_sct.add_argument('--collisions', type=int, default=6)
     p_sct.add_argument('--enrich', type=int, default=3)
     p_sct.add_argument('--paper-backend', choices=('auto', 'alphaxiv', 'arxiv', 'none'), default='auto')
+    p_sct.add_argument('--peers-venue', action='append', default=[])
+    p_sct.add_argument('--peers', type=int, default=5)
+    p_sct.add_argument('--peers-dir', default=None)
+    p_sct.add_argument('--enrich-peers', type=int, default=2)
 
     args = parser.parse_args(argv)
     if not args.command:
@@ -967,6 +1083,10 @@ def main(argv=None):
                 collisions_limit=args.collisions,
                 paper_backend=args.paper_backend,
                 enrich_papers=args.enrich,
+                peers_venues=args.peers_venue or None,
+                peers_limit=args.peers,
+                peers_dir=args.peers_dir,
+                enrich_peers=args.enrich_peers,
             )
         else:
             parser.print_help()
@@ -978,7 +1098,8 @@ def main(argv=None):
     if json_out:
         rendered = json.dumps(res, ensure_ascii=False, indent=2) + '\n'
     else:
-        rendered = _format_human(args.command, res) + '\n'
+        req_id = getattr(args, 'id_or_arxiv', None) if args.command == 'paper' else None
+        rendered = _format_human(args.command, res, requested=req_id) + '\n'
 
     save_path = getattr(args, 'save', None)
     if save_path:

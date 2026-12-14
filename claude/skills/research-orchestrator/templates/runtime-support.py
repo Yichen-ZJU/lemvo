@@ -946,7 +946,8 @@ def inventory():
     project = Path.cwd().resolve()
     ancestors = _lc.ancestor_pids()
     candidates = []
-    for proc in Path('/proc').iterdir():
+    proc_root = Path('/proc')
+    for proc in (proc_root.iterdir() if proc_root.is_dir() else ()):
         if not proc.name.isdigit() or int(proc.name) in ancestors:
             continue
         try:
@@ -986,10 +987,43 @@ def doctor(controller, invoked=''):
     bundle=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
-            'native-event-owner.py','paper-search.py','research-strategy.py','research-evidence.py')
+            'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
+            'research-strategy.py','research-evidence.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())
+    peer_cat_dir = None
+    for env_k in ('LEMVO_PEER_CATALOG_DIR', 'P_ACCEPT_PRESETS_DIR'):
+        ev = str(os.environ.get(env_k) or '').strip()
+        if ev and (Path(ev).expanduser() / 'manifest.json').is_file():
+            peer_cat_dir = str(Path(ev).expanduser().resolve())
+            break
+    if peer_cat_dir is None:
+        for cand_cat in (Path.home() / '.lemvo' / 'peer-catalog',
+                         Path.home() / '.cache' / 'p-accept' / 'presets',
+                         Path.home() / '.local' / 'share' / 'lemvo' / 'peer-catalog'):
+            if (cand_cat / 'manifest.json').is_file():
+                peer_cat_dir = str(cand_cat.resolve())
+                break
+    peer_cat_usable = False
+    if peer_cat_dir:
+        try:
+            mdata = json.loads((Path(peer_cat_dir) / 'manifest.json').read_text(encoding='utf-8'))
+            for pre in (mdata.get('presets') or []):
+                if isinstance(pre, dict) and pre.get('filename') and (Path(peer_cat_dir) / str(pre['filename'])).is_file():
+                    peer_cat_usable = True
+                    break
+        except (OSError, ValueError):
+            peer_cat_usable = False
+    report['retrieval_capabilities'] = {
+        'paper_search': bool(report['bundle'].get('paper-search.py')),
+        'insightpro_client': bool(report['bundle'].get('insightpro-client.py')),
+        'peer_catalog_script': bool(report['bundle'].get('peer-catalog.py')),
+        'peer_catalog_dir': peer_cat_dir,
+        'peer_catalog_installed': bool(peer_cat_dir),
+        'peer_catalog_usable': peer_cat_usable,
+        'offline_ready_without_catalog': True,
+    }
     report['installed_candidates'] = []
     candidate_paths = [
         lemvo_home / 'current/templates/lemvo-run.sh',

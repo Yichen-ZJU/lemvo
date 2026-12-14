@@ -22,6 +22,7 @@ argument-hint: <topic-or-results-dir> [--venue <venue>] [--type technique|benchm
 
 - 技术/新方法论文 → `tech-paper-template`（思考模板表：背景→局限→关键思想→挑战→方法模块→贡献，Technique vs New Problem/Setting 定位，四点自洽检查）
 - Benchmark/评测论文 → `benchmark-paper-template`（五支柱：Research Gap / Construction Pipeline / Evaluation Framework / Empirical Findings / Companion Method）
+- **可选同会硬参照**：若本机已配置顶会同行目录（`LEMVO_PEER_CATALOG_DIR` / `P_ACCEPT_PRESETS_DIR`）或安装了独立 `p-accept`，可先用公开英文词跑 `peer-catalog.py search "<english topic>" --venue <V> --enrich 2`（或 `p-accept search-peers`）核对去年目标会议最相近的已录用论文并读摘要/方法段，校准基线与贡献边界（目录缺失时跳过）。
 
 **质量门**：四点自洽检查通过（挑战↔方法模块↔贡献一一对应）。
 
@@ -55,12 +56,13 @@ argument-hint: <topic-or-results-dir> [--venue <venue>] [--type technique|benchm
 
 **质量门**：verifier 的 result-provenance 审计无残留无源数字/图/表；每节写完做 reverse outlining 检验（topic sentence → thesis 映射干净）。
 
-### Stage 5 — 双审查（两个都要过）
+### Stage 5 — 双审查（两个都要过）+ 可选外部同行定标
 
 1. **证据严谨** → `reviewer` agent：FATAL/MAJOR/MINOR，unsupported claims、zombie sections、单源关键声明。FATAL 必须修，修完再审一轮。
 2. **写作品味** → `pre-submission-reviewer`（叙事力度遵循 `anti-defensive-writing`：贡献先行、必要 trade-off 准确交代、不选择性隐藏证据）：宏观逻辑/写作细节/语法/LaTeX/图质量 + AI 腔词汇 + 破折号滥用。段落流畅度存疑时，用 `research-paper-writing` 的 Paragraph Clarity Check（外部读者视角 + reverse outlining）复核。
+3. **可选 Stage 5.3 — 外部同行盲审定标（`P-Accept`，仅成稿后按需启用）**：完整 PDF 编译完成、通过 5.1/5.2 且用户需要目标顶会投稿站位与短板诊断，并已授权将稿件送入独立 `p-accept` 环境（Python ≥3.10）时，可运行 `p-accept evaluate --candidate paper.pdf --venue <V> --year <Y> --lang zh --out outputs/p-accept-report.pdf`。重点读取其 JSON/MD 报告里的具体实验短板、对决败因与 `veto_resistance` 风险，将可执行的证据缺口回流为补实验或文字收窄清单；**严禁把 $P(\text{Accept})$ 数值设为自动淘汰、换向或拒稿门槛**，也不在未成稿时频繁调用。若因闭源会议公开参考 PDF 不足 10 篇返回退出码 `2`，向用户展示缺失清单并退回内部双审，不做自动重试或静默降级协议。
 
-**质量门**：无 FATAL、无 CRITICAL；MAJOR 已修或显式记录为 known limitation。
+**质量门**：内部双审无 FATAL、无 CRITICAL；MAJOR 已修或显式记录为 known limitation（Stage 5.3 仅为作者定标参考，不作为硬门禁）。
 
 ### Stage 5.5 — AI 披露（必做）
 

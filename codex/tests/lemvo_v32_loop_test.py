@@ -2124,7 +2124,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.5.0')
+        self.assertEqual(snap['strategy_version'], '3.6.0')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])
@@ -2785,6 +2785,7 @@ class LemvoV32LoopTests(unittest.TestCase):
                 # 4) Probe budget exhaustion -> non-hijacking Pivot Brief + InsightPro prefetch
                 strategy.upsert_direction(
                     d_work, 'D_fail', title='Uniform Token Pruning', priority=1, status='probing',
+                    public_query='token pruning attention sink',
                     core_hypothesis='Uniform dropout suffices without sink retention',
                     entry_probe='Drop random 50% middle KV',
                     exit_criteria='Pivot if 2 probes drop accuracy',
@@ -3107,7 +3108,7 @@ class LemvoV32LoopTests(unittest.TestCase):
                 (d_out / 'research-state.yaml').write_text(shipped_state, encoding='utf-8')
                 (d_out / 'input.md').write_text('Continue.\n', encoding='utf-8')
                 os.chdir(str(d_out))
-                strategy.upsert_direction(d_out, 'D1', title='D1', status='probing', probe_budget=1, set_active=True)
+                strategy.upsert_direction(d_out, 'D1', title='D1', status='probing', public_query='multimodal hallucination mitigation', probe_budget=1, set_active=True)
                 strategy.upsert_direction(d_out, 'D2', title='D2', status='queued', probe_budget=2)
                 (d_out / 'logs/experiments.jsonl').write_text(
                     json.dumps({'exp_id': 'x0', 'direction_id': 'D1', 'family_id': 'f1', 'tier': 'T2', 'status': 'completed', 'split': 'dev', 'metric': 0.41, 'outcome': 'DISCARD'}) + '\n',
