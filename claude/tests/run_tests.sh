@@ -18,6 +18,7 @@ if [ -f "$REPO_ROOT/scripts/check-runtime-drift.py" ]; then
 fi
 
 TESTS=(
+  tests/lemvo_v37_test.py
   tests/ideation_blindtest_fixture_test.py
   tests/construction_context_test.py
   tests/runtime_policy_test.py

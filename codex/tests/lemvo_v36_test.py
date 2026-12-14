@@ -501,7 +501,7 @@ class LemvoV36Tests(unittest.TestCase):
             (root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in exps), encoding='utf-8')
 
             snap = self.strategy.analyze(root)
-            self.assertEqual(snap['strategy_version'], '3.6.0')
+            self.assertEqual(snap['strategy_version'], '3.7.0')
             self.assertEqual(snap['direction_frontier']['active_direction']['public_query'], 'visual contrastive decoding object hallucination')
             self.assertTrue(snap['direction_pivot_suggested'])
 
@@ -1129,6 +1129,12 @@ class LemvoV36Tests(unittest.TestCase):
         dead_port = sock.getsockname()[1]
         sock.close()
         dead_proxy = 'http://127.0.0.1:%d' % dead_port
+        import urllib.request
+        from unittest import mock
+        for guard in (mock.patch.object(urllib.request, '_opener', None),
+                      mock.patch.object(urllib.request, 'proxy_bypass', return_value=False)):
+            guard.start()
+            self.addCleanup(guard.stop)
         env_patch = {
             'http_proxy': dead_proxy,
             'https_proxy': dead_proxy,

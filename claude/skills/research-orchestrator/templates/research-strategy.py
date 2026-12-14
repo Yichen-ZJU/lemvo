@@ -34,7 +34,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
-VERSION = '3.6.0'
+VERSION = '3.7.0'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -3061,7 +3061,12 @@ def classify_fidelity(record):
     for k in _FIDELITY_CFG_STR_KEYS:
         if k in cfg:
             _collect_str_tokens(cfg.get(k), tokens)
+    cfg_actual = _ev.obj(record.get('effective_config'))
+    for key in ('eval_dataset', 'dataset', 'benchmark', 'provenance'):
+        _collect_str_tokens(cfg_actual.get(key), tokens)
     meta_blob = ' '.join(tokens)
+    if re.search(r'(?i)(?<![a-z])toy(?=[a-z])', meta_blob) and not cfg_actual.get('is_target_benchmark'):
+        return 'toy_or_micro', 'controlled_name_hint'
 
     m_toy = _SYNTHETIC_TOY_RE.search(meta_blob)
     if m_toy:
@@ -4627,6 +4632,16 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
                 prior_evs.append(ev)
 
         nb_evs = [ev for ev in matched_evs if not ev['is_baseline']]
+        # Collapse observations only after assigning activation windows.
+        groups = {}
+        for ev in nb_evs:
+            key = ev.get('attempt_key') or ('row', ev['seq_idx'])
+            if key not in groups:
+                groups[key] = dict(ev)
+            else:
+                for flag in ('bt', 'efficiency_win', 'positive_signal', 'probe_positive', 'observed_advance'):
+                    groups[key][flag] = bool(groups[key].get(flag) or ev.get(flag))
+        nb_evs = list(groups.values())
         cruns = len(nb_evs)
         bts = sum(1 for ev in nb_evs if ev['bt'])
         eff_wins = sum(1 for ev in nb_evs if ev['efficiency_win'])
@@ -5113,7 +5128,7 @@ def analyze(root=Path('.')):
                             finfo['efficiency_gains'].append('%s: %s' % (exp_id, charter_cost['efficiency_desc']))
                         _register_prediction_attempt(rec, fam, tier, exp_id, split, None, m_key, False, True, charter_cost)
                     if has_dir_tag and out_low_qual:
-                        q_is_base = bool(tier == 'T0' and ('baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_qual))
+                        q_is_base = _ev.baseline(rec) or bool(tier == 'T0' and ('baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_qual))
                         q_pos = bool(
                             charter_cost['charter_pass']
                             or charter_cost['efficiency_desc']
@@ -5121,6 +5136,7 @@ def analyze(root=Path('.')):
                         )
                         completed_run_events.append({
                             'seq_idx': len(completed_run_events),
+                            'attempt_key': _ev.attempt_key(rec),
                             'exp_id': exp_id,
                             'family_id': fam,
                             'direction_id': str(rec.get('direction_id') or '').strip(),
@@ -5282,7 +5298,7 @@ def analyze(root=Path('.')):
             if ep_scope not in scope_endpoint_baselines and merged_endpoints and not _is_rejected_or_invalid_baseline(rec):
                 scope_endpoint_baselines[ep_scope] = dict(merged_endpoints)
 
-            bt = is_breakthrough(
+            bt = not _ev.baseline(rec) and is_breakthrough(
                 rec, cur_val, noise_band, rec_dir,
                 declared_metrics=declared_metrics,
                 anchor_exp_id=cur_exp,
@@ -5335,7 +5351,7 @@ def analyze(root=Path('.')):
                 is_dup=is_dup_rec, anchor_val=cur_val, anchor_exp=cur_exp, anchor_fam=cur_fam, anchor_row=cur_row,
             )
             out_low_dir = str(rec.get('outcome') or rec.get('verdict') or '').strip().lower()
-            is_baseline_row = bool(
+            is_baseline_row = _ev.baseline(rec) or bool(
                 tier == 'T0' and (
                     'baseline' in exp_id.lower() or 'baseline' in fam.lower() or 'baseline' in out_low_dir
                 )
@@ -5358,10 +5374,11 @@ def analyze(root=Path('.')):
                 observed_marks[scope_key] = metric
             elif prior_mark is not None:
                 observed_marks.setdefault(scope_key, prior_mark)
-            positive = bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos or advanced)
+            positive = not is_baseline_row and bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos or advanced)
             probe_pos = bool(positive or _is_probe_positive_text(rec, out_low_dir))
             completed_run_events.append({
                 'seq_idx': len(completed_run_events),
+                'attempt_key': _ev.attempt_key(rec),
                 'exp_id': exp_id,
                 'family_id': fam,
                 'direction_id': str(rec.get('direction_id') or '').strip(),

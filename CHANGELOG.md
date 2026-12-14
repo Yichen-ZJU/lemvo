@@ -1,3 +1,7 @@
+# 3.7.0 · 2026-12-15
+
+Group repeated observations within direction windows, separate baseline evidence and evaluation conditions, preserve stage and receipt identities, support cooperative dispatch pause and scope research decisions to new evidence. Preserve retrieval status and redact malformed proxy credentials.
+
 ## 2026-12-14 (v3.6.0) — Lemvo Lens and Lemvo Peers
 
 - Use `lemvo-lens.py scout` for literature and mechanism cards, and `lemvo-peers.py search` for local accepted-paper comparisons. The existing clients, evidence records, and CLI options remain compatible.

@@ -507,6 +507,13 @@ def _resolve_milestone_sources(job, root, all_jobs=None):
                 rp = _resolve_job_path(v.strip(), root)
                 if rp not in prog_paths:
                     prog_paths.append(rp)
+    stages = job.get('stage_done_files')
+    if isinstance(stages, dict):
+        for v in stages.values():
+            if isinstance(v, str) and v.strip():
+                rp = _resolve_job_path(v.strip(), root)
+                if rp not in ms_paths:
+                    ms_paths.append(rp)
     for k in MILESTONE_KEYS:
         v = job.get(k)
         if isinstance(v, str) and v.strip():
@@ -828,10 +835,19 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
         'split': split,
         'metrics': metrics,
     }
+    facts = {}
+    for source in (src_dict, res_obj or {}):
+        for key in ('effective_config', 'arm_id', 'regime', 'protocol_id', 'role',
+                    'n_examples', 'dataset', 'checkpoint', 'sample_fingerprint'):
+            if key in source:
+                facts[key] = source[key]
+    if facts:
+        fp_payload.update(facts)
     fp = hashlib.sha256(
         json.dumps(fp_payload, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     ).hexdigest()
     out = {'milestone_id': mid, 'status': status, 'retracted': retracted, 'fingerprint': fp}
+    out.update(facts)
     if attempt_val is not None:
         out['attempt'] = attempt_val
     if ref_str:
@@ -988,7 +1004,22 @@ def extract_milestones(job, attempt, root, all_jobs=None):
         else:
             doc, _ = _load_bounded_json(mp)
             if doc is not None:
-                _parse_doc(doc, mp.parent)
+                mapping = job.get('stage_done_files')
+                stages = [str(k) for k, path in mapping.items()
+                          if isinstance(path, str) and _resolve_job_path(path, root) == mp] if isinstance(mapping, dict) else []
+                if stages and isinstance(doc, dict) and not ('milestones' in doc or 'completed_results' in doc):
+                    started = attempt.get('started_epoch') or job.get('started_epoch')
+                    try:
+                        if started and mp.stat().st_mtime < float(started):
+                            continue
+                    except (ValueError, TypeError, OSError):
+                        continue
+                    for stage in stages:
+                        entry = dict(doc, milestone_id=stage)
+                        _add_ms(_normalize_milestone_item(entry, stage, mp.parent, root,
+                                                         default_att, job=job, attempt=attempt))
+                else:
+                    _parse_doc(doc, mp.parent)
 
     return [by_id[mid] for mid in ordered_ids], unstarted, prog_meta
 

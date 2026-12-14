@@ -91,7 +91,13 @@ def _load_peer_catalog_module():
     return mod
 
 
+def _safe_error(err):
+    return re.sub(r'[^\\s/]+:[^\\s/@]+@', '[redacted]@', str(err))
+
+
 class InsightProError(RuntimeError):
+    http_status = None
+    transport = False
     """Raised when an InsightPro API configuration or request fails."""
 
 
@@ -271,6 +277,7 @@ def _http_request(method, url, payload_bytes=None, timeout=DEFAULT_TIMEOUT, retr
     last_err = None
     last_code = None
     for attempt in range(max(1, int(retries) + 1)):
+        last_code = None
         req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -307,7 +314,10 @@ def _http_request(method, url, payload_bytes=None, timeout=DEFAULT_TIMEOUT, retr
             if attempt >= retries:
                 break
         time.sleep(min(2.0, 0.25 * (2 ** attempt)))
-    raise InsightProError(last_err or 'Unknown request failure', )
+    failure = InsightProError(_safe_error(last_err or 'Unknown request failure'))
+    failure.http_status = last_code
+    failure.transport = last_code is None
+    raise failure
 
 
 _OUTAGE_ERROR_RE = re.compile(
@@ -317,6 +327,11 @@ _OUTAGE_ERROR_RE = re.compile(
 
 
 def _is_service_outage_error(exc):
+    if getattr(exc, 'transport', False):
+        return True
+    code = getattr(exc, 'http_status', None)
+    if code is not None:
+        return code >= 500 or code in (401, 403, 429)
     return bool(_OUTAGE_ERROR_RE.search(str(exc or '')))
 
 
@@ -424,9 +439,12 @@ class InsightProClient(object):
         except Exception as exc:
             self._record_ledger(
                 cmd_label, method, full_url, api_path, clean_params,
-                'error', error=str(exc),
+                'error', error=_safe_error(exc),
             )
-            raise InsightProError('InsightPro request failed (%s): %s' % (api_path, exc))
+            failure = InsightProError('InsightPro request failed (%s): %s' % (api_path, _safe_error(exc)))
+            failure.http_status = getattr(exc, 'http_status', None)
+            failure.transport = getattr(exc, 'transport', False)
+            raise failure from None
 
         sha = hashlib.sha256(raw_bytes).hexdigest()
         _atomic_write_bytes(self.snapshots_dir / ('%s.json' % sha), raw_bytes)
@@ -614,7 +632,7 @@ class InsightProClient(object):
                     if canon_ax:
                         seen_arxiv.add(canon_ax)
             except InsightProError as exc:
-                if 'HTTP 404' in str(exc):
+                if exc.http_status == 404 or (exc.http_status is None and not exc.transport and re.match(r'^HTTP 404\\b', str(exc))):
                     unindexed_arxiv_ids.append(pid_raw)
                     continue
                 errors.append('enrich(%s): %s' % (pid_raw, exc))

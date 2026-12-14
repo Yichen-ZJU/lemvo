@@ -242,9 +242,12 @@ enqueue_steer() {  # $1=内容来源文件（只读复制） $2=标签；输出�
 
 # ── 子命令 ──
 case "$CMD" in
+  pause) touch .lemvo-paused; exit $?;;
+  unpause) rm -f .lemvo-paused; exit $?;;
   supervise)
     shift 2
     exec python3 "$RUNTIME_SUPPORT" supervise "$SELF" "$@";;
+  stage-ready) [ ! -f .lemvo-paused ]; exit $?;;
   track)
     shift 2
     python3 "$RUNTIME_CONTRACT" track "$@"; exit $?;;
@@ -635,6 +638,7 @@ fi
 
 # ── advance（owner 活跃=提交请求；无 owner=锁下与主循环同一步骤）──
 if [ "$CMD" = "advance" ]; then
+  if [ -f .lemvo-paused ]; then echo "paused; unpause before advance"; exit 0; fi
   MSG="${3:-}"
   if owner_alive; then
     touch "$REQ_ADV"
@@ -789,6 +793,9 @@ maybe_reexec_current() {
 TURN=0; FAILS=0; PROTO_NOSID=0
 echo 0 > .lemvo-turn-count
 while :; do
+  if [ -f .lemvo-paused ]; then
+    set_status "PAUSED|manual"; sleep "$POLL"; continue
+  fi
   maybe_reexec_current
   unset LEMVO_RESOURCE_WAKE LEMVO_IDLE_DELIVERED_CONDITION
   # 模式与终态
@@ -958,6 +965,7 @@ PY
     [ "$WAKE" != "ready" ] && export LEMVO_RESOURCE_WAKE="$WAKE"
   fi
 
+  if [ -f .lemvo-paused ]; then TURN=$((TURN - 1)); continue; fi
   begin_turn || exit 4
   assemble_step_message || { set_status "BLOCKED|instruction-contract"; exit 4; }
   dispatch_step; rc=$?

@@ -281,12 +281,47 @@ def invalid(row):
 # Orthogonal axes. A test split never supplies a dev score, even where both
 # values appear on the same report. No assumptions about importance of datasets.
 AXES = (('dataset', 'benchmark', 'dataset_id', 'eval_dataset'),
-        ('eval_size', 'n_eval', 'eval_samples', 'eval_n', 'num_eval_examples'),
+        ('eval_size', 'n_eval', 'eval_samples', 'eval_n', 'num_eval_examples', 'n_examples'),
         ('model', 'model_id', 'model_name'), ('protocol_id', 'eval_version'),
-        ('metric_unit', 'unit'))
+        ('metric_unit', 'unit'), ('regime', 'eval_condition'),
+        ('sample_fingerprint', 'eval_set_hash'))
+
+
+def evaluation_view(row):
+    cfg = obj(field(row, 'effective_config'))
+    view = dict(row)
+    for axis in AXES:
+        val = field(cfg, *axis)
+        if val is not None:
+            view[axis[0]] = val
+    return view
+
+
+def baseline(row):
+    role = str(field(row, 'role', 'arm_role') or '').lower()
+    if role:
+        return role in ('baseline', 'reference', 'control')
+    cfg = obj(field(row, 'effective_config'))
+    if cfg.get('adapter') or field(row, 'intervention_id', 'method_signature'):
+        return False
+    ident = str(field(row, 'exp_id') or '').lower()
+    return bool(re.search(r'(?:^|[-_|])baseline(?:$|[-_|])', ident)
+                or ('adapter' in cfg and cfg['adapter'] is None
+                    and re.search(r'(?:^|[-_|])(?:base|vanilla|raw)(?:$|[-_|])', ident)))
+
+
+def attempt_key(row):
+    cfg = obj(field(row, 'effective_config'))
+    method = field(row, 'method_signature', 'intervention_id', 'prediction_id')
+    arm = field(row, 'arm_id') or cfg.get('arm')
+    ref = method or field(row, 'run_id', 'job_id')
+    if not ref:
+        return None
+    return digest([ref, arm, cfg.get('intervention_config'), cfg.get('adapter')])
 
 
 def scope_contract(row):
+    row = evaluation_view(row)
     ref = field(row, 'eval_contract')
     name = canonical(ref) if isinstance(ref, (list, dict)) else str(ref or 'default')
     extra = [(axis[0], field(row, *axis)) for axis in AXES]
@@ -296,6 +331,7 @@ def scope_contract(row):
 
 def compatible(a, b):
     """Unknown axes do not contradict. Explicitly conflicting ones never pair."""
+    a, b = evaluation_view(a), evaluation_view(b)
     for axis in AXES + (('eval_contract',), ('split',), ('metric_name',),
                         ('direction',), ('seed',), ('eval_seed',)):
         l, r = field(a, *axis), field(b, *axis)
@@ -326,7 +362,10 @@ def reference_matches(row, other):
         return False
     rid = reference_id(row)
     aliases = run_ids(other)
-    if not aliases or rid not in aliases or run_ids(row) & aliases:
+    distinct = (rid == other.get('exp_id') and row.get('exp_id') and row['exp_id'] != rid
+                and field(row, 'arm_id') and field(other, 'arm_id')
+                and row['arm_id'] != other['arm_id'])
+    if not aliases or rid not in aliases or (run_ids(row) & aliases and not distinct):
         return False
     name = field(row, 'comparator')
     if isinstance(name, str) and re.fullmatch(r'[\w.-]+', name.strip()):
@@ -428,7 +467,7 @@ def brief(events, primary=None, active=None, issues=(), unassigned=()):
         key == primary, groups[key]['active'], groups[key]['last']), reverse=True)
 
     def short(ev):
-        data = {'id': str(ev['exp_id'])[:100], 'value': ev.get('metric'),
+        data = {'baseline_observation': bool(ev.get('is_baseline')), 'id': str(ev['exp_id'])[:100], 'value': ev.get('metric'),
                 'direction_id': ev.get('direction_id'), 'purpose': ev.get('purpose'),
                 'outcome': str(ev.get('outcome') or '')[:120], 'ci': ev.get('ci'),
                 'paired_with': ev.get('comparison'), 'baseline': ev.get('baseline'),
@@ -558,8 +597,24 @@ def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
         return named
 
     new_values = bool(token and token not in (prior.get('value_keys') or []))
-    named_hit = new_values and any(relevant(name) for name, val in values)
+    def relevant_scope(row):
+        view = evaluation_view(row)
+        split = str(field(view, 'split') or '').lower()
+        held = re.search(r'\b(?:held out|heldout|test|validation|dev)\b|留出集|测试集', goal_words)
+        real = re.search(r'\breal(?: world)?\b|真实', goal_words)
+        if held and split in ('train', 'training'):
+            return False
+        if real and not re.search(r'synthetic|controlled|合成|受控', goal_words):
+            if re.search(r'synthetic|toy|合成', str(field(view, 'dataset', 'benchmark', 'provenance') or ''), re.I):
+                return False
+        return True
+
+    reports = metrics if isinstance(metrics, list) else [metrics]
+    named_hit = new_values and any(isinstance(item, dict) and relevant_scope(item)
+        and any(relevant(k) for k, v in metric_values(item)) for item in reports)
     def addresses_target(r):
+        if not relevant_scope(r):
+            return False
         if invalid(r) or pending(r):
             return False
         if any(relevant(k) for k, v in metric_values(field(r, 'metrics'))):
@@ -573,8 +628,8 @@ def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
                 or field(r, 'probe_validated') is True)
 
     direct = any(addresses_target(r) for r in rows)
-    changed = bool(direct or named_hit)
-    idle_work = bool(work and not launched)
+    changed = bool(direct or (not rows and named_hit))
+    idle_work = bool(work and (not launched or rows or values))
     streak = int(prior.get('work_since_target') or 0)
     side = int(prior.get('ancillary_turns') or 0)
     if changed:

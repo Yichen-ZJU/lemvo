@@ -59,3 +59,9 @@ python3 "$T/research-strategy.py" direction-pivot --root . --from A --to B \
 - **Lemvo Lens** 将论文查询与 [InsightPro](https://github.com/Einsia/InsightPro) 提供的机制卡片整合到研究工作单中。网络查询只用可公开的词。离线时继续使用已有材料。
 - **Lemvo Peers** 在本地检索 [P-Accept](https://github.com/mikutyan4/P-Accept) 格式的已录用论文目录。默认搜索无需联网。`--enrich` 会向论文检索服务查询公开题名或编号。仅在用户授权外部处理稿件后，`lemvo-peers.py evaluate` 可调用另行安装的 `p-accept`，参数和退出码沿用外部程序。自动预取不会提交稿件。
 - 旧版 `insightpro-client.py` 与 `peer-catalog.py` 命令继续可用。旧项目的配置、证据账本和方向记录无需迁移。
+
+## Lemvo 3.7 · Results and decisions
+
+Keep the implementation in flight until relevant evidence changes its premise. Group repeated measures of a method by stable method_signature and arm_id when available. Label baseline observations with role=baseline. Include actual evaluation data, split, regime, sample identity and protocol in effective_config. Missing metadata remains a limitation, never a launch veto. Compare alternative explanations using a discriminating intervention when useful. Carry useful negatives forward with their scope.
+
+Use lemvo-run.sh pause PROJECT to defer new dispatch at a safe boundary. Existing work continues. For an owned multi-stage script use bash "$RUNNER" stage-ready "$PROJECT" || exit 75 before starting each queued stage, with the caller retaining the pending step for resubmission. Unpause with lemvo-run.sh unpause PROJECT. External jobs, independent schedulers and existing uninstrumented chains remain outside this control. No memory release or process suspension is implied.

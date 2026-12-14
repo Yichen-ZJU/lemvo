@@ -462,18 +462,37 @@ def _has_active_job(raw_jobs):
     return False
 
 
-def pending_receipts_context(max_items=10):
+def research_handoff(brief, receipts):
+    updated = any(r.get('trigger') in ('job-terminal', 'job-milestone') for r in receipts)
+    lead = ('Read changed results for the affected branch before committing to downstream work. '
+            if updated else 'Continue unfinished implementation while its premise holds. ')
+    return lead + (
+        'Keep independent work moving. Use the original question and what the evidence changed to choose and execute the most useful action now. '
+        'Distinguish sample counts from split labels. Report measured differences descriptively unless uncertainty was tested. '
+        'Do not infer missing counts or unreported protocol details without stating assumptions. '
+        'A baseline contrast can reveal a puzzle without proving a treatment works. Preserve the conditions and compare plausible explanations. '
+        'When local variants repeat the same answer, build a mechanism or test a prediction that separates those explanations. '
+        'A simpler solution, scoped negative, transfer test or synthesis can be valuable. No separate review form. '
+        'For dependent stages launch only what can be decided now, hand results back before scheduling contingent work. '
+        'Check .lemvo-paused before starting queued stages. Full delivered evidence is in this turn work-unit.json and the original receipts.')
+
+
+def pending_receipts_context(max_items=20, batch=None):
     d = Path('.lemvo-receipts')
     if not d.is_dir():
         return []
     out = []
     keys = (
-        'name', 'run_id', 'trigger', 'status', 'exit_code', 'event_key',
+        'job_id', 'attempt_id', 'name', 'run_id', 'trigger', 'status', 'exit_code', 'event_key',
         'done_file', 'result_file', 'metrics', 'result',
         'milestones', 'milestone_count', 'has_retraction', 'unstarted_remaining',
         'advisory_kind', 'job_telemetry', 'alternatives',
     )
-    for p in sorted(d.glob('*.json')):
+    paths = sorted(d.glob('*.json'))
+    if batch and batch.is_file():
+        names = {Path(line).name for line in batch.read_text(encoding='utf8').splitlines()}
+        paths = [p for p in paths if p.name in names]
+    for p in paths:
         obj = load(p)
         if not isinstance(obj, dict) or obj.get('consumed', True):
             continue
@@ -2034,8 +2053,7 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
             not exact_match
             and old_v.get('evidence_digests') == ev_digests
             and old_dec in ('DORMANT_AND_PIVOT', 'REQUEST_USER_DECISION')
-            and not pending_receipts
-            and (
+                and (
                 old_v.get('context_digest') is None
                 or old_v.get('context_digest') == context_digest
             )
@@ -3437,7 +3455,7 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
                             and int(act_dir_obj.get('non_breakthrough_streak') or 0) >= diag_limit)
                         or (not frontier.get('exists') and int((strategy or {}).get('incremental_streak') or 0) >= diag_limit))
     review_interval = audit_thr if drift else diag_limit
-    if (not has_live_job and not triggers and not pending_receipts and (drift or disconnected)
+    if (not has_live_job and not triggers and (drift or disconnected)
             and age >= cont_until and (not sv_state.get('last_project_review') or
             work_total - int(sv_state['last_project_review'].get('turn') or 0) >= review_interval
             or diag_n - int(sv_state['last_project_review'].get('diag') or 0) >= diag_limit)):
@@ -3931,7 +3949,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         or bool((strategy.get('direction_frontier') or {}).get('exists'))
     ))
     jobs = jobs_context()
-    pending_receipts = pending_receipts_context()
+    pending_receipts = pending_receipts_context(batch=td/'job-batch.list')
     has_pending_receipts = bool(pending_receipts)
     raw_jobs = _raw_jobs_list()
     pre_turn_job_ids = sorted(set(_job_run_id(j) for j in raw_jobs if _job_run_id(j)))
@@ -4606,7 +4624,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     and kind_low not in ('confirmation', 'replication', 'reproduction'))
     open_choice = (open_handoff and not has_pending_receipts
                    and not (isinstance(last, dict) and last.get('status') == 'waiting'))
-    use_open_packet = bool((open_choice or (open_handoff and has_pending_receipts)) and revisable_origin)
+    continuing_impl = kind_low in ('implementation', 'debug', 'repair') and not supervisor_verdict and not any(
+        r.get('trigger') in ('job-terminal', 'job-milestone') for r in pending_receipts)
+    use_open_packet = not continuing_impl and bool((open_choice or (open_handoff and has_pending_receipts)) and revisable_origin)
     packet = task
     assignment = 'Use the dispatch and current evidence to carry out the assigned work, then hand back useful changes/results.'
     if use_open_packet:
@@ -4653,6 +4673,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
     brief = (strategy or {}).get('evidence_brief') or {}
+    if open_handoff:
+        if pending_receipts:
+            parts.append('Complete batch: %s/work-unit.json (delivered_receipts). Inspect relevant omitted arms before deciding.' % td)
+        parts.append(research_handoff(brief, pending_receipts))
     if strategy_issue:
         parts.append('Strategy summary unavailable (%s). Use the original ledger and receipts. '
                      'Keep prior results and unresolved questions. Do not infer a fresh project, '
@@ -5203,6 +5227,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if has_ip_hits:
                 ip_flag_hint = ' --lens-status checked_hits --lens-checked'
             elif ip_errors:
+                piv_lines.append('LEMVO LENS PREFETCH UNAVAILABLE; use the available local sources.')
                 ip_flag_hint = ' --lens-status unavailable'
             elif not ip_disabled and isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('searched'):
                 ip_flag_hint = ' --lens-status checked_empty --lens-checked'

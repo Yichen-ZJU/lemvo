@@ -361,7 +361,7 @@ class Owner:
 
     def dispatch_blocked(self, wake=None):
         """Enforce WAIT/HOLD/BLOCKED-USER, guided mode, and authorized USD cap pre-dispatch."""
-        if self.stopped():
+        if self.stopped() or (self.root / '.lemvo-paused').exists():
             return 'owner_paused_no_further_dispatch', 'stop_or_pause_file'
         kind, reason = _contract_state(self.root)
         if kind in ('hard', 'done'):
