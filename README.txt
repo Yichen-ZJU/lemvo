@@ -13,8 +13,13 @@ Languages
 
 Reading the site
   index.html, styles.css and app.js provide navigation and interaction.
-  #orchestrator, #lens and #peers open the three research engine views.
-  #continuity explains the run modes. #start opens the installation guide.
+  #orchestrator explains the two loops. #routes has four starting points.
+  #literature shows the principles of #lens and #peers side by side.
+  #experiments describes Experiment Forge and Autoresearch.
+  #decisions illustrates how evidence can change the research plan.
+  #continuity covers registered jobs, handoff, recovery and run modes.
+  #writing connects claims, figures and the experiments behind them.
+  #start opens the installation guide for both CLIs.
   #skills opens the optional, searchable skill catalog.
   assets/flow.js draws the moving strands of the research loops.
   The animation pauses offscreen and respects reduced motion.

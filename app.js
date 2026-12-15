@@ -31,7 +31,9 @@ const ico=(name,w=18)=>`<svg width="${w}" height="${w}" viewBox="0 0 24 24" aria
 const ext=(url,text,cl='text-link')=>`<a class="${cl}" href="${url}" target="_blank" rel="noopener noreferrer">${text} ${ico('out',15)}</a>`;
 const brand=`<a href="#main" class="brand"><img src="assets/logo.png" width="40" height="40" alt="">Lemvo<span>.</span></a>`;
 const kicker=(num,txt)=>`<div class="section-label"><span>${num} /</span> ${txt}</div>`;
-const ids=['workflow','walkthrough','continuity','start'];
+const ids=['workflow','literature','walkthrough','continuity','writing','start'];
+const skill=name=>base+'codex/skills/'+name+'/SKILL.md';
+const ref=name=>base+'codex/skills/research-orchestrator/references/'+name+'.md';
 const engines=['Orchestrator','Lemvo Lens','Lemvo Peers'];
 const anchors=['orchestrator','lens','peers'];
 const files=['SKILL.md','templates/lemvo-lens.py','templates/lemvo-peers.py'];
@@ -49,6 +51,74 @@ function seal(k){
 const engineSwitch=(name)=>`<div class="switch" role="group" aria-label="${t.change}">${['claude','codex'].map((v,i)=>`<button id="${name}-${v}" data-engine="${v}" aria-pressed="${!i}">${i?'Codex CLI':'Claude Code'}</button>`).join('')}</div>`;
 const codeblock=id=>`<div class="codeblock"><div class="codebar"><span>${ico('terminal',16)} Bash</span><button data-copy="${id}">${ico('copy',15)} ${t.copy}</button></div><pre><code id="${id}"></code></pre></div>`;
 const license=[['autoresearch','karpathy/autoresearch'],['Feynman','Companion-Inc/feynman'],['AI Research Skills','Orchestra-Research/AI-Research-SKILLs'],['InsightPro','Einsia/InsightPro'],['P-Accept','mikutyan4/P-Accept']];
+// Small engraved diagrams use the same line and color language as the cover.
+function orb(n){
+ const strokes=Array.from({length:17},(_,i)=>n?
+ `<ellipse cx="${36+i*1.7}" cy="46" rx="21" ry="33" transform="rotate(-38 50 46)"/>`:
+ `<ellipse cx="48" cy="48" rx="17" ry="36" transform="rotate(${i*10.59} 48 48)"/>`).join('');
+ return `<svg aria-hidden="true" viewBox="0 0 96 96" stroke="currentColor" fill="none">${strokes}</svg>`;
+}
+function motif(n){
+ let lines='';
+ for(let i=0;i<13;i++){
+  lines+=n?`<path d="M5 ${18+i*2.2}C19 ${-7+i*4} 42 ${70-i*4} 60 ${14+i*2.2}"/>`:`<path d="M${7+i*3.25} 50l10 -36"/>`;
+ }
+ return `<svg aria-hidden="true" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.2">${lines}</svg>`;
+}
+function trajectory(){
+ let lines='';
+ for(let i=0;i<=14;i++){
+  const a=i/14;
+  lines+=`<path d="M60 57C102 ${57-a*73} 139 ${57-a*42} 180 57S260 ${57+a*62} 300 57S380 ${57-a*66} 420 57" stroke="${i<7?'#d4421b':'#13685b'}"/>`;
+ }
+ return `<svg aria-hidden="true" viewBox="0 0 480 124" fill="none" stroke-width="1.15" stroke-linecap="round">
+   <path d="M60 57H420M420 64V89Q420 110 397 110H83Q60 110 60 89V72m-5 6 5-6 5 6" stroke="#849b91" stroke-dasharray="3 4"/>
+   ${lines}
+   ${[60,180,300,420].map((x,i)=>`<circle cx="${x}" cy="57" r="8" fill="${i===1?'#d4421b':'#13685b'}" stroke="#fafaf2" stroke-width="3"/>`).join('')}
+ </svg>`;
+}
+function pulse(i){
+ let paths='';
+ for(let j=-6;j<=6;j++){
+  const h=j*(i===1?.31:3.7);
+  paths+=`<path d="M0 39H14Q42 ${39+h*2} 70 39T126 39T182 39H220" />`;
+ }
+ return `<svg aria-hidden="true" viewBox="0 0 220 78" fill="none" stroke="currentColor" stroke-width=".9">
+ ${paths}<circle r="5.7" cx="14" cy="39" stroke="var(--paper)" stroke-width="2" fill="currentColor"/></svg>`;
+}
+function paperArtwork(){
+ const textLines=(x,y,w,n)=>Array.from({length:n},(_,i)=>`<rect x="${x}" y="${y+i*10}" width="${w*(i===n-1?.63:i%4===2?.9:1)}" height="2.8" rx="1.4" fill="#73877e" opacity=".49"/>`).join('');
+ let mesh='';
+ for(let j=0;j<23;j++){
+  const a=j/22;
+  mesh+=`<path d="M98 ${298-a*37} C133 ${322-a*30} 182 ${160+a*120} 216 255 S284 ${229+a*143} 324 ${217+a*9}" fill="none" stroke="${j<10?'#cd461e':'#13685b'}" stroke-width="1.15"/>`;
+ }
+ return `<figure>
+  <svg viewBox="0 0 560 510" aria-hidden="true" fill="none">
+    <g stroke="#8faba0" stroke-width="1.2"><rect x="42" y="74" width="302" height="380" fill="#d6dfd4" transform="rotate(-9 193 264)"/><rect x="56" y="58" width="302" height="391" fill="#edf0e5" transform="rotate(-4 207 254)"/><rect x="72" y="43" width="292" height="393" fill="#fffef7"/></g>
+    <path d="M96 71h243M96 403h243" stroke="#89a097"/>
+    <rect x="97" y="91" width="198" height="10" fill="#193c36"/><rect x="97" y="110" width="136" height="10" fill="#193c36"/>
+    <rect x="97" y="135" width="50" height="4" fill="#d4421b"/>${textLines(97,156,231,4)}
+    <path d="M97 206v107h231" stroke="#8da398"/>${mesh}
+    ${textLines(97,332,111,6)}${textLines(226,332,104,6)}
+    <path d="M180 409h54" stroke="#d4421b" stroke-width="3"/>
+    ${[[302,96],[324,219],[315,363]].map(([x,y],i)=>`<g stroke="${i===1?'#cd461e':'#13685b'}" fill="none"><path d="M${x} ${y}H400l12 -12h117"/><circle cx="${x}" cy="${y}" r="5" fill="var(--paper)" stroke-width="2.5"/></g>`).join('')}
+  </svg>
+  ${t.paperLabels.map((label,i)=>`<span class="sheet-label sheet-${i}">${label}</span>`).join('')}
+ </figure>`;
+}
+function fan(){
+ let strokes='';
+ for(let i=0;i<4;i++){
+   const y=36+i*100;
+   for(let j=0;j<8;j++){
+     const k=j*3;
+     strokes+=`<path d="M9 186C${90-k} ${186+2*k-20} ${56-k} ${y+2*k-20} 147 ${y}" stroke="${i%2===1?'#13685b':'#d4421b'}"/>`;
+   }
+   strokes+=`<circle cx="147" cy="${y}" r="5" stroke="var(--paper)" stroke-width="1.8" fill="${i%2===1?'#13685b':'#d4421b'}"/>`;
+ }
+ return `<svg viewBox="0 0 158 372" preserveAspectRatio="none" aria-hidden="true" fill="none" stroke-width="1">${strokes}<circle cx="9" cy="186" r="6" fill="var(--ink)" stroke="var(--paper)" stroke-width="2"/></svg>`;
+}
 q('#app').innerHTML=`
 <a class="skip" href="#main">${t.skip}</a>
 <header id="header"><div class="wrap head">
@@ -74,20 +144,69 @@ ${brand}
     <path d="M157 104h90l55 92M850 578h-93l-62-95" fill="none" stroke="currentColor" stroke-width="1.2"/>
     <g fill="#f8f7f2" stroke-width="3"><circle cx="302" cy="196" r="6" stroke="#cd411c"/><circle cx="695" cy="483" r="6" stroke="#0e5852"/></g>
    </svg>
-   <figcaption><a href="#orchestrator"><b>01</b> ${t.figure[0]}</a><a href="#orchestrator"><b>02</b> ${t.figure[1]}</a></figcaption>
+   <figcaption><a href="#optimize"><b>01</b> ${t.figure[0]}</a><a href="#reflect"><b>02</b> ${t.figure[1]}</a></figcaption>
    <button id="motion" aria-label="${t.motion[0]}">${ico('pause',14)}</button>
  </figure>
 </section>
-<section class="wrap engines" id="workflow" aria-label="${t.engineNav}">
- <div class="selector" role="group" aria-label="${t.engineNav}" id="capabilities">
-  ${t.modules.map(([label],i)=>`<button data-module="${i}" aria-pressed="${!i}" aria-controls="instrument">
-  ${seal(i)}<span><b>${engines[i]}</b><small>${label}</small></span>${ico('arrow',20)}</button>`).join('')}
+<div class="wrap selector" id="capabilities">
+ ${engines.map((name,i)=>`<a data-module="${i}" href="#${anchors[i]}">${seal(i)}<span><b>${name}</b><small>${t.strap[i]}</small></span>${ico('arrow',20)}</a>`).join('')}
+</div>
+<section class="wrap feature" id="workflow">
+ <div class="split decision" id="orchestrator">
+  <div>${kicker('01','Orchestrator')}
+   <h2>${t.overview}</h2><p class="body">${t.lead}</p>
+   <div class="links">${ext(skill('research-orchestrator'),t.protocol)}<a class="text-link" href="#routes">${t.nextRoute} ${ico('arrow',16)}</a></div>
+  </div>
+  <div class="two-loops">
+   ${t.loops.map(([label,question,body],i)=>`<article id="${i?'reflect':'optimize'}">${orb(i)}
+     <div><div class="micro">${label}</div><h3>${question}</h3><p>${body}</p></div></article>`).join('')}
+  </div>
  </div>
- <div class="split engine-detail" id="instrument" aria-live="polite"></div>
+ <div class="entry" id="routes">
+  <div class="entry-top"><h3>${t.routeTitle}</h3>
+   <div class="entry-tabs" role="group" aria-label="${t.routeTitle}">${t.routes.map(([label],i)=>`<button aria-controls="route-output" data-route="${i}">${label}</button>`).join('')}</div>
+  </div>
+  <div id="route-output" aria-live="polite"></div>
+ </div>
+</section>
+<section id="literature" class="tinted">
+ <div class="wrap feature">
+  <div class="section-intro">${kicker('02',t.literature)}<h2>${t.litTitle}</h2><p class="body">${t.litLead}</p></div>
+  <div class="duet">
+   ${t.tools.map(([tag,body,labels],i)=>`<article id="${anchors[i+1]}">
+    <a class="tool-name" href="${base+'codex/skills/research-orchestrator/'+files[i+1]}" target="_blank" rel="noopener noreferrer"><span>${engines[i+1]}</span>${ico('out',19)}</a>
+    <div class="sketch" aria-hidden="true">${drawing(i+1)}</div>
+    <div class="legends">${labels.map(x=>`<span>${x}</span>`).join('')}</div>
+    <h3>${tag}</h3><p>${body}</p>
+   </article>`).join('')}
+  </div>
+  <aside class="method-note">${seal(0)}<div><h3>${t.extra[0]}</h3><p>${t.extra[1]}</p></div>
+   ${ext(base+'codex/skills/shared-references/paper-to-method.md',t.method)}</aside>
+ </div>
+</section>
+<section class="wrap feature" id="experiments">
+ <div class="split labpack">
+  <div>${kicker('03',t.experiment)}
+   <h2>${t.experimentTitle}</h2><p class="body">${t.experimentLead}</p>
+   <div class="mini-feature">${ext(skill('experiment-forge'),'Experiment Forge')}<p>${t.forge}</p></div>
+   <div class="mini-feature">${ext(skill('autoresearch'),'Autoresearch')}<p>${t.auto}</p></div>
+  </div>
+  <figure class="bundle">
+   <figcaption class="fig-head"><strong>${t.notebook}</strong><span>Experiment Forge</span></figcaption>
+   <div class="bundle-trace">${trajectory()}<div>${t.art.map(n=>`<span>${n}</span>`).join('')}</div></div>
+   ${t.files.map(([label,desc],i)=>`<div class="bundle-file"><div><code>${['prepare.py','train.py','program.md','results.tsv'][i]}</code><small>${t.fileTags[i]}</small></div><p><b>${label}</b> · ${desc}</p></div>`).join('')}
+  </figure>
+ </div>
+ <div class="checks">${t.checks.map(([title,body],i)=>`<article>${motif(i)}<div><h3>${title}</h3><p>${body}</p></div></article>`).join('')}</div>
+ <div class="fork" id="decisions">
+  <div><div class="micro">${t.forkLabel}</div><h2>${t.forkTitle}</h2><p class="body">${t.forkIntro}</p></div>
+  ${fan()}
+  <div class="outcomes">${t.forks.map(([label,desc])=>`<article><h3>${label}</h3><p>${desc}</p></article>`).join('')}</div>
+ </div>
 </section>
 <section class="study" id="walkthrough">
  <div class="wrap section" id="demo-player">
-  <div class="studynav">${kicker('02',t.section)}
+  <div class="studynav">${kicker('04',t.section)}
    <div class="case-picker" role="group" aria-label="${t.pick}">
     <button data-study="post-training" aria-controls="study-intro study-panel">${t.postLabel}</button>
     <button data-study="visual-opd" aria-controls="study-intro study-panel">${t.opdLabel}</button>
@@ -111,12 +230,35 @@ ${brand}
   <div id="data-detail" hidden></div>
  </div>
 </section>
-<section id="continuity" class="section wrap split continuity">
-<div>${kicker('03',t.control)}<h2>${t.modeTitle}</h2><p class="body">${t.modeText}</p><div class="links">${ext(tree+'console/',t.console)} ${ext(tree+'desktop/',t.windows)}</div></div>
-<div class="modes">${t.modes.map((x,i)=>`<div class="mode"><span class="modeFigure"></span><div><div class="mode-title"><h3>${x[0]}</h3><code>${i?'unattended':'guided'}</code></div><p>${x[1]}</p></div></div>`).join('')}</div>
+<section class="feature wrap" id="continuity">
+ <div class="section-intro">${kicker('05',t.continuity)}
+  <h2>${t.continueTitle}</h2><p class="body">${t.continueLead}</p>
+ </div>
+ <ol class="events">
+  ${t.events.map(([title,desc],i)=>`<li>${pulse(i)}<h3>${title}</h3><p>${desc}</p></li>`).join('')}
+ </ol>
+ <div class="project-log">
+  <h3>${t.memoryTitle}</h3>
+  <div>${t.memory.map((desc,i)=>`<p><code>${['research-state.yaml','findings.md','logs/experiments.jsonl'][i]}</code><span>${desc}</span></p>`).join('')}</div>
+  <div class="refs">${ext(ref('work-units'),t.handoff)}${ext(ref('runtime-recovery'),t.recovery)}</div>
+ </div>
+ <div class="split controls-grid" id="run-modes">
+  <div><h2>${t.modeTitle}</h2><p class="body">${t.modeText}</p><div class="links">${ext(tree+'console/',t.console)} ${ext(tree+'desktop/',t.windows)}</div></div>
+  <div class="modes">${t.modes.map((x,i)=>`<div class="mode"><span class="modeFigure"></span><div><div class="mode-title"><h3>${x[0]}</h3><code>${i?'unattended':'guided'}</code></div><p>${x[1]}</p></div></div>`).join('')}</div>
+ </div>
 </section>
-<section class="setup" id="start"><div class="wrap section split"><div id="engines">${kicker('04',t.setup)}
- <h2>${t.setupTitle}</h2><p class="body">${t.setupText}</p>${ext(manual+'#quickstart',t.guide)}
+<section id="writing" class="manuscript">
+ <div class="wrap feature split">
+  <div class="paper-art">${paperArtwork()}</div>
+  <div>${kicker('06',t.writing)}
+   <h2>${t.writingTitle}</h2><p class="body">${t.writingLead}</p>
+   <div class="paper-path">${t.paper.map(([head,desc],i)=>`<article><span aria-hidden="true">0${i+1}</span><div><h3>${head}</h3><p>${desc}</p></div></article>`).join('')}</div>
+   <div class="links">${t.paperLinks.map((label,i)=>ext(skill(['paper-narrative','paper-production','pre-submission-reviewer'][i]),label)).join('')}</div>
+  </div>
+ </div>
+</section>
+<section class="setup" id="start"><div class="wrap section split"><div id="engines">${kicker('07',t.setup)}
+ <h2>${t.setupTitle}</h2><p class="body">${t.setupText}</p><div class="links">${ext(manual+'#quickstart',t.guide)}${ext(base+'docs/USAGE'+(lang==='zh'?'.zh-CN':'')+'.md',t.shell)}</div>
  </div><div class="install">
  ${engineSwitch('install')}${codeblock('install-code')}
  <p>${t.say}</p><blockquote>${t.prompt}</blockquote>
@@ -158,31 +300,14 @@ document.addEventListener('keydown',ev=>{
 function updateLinks(){
  all('[data-lang]').forEach(a=>{a.href='?lang='+a.dataset.lang+location.hash});
 }
-const paths=new Map([
- ['research-tools','lens'],['example','walkthrough'],['writing','orchestrator'],['run-modes','continuity'],
- ['install','start'],['direction-panel','orchestrator'],['writing-title','orchestrator'],['prepare','lens'],
- ['narrative-lenses-title','orchestrator'],['continuity-title','continuity'],['reflect','orchestrator'],
- ['optimize','orchestrator'],['write','orchestrator'],['demo-player','walkthrough']
-]);
-let activeModule=-1;
-function instrument(index){
- if(activeModule===index)return;
- activeModule=index;
- const [,head,body,example,labels]=t.modules[index];
- all('[data-module]').forEach((b,i)=>b.setAttribute('aria-pressed',i===index));
- q('#instrument').innerHTML=`
-  <div class="module-text">
-    ${kicker('01',engines[index])}<h2>${head}</h2>
-    <p class="body">${body}</p>
-    <div class="links">${ext(base+'codex/skills/research-orchestrator/'+files[index],t.readSource)}<a class="text-link" href="#${index===2?'visual-opd':'post-training'}">${t.caseLink} ${ico('arrow',17)}</a></div>
-  </div>
-  <figure class="panel">
-    <div class="fig-head"><span>${index===2?t.opdLabel:t.exampleLabel}</span><span aria-hidden="true">MLLM / 0${index+1}</span></div>
-    <div class="sketch" aria-hidden="true">${drawing(index)}</div>
-    <div class="legends">${labels.map(x=>`<span>${x}</span>`).join('')}</div>
-    <figcaption>${example}</figcaption>
-  </figure>`;
+function selectRoute(index){
+ const [,title,body,output]=t.routes[index];
+ all('[data-route]').forEach((button,i)=>button.setAttribute('aria-pressed',String(i===index)));
+ q('#route-output').innerHTML=`<div><h3>${title}</h3><p>${body}</p></div>
+ <div class="route-receipt"><span class="micro">${t.delivers}</span><strong>${output}</strong></div>`;
 }
+all('[data-route]').forEach((button,i)=>button.onclick=()=>selectRoute(i));
+selectRoute(0);
 function drawing(index){
  const color='#126458',red='#d4421b';
  let svg='<svg viewBox="0 0 510 132" fill="none" stroke="'+color+'" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">';
@@ -194,12 +319,7 @@ function drawing(index){
  }
  for(let i=0;i<13;i++){
   const a=i/12;
-  if(index===0){
-   ellipse(85,66,10+a*26,36,-41+82*a);
-   path('M205 66C229 '+(66-a*75)+' 238 '+(66-a*35)+' 255 66S291 '+(66+a*55)+' 305 66',red);
-   path('M205 66C229 '+(66+a*46)+' 238 '+(66+a*39)+' 255 66S291 '+(66-a*33)+' 305 66');
-   ellipse(425,66,13,40,i*13.85);
-  }else if(index===1){
+  if(index===1){
    path('M45 '+(43+i*4)+' Q73 '+(21+i*4)+' 85 '+(49+i*3)+' Q100 '+(23+i*4)+' 125 '+(43+i*4));
    ellipse(244+22*a,66,22,42,30,red);
    path('M387 '+(91-49*a)+'Q405 '+(44+a*17)+' 426 66T462 '+(37+62*a));
@@ -209,31 +329,28 @@ function drawing(index){
    path('M391 '+(32+i*5.5)+' l28 '+(9*a)+' 41 '+(-12*a));
   }
  }
- if(index===0){path('M425 109 Q425 125 410 125H99 Q85 125 85 109m-4 6 4 -6 4 6','#72988e');node(255,66,red)}
+
  if(index===1){path('M212 66h86M255 18v96',red);node(425,66,red)}
  if(index===2){path('M255 19v94',red);node(255,66,red);path('M404 103h58',red,2)}
  return svg+'</svg>';
 }
+const paths=new Map([
+ ['research-tools','literature'],['example','walkthrough'],['install','start'],['direction-panel','orchestrator'],
+ ['writing-title','writing'],['prepare','lens'],['narrative-lenses-title','writing'],['continuity-title','continuity'],
+ ['write','writing'],['demo-player','walkthrough'],['instrument','orchestrator'],['forge','experiments']
+]);
 function followAnchor(){
  updateLinks();
- const id=paths.get(location.hash.slice(1))||location.hash.slice(1);
- const i=anchors.indexOf(id);
- if(i>=0)instrument(i);
+ const hash=location.hash.slice(1);
+ const id=paths.get(hash)||hash;
  const caseLink=id==='visual-opd'||id==='post-training';
  if(caseLink)chooseStudy(id);
- const target=document.getElementById(i>=0?'workflow':caseLink?'walkthrough':id);
+ const target=document.getElementById(caseLink?'walkthrough':id);
  if(!target)return;
  if(target.tagName==='DETAILS')target.open=true;
- if(i>=0||caseLink||location.hash.slice(1)!==id)target.scrollIntoView();
+ if(caseLink||hash!==id)target.scrollIntoView();
 }
-all('[data-module]').forEach((b,i)=>b.onclick=()=>{
- instrument(i);
- history.replaceState(history.state,'','#'+anchors[i]);updateLinks();
- q('#workflow').scrollIntoView({block:'start'});
-});
-instrument(0);
 window.addEventListener('hashchange',followAnchor);
-all('.plate a').forEach(a=>a.onclick=()=>{if(a.hash===location.hash)followAnchor()});
 all('.modeFigure').forEach((node,j)=>{
  let parts='';
  for(let k=0;k<16;k++)parts+=`<ellipse cx="${j?37:22+2*k}" cy="37" rx="17" ry="30" transform="rotate(${j?11.25*k:39} 37 37)"/>`;
@@ -339,9 +456,7 @@ function advance(k){
  const d=studyId==='post-training'?t:t.opd;
  const [,title,body]=d.studySteps[k];
  all('[data-phase]').forEach((b,i)=>b.setAttribute('aria-pressed',i===k));
- const role=[1,2,0,0][k];
- q('#study-step').innerHTML=`<small>${k===3?t.proposal:t.history} · 0${k+1} / 04</small><h3>${title}</h3><p>${body}</p>
- <a class="byline" href="#${anchors[role]}">${seal(role)}<span><b>${engines[role]}</b> · ${t.by[k]}</span>${ico('arrow',15)}</a>`;
+ q('#study-step').innerHTML=`<small>${k===3?t.proposal:t.history} · 0${k+1} / 04</small><h3>${title}</h3><p>${body}</p>`;
  nextBtn.innerHTML=k===3?t.restart+ico('restart',18):t.next+ico('arrow',18);
  renderFigure();
  if(step===3)stop();
