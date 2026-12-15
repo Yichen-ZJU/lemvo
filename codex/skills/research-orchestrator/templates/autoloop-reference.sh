@@ -620,6 +620,12 @@ run_engine() {
       event_settings=(--settings "$PROJ_DIR/.claude/settings.local.json")
     fi
   fi
+  if [ "$ENGINE" = claude ] && [ -n "${LEMVO_MANAGED_ROOT:-}" ] && [ -f "$TD/context-plan.json" ] &&
+     grep -Eq '"claude_profile":[[:space:]]*"focused"' "$TD/context-plan.json"; then
+    # Avoid loading the entire slash command/MCP catalogue on implementation
+    # calls. Keep normal CLI permissions, project rules, hooks and local tools.
+    event_settings+=(--disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}')
+  fi
   if [ "$ENGINE" = "claude" ]; then
     if [ "$SESSION_ACTION" = resume ] && [ -s "$SID_FILE" ]; then
       SID="$(cat "$SID_FILE")"

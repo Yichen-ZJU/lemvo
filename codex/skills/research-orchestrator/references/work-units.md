@@ -121,3 +121,17 @@ python3 /path/to/research-orchestrator/templates/work-unit.py report turns/<turn
 `auto` 在当前实现内续接，阶段/分支变化或上下文达到策略值时可轮换；`resume` 偏向持续续接，`fresh` 每项派发用当前状态包。实际选择写入本轮 `context-plan.json`。`max_session_turns` 是会话轮换策略，不是实验轮数上限，也不是停止研究或扩预算的门。token阈值只依据可观测的单请求上下文，不能用累计token假装当前窗口。
 
 `file_excerpt_chars` 限制默认原件摘录，不删除原件；超出部分会指向完整路径。用户新指令与授权必须保留，不用裁剪窗口悄悄删去限制或新增许可。需要深入证据时继续读取原件，而不是把摘录当全文。
+
+## 3.8 Managed dispatch
+
+The controller gives the worker a compact project view and an automatic job snapshot. The full work-unit.json, job registry, protocol, original user guidance and delivered receipt versions remain authoritative. A missing entry in the summary proves nothing. Use research-brief.py to drill into a specific run, comparison or log. A negative finding stays with the tested mechanism and conditions.
+
+When a registered long job is the only remaining work, write work-result.json with status "waiting" and finish. Submit the exact PID, start identity, result location and run identity. The controller owns the CPU wait. Continue independent work when useful. Only report handled_events for actual outcomes already processed in this turn. Native interactive waits remain available. A managed short join can explicitly pass --brief-seconds up to 30.
+
+The last observed request guides session rotation. Peak and cumulative input are telemetry. An estimate is marked when only a terminal average is available. While Claude runs, the heartbeat publishes request-context-live.json. A context reminder invites a natural handoff without interrupting the tool or training. LEMVO_SESSION_ROUTE is an optional non-secret route label for changing providers, including a switch from a legacy session.
+
+For controlled comparisons set LEMVO_DISPATCH_STYLE=full or compact and LEMVO_AUTO_BRIEF=0 or 1 independently. LEMVO_CLAUDE_PROFILE=standard keeps the complete command and MCP catalogue. The default auto profile trims it on scoped implementation turns. Normal discovery, user instructions and literature work keep the catalogue. Use standard for older CLIs lacking --disable-slash-commands or --strict-mcp-config.
+
+A confirmed periodic quota error records the provider reset time on this host. A single recovery turn tries again after reset. Ordinary transient failures use the normal retry schedule. If a wrapper hides credentials, identify a known shared allowance with the same non-secret LEMVO_QUOTA_ACCOUNT and LEMVO_QUOTA_PROVIDER on the relevant launches. Never put tokens in these labels.
+
+Independent advice is off by default. With LEMVO_COLLEAGUE=claude and an authorized Claude-compatible CLI, a managed unattended worker can ask one neutral question when competing explanations change a decision. This is a separate model request and can consume allowance. The optional adviser receives a bounded evidence packet in an empty working directory, with tools, skills and MCP disabled. The colleague's question and response are cached in .lemvo-colleague. It cannot enter the queue, approve work, control a GPU, or wake a waiting project. No repeated request on the same packet. The primary researcher can proceed without it.

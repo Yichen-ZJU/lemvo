@@ -425,7 +425,47 @@ class Runtime:
                    consumed=bool(rec.get('consumed')))
         return raw
 
-    def wait(self, hook_event, jobs, kind):
+    def managed_turn(self):
+        # Project settings survive the controller. Never change a standalone
+        # Claude session or a nested command targeting another project.
+        root = os.environ.get('LEMVO_MANAGED_ROOT')
+        td = os.environ.get('LEMVO_TURN_DIR')
+        if not root or not td or Path(root).resolve() != self.root:
+            return None
+        turn = (self.root / td).resolve()
+        if (turn.parent == self.root / 'turns' and turn.is_dir()
+                and turn.name == os.environ.get('LEMVO_TURN_ID')):
+            return turn
+        return None
+
+    def controller_bindings(self, jobs):
+        mirrored = read(self.root / '.lemvo-jobs.json', [])
+        bindings = {(str(j.get('job_id') or j.get('run_id') or j.get('name')),
+                     str(j.get('pid')), str(j.get('pid_start') or j.get('start')))
+                    for j in (mirrored if isinstance(mirrored, list) else []) if isinstance(j, dict)}
+        return [[str(j['job_id']), str(j['pid']), str(j['start'])] for j in jobs
+                if (str(j['job_id']), str(j['pid']), str(j['start'])) in bindings]
+
+    def handoff(self, turn, jobs, kind):
+        # A requested wait is not an observation or a receipt acknowledgement.
+        # Only a real job registration can keep the CPU owner asleep.
+        owned = self.controller_bindings(jobs)
+        if not owned:
+            return {'state': 'registration_missing',
+                    'instruction': 'Check the controller job registration once. Do not poll or relaunch.'}
+        if kind in ('stop', 'explicit'):
+            # A fallback for a worker that exits cleanly without work-result.
+            # A subagent or a tool probe may not put the main worker to sleep.
+            atomic(turn / 'managed-wait.json', {'turn_id': turn.name, 'jobs': owned, 'hook': kind})
+        job_ids = [j[0] for j in owned]
+        self.emit('wait_handoff', hook=kind, turn_id=turn.name, job_ids=job_ids)
+        return {'state': 'waiting_jobs', 'job_ids': job_ids,
+                'instruction': 'The controller owns this wait. Do independent work if useful. '
+                               'Otherwise save status="waiting" in turns/%s/work-result.json and finish '
+                               'this turn now. Do not retry the wait or poll.' % turn.name}
+
+    def wait(self, hook_event, jobs, kind, brief_seconds=0):
+        turn = self.managed_turn()
         token = str(hook_event.get("tool_use_id") or hook_event.get("toolUseID") or
                     hashlib.sha256(json.dumps({"session": hook_event.get("session_id"),
                                               "agent": hook_event.get("agent_id"),
@@ -435,7 +475,7 @@ class Runtime:
         path = self.state / "waits" / (token + ".json")
         previous = read(path, {})
         has_tool_id = hook_event.get('tool_use_id') or hook_event.get('toolUseID')
-        if has_tool_id and previous.get("state") == "terminal":
+        if turn is None and has_tool_id and previous.get("state") == "terminal":
             return previous["terminal"]
         process = self.identity(os.getpid())
         # One snapshot. A producer finishing between two scans must not vanish
@@ -450,8 +490,11 @@ class Runtime:
                 "job_ids": [j["job_id"] for j in jobs], "created": time.time(),
                 "state": "waiting", "hook": kind, "tool_use_id": token,
                 "initial_terminal": initial_terminal}
-        atomic(path, spec)
-        self.emit("wait_started", **spec)
+        if turn is None:
+            atomic(path, spec)
+            self.emit("wait_started", **spec)
+        # Explicitly requested short joins are bounded. No managed hook sleeps.
+        deadline = time.monotonic() + (min(30., max(0., brief_seconds)) if kind == 'explicit' else 0.)
         while True:
             if any((self.root / name).exists() for name in ("PAUSE", "STOP", "CAMPAIGN-DONE")) or (self.state / "PAUSE").exists():
                 terminal = {"state": "user_paused"}
@@ -461,6 +504,8 @@ class Runtime:
             if fresh_terminal:
                 terminal = fresh_terminal[0]
                 break
+            if turn is not None and active and time.monotonic() >= deadline:
+                return self.handoff(turn, active, kind)
             terminal = next(filter(None, (self._wait_event(j) for j in active)), None)
             if terminal and terminal.get('consumed'):
                 active = [j for j in active if j['job_id'] != terminal['job_id']]
@@ -470,7 +515,10 @@ class Runtime:
                             "job_ids": [job['job_id'] for job in jobs]}
             if terminal:
                 break
-            time.sleep(self.interval)
+            if turn is not None:
+                time.sleep(min(max(.1, self.interval), max(0., deadline - time.monotonic())))
+            else:
+                time.sleep(self.interval)
         spec.update(state="terminal", terminal=terminal, ended=time.time())
         atomic(path, spec)
         if terminal.get('job_id'):
@@ -564,6 +612,34 @@ class Runtime:
         return job
 
     def hook(self, event):
+        reply = self._hook(event)
+        if (event.get('hook_event_name') != 'PreToolUse' or event.get('agent_id')
+                or reply.get('continue') is False
+                or reply.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'):
+            return reply
+        turn = self.managed_turn()
+        if turn is None:
+            return reply
+        live = read(turn / 'request-context-live.json', {})
+        if (not isinstance(live, dict) or live.get('handoff_suggested') is not True
+                or live.get('turn_id', turn.name) != turn.name):
+            return reply
+        current, limit = live.get('latest_input_tokens'), live.get('max_context_tokens')
+        if not (type(current) is int and type(limit) is int and current >= limit > 0):
+            return reply
+        try:
+            (turn / '.context-handoff-notified').touch(exist_ok=False)
+        except OSError:
+            return reply
+        # Advisory only. Preserve the existing inspection and permission policy.
+        out = reply.setdefault('hookSpecificOutput', {'hookEventName': 'PreToolUse'})
+        out['additionalContext'] = (out.get('additionalContext', '') +
+            ' Latest input %d tokens (context target %d). At the next safe boundary, '
+            'save the result, remaining work and live job IDs, then finish this turn. '
+            'Keep working until that boundary; leave running jobs intact.' % (current, limit)).strip()
+        return reply
+
+    def _hook(self, event):
         name = event.get("hook_event_name")
         if name == "PreToolUse":
             tool = event.get("tool_name")
@@ -574,10 +650,17 @@ class Runtime:
                     return {}
             elif tool != "TaskOutput":
                 return {}
+            elif self.managed_turn() and event.get('tool_input', {}).get('block') is False:
+                return {}  # An explicit nonblocking read is still useful.
             jobs = self.resolve(event)
             if not jobs:
                 return {}
             terminal = self.wait(event, jobs, "pretool")
+            if terminal['state'] in ('waiting_jobs', 'registration_missing'):
+                # Do not let the original blocking TaskOutput/sleep run after
+                # the hook returns. This is a handoff, not a failed experiment.
+                return {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                        'permissionDecision': 'deny', 'permissionDecisionReason': terminal['instruction']}}
             if terminal["state"] == "user_paused":
                 return {"continue": False, "stopReason": "Explicit user PAUSE ended the CPU event wait."}
             out = {"hookEventName": "PreToolUse",
@@ -587,6 +670,8 @@ class Runtime:
                 updated = dict(event.get("tool_input", {}))
                 updated["command"] = rest  # Original harmless inspection runs once, without another timer.
                 out["updatedInput"] = updated
+            elif self.managed_turn():
+                out['updatedInput'] = dict(event.get('tool_input', {}), block=False)
             return {"hookSpecificOutput": out}
         if name in ("Stop", "SubagentStop"):
             message = event.get("last_assistant_message", "")
@@ -601,6 +686,13 @@ class Runtime:
                 return {}
             jobs = [j for j in self.jobs() if j["job_id"] in ids]
             if len(jobs) != len(set(ids)):
+                return {}
+            turn = self.managed_turn()
+            if turn is not None:
+                # Never force a managed session to continue after Stop, even
+                # if a terminal arrived concurrently. The owner reconciles it.
+                if name == 'Stop' and not event.get('agent_id'):
+                    self.handoff(turn, jobs, 'stop')
                 return {}
             terminal = self.wait(event, jobs, "stop")
             if terminal['state'] in ('already_delivered', 'no_jobs'):
@@ -625,8 +717,11 @@ def read_json_string(value):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["hook", "register", "status", "wait"], nargs="?", default="hook")
-    parser.add_argument("--root", default=os.environ.get("RUNTIME_EVENTS_ROOT", str(Path(__file__).resolve().parents[1])))
+    parser.add_argument("--root", default=os.environ.get("RUNTIME_EVENTS_ROOT") or
+                        os.environ.get('LEMVO_MANAGED_ROOT') or str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--interval", type=float, default=2)
+    parser.add_argument('--brief-seconds', type=float, default=0.,
+                        help='Optional managed wait for a short join (0 to 30 seconds). Native waits are unchanged.')
     parser.add_argument('--pid', type=int)
     parser.add_argument('--start', help='Optional expected /proc start ticks')
     parser.add_argument('--job-id', action='append', default=[])
@@ -648,6 +743,14 @@ def main():
                 output = runtime.register(args.pid, args.start, args.job_id[0] if args.job_id else None,
                                           args.done, args.failed, args.task_id, args.done_format,
                                           args.run_uid, args.attempt_uid, args.arm_id, args.project_uid)
+                if runtime.managed_turn():
+                    if not runtime.controller_bindings([output]):
+                        raise ValueError('Producer registered locally but missing from .lemvo-jobs.json; '
+                                         'repair the registry, do not relaunch the job.')
+                    output = dict(output, controller='managed',
+                                  instruction='Registration complete. If only dependencies remain, '
+                                              'write work-result.json with status="waiting" and end this turn. '
+                                              'The controller handles waiting_jobs. Do not run another wait.')
             else:
                 jobs = runtime.jobs()
                 if args.job_id:
@@ -657,7 +760,7 @@ def main():
                 if args.mode == 'wait':
                     if not jobs:
                         raise ValueError('No identified jobs to wait on')
-                    output = runtime.wait({}, jobs, 'explicit')
+                    output = runtime.wait({}, jobs, 'explicit', args.brief_seconds)
                 else:
                     output = [dict(job=j, terminal=runtime.event(j)) for j in jobs]
         except ValueError as error:

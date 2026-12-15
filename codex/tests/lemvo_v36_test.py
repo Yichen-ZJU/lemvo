@@ -501,7 +501,7 @@ class LemvoV36Tests(unittest.TestCase):
             (root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in exps), encoding='utf-8')
 
             snap = self.strategy.analyze(root)
-            self.assertEqual(snap['strategy_version'], '3.7.1')
+            self.assertEqual(snap['strategy_version'], '3.8.0')
             self.assertEqual(snap['direction_frontier']['active_direction']['public_query'], 'visual contrastive decoding object hallucination')
             self.assertTrue(snap['direction_pivot_suggested'])
 

@@ -37,7 +37,9 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`lemvo-lens.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 从研究问题到下一步（Lemvo 3.7.1）
+## 从研究问题到下一步（Lemvo 3.8.0）
+
+托管执行时，先用工作单的 RESEARCH BRIEF、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
 
 **从用户要解决的问题出发。** 开放选题尽早用英文公开学术词运行 `lemvo-lens.py scout`，联合检索最新论文、Lemvo Lens 机制卡片与（本机已安装目录时的）往年顶会已录用同行（Lemvo Peers，`lemvo-peers.py`），精读相近工作的关键做法、适用前提与失败条件（不凭标题猜测方法）。结合现有数据提出有实质差异的解释或做法，按需要用 `direction-add --public-query` 保存备选与公开检索词。断网时利用已有材料继续。给定可运行方案、明确复现或确认任务时直接执行约定的比较。
 

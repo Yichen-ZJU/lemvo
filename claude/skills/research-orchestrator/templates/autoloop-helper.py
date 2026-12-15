@@ -1317,6 +1317,30 @@ def cmd_write_recover_result():
         obj["artifact_refs"] = [c["path"] for c in progress.get("changes", [])]
     _atomic_json_file(os.path.join(td, "result.json"), obj, indent=1)
 
+def _managed_wait_live(td, tid, proj):
+    """A missing worker report can only defer to this turn's still-live jobs."""
+    try:
+        from lemvo_common import proc_identity
+        with open(os.path.join(td, 'managed-wait.json'), encoding='utf-8') as stream:
+            handoff = json.load(stream)
+        if not isinstance(handoff, dict) or handoff.get('turn_id') != tid:
+            return False
+        with open(os.path.join(proj, '.lemvo-jobs.json'), encoding='utf-8') as stream:
+            registry = json.load(stream)
+        for job in registry if isinstance(registry, list) else ():
+            if not isinstance(job, dict) or job.get('harvested') or job.get('harvest_summary'):
+                continue
+            key = str(job.get('job_id') or job.get('run_id') or job.get('name'))
+            pid = str(job.get('pid'))
+            start = str(job.get('pid_start') or job.get('start'))
+            if pid.isdigit() and [key, pid, start] in handoff.get('jobs', []):
+                state = proc_identity(int(pid))
+                if state and state['start'] == start and state['state'] not in ('Z', 'X'):
+                    return True
+    except (OSError, ValueError, TypeError, ImportError):
+        pass
+    return False
+
 def cmd_write_turn_result():
     import socket
     status, nxt, rcv, td, tid, proj, cs, ms, rs = sys.argv[2:11]
@@ -1339,6 +1363,10 @@ def cmd_write_turn_result():
             if isinstance(work, dict) and work.get("status") == "waiting":
                 obj["next_action"] = "waiting_jobs"
                 obj["runtime_reason"] = "work-unit-idle"
+        except FileNotFoundError:
+            if _managed_wait_live(td, tid, proj):
+                obj["next_action"] = "waiting_jobs"
+                obj["runtime_reason"] = "managed-wait-handoff"
         except (OSError, ValueError):
             pass
     if os.path.exists(os.path.join(td, "timeout.json")):

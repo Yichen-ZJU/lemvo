@@ -166,6 +166,48 @@ def gpu_snapshot():
         return {'issue': 'GPU telemetry unavailable'}
 
 
+def dispatch_snapshot(registered, reconciled, previous, receipts, evidence_id, limit=6):
+    """Project the controller's one reconciliation, without probing jobs a second time.
+
+    Compare against the last successful handoff. A vanished job is not a result;
+    only a receipt or a recorded observation can supply that result.
+    """
+    known = isinstance(reconciled, list)
+    rows = reconciled if known else registered
+    old = (previous or {}).get('dispatch_jobs') or {}
+    old = old if isinstance(old, dict) else {}
+    jobs, stamps = [], {}
+    counts = Counter()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ident = {k: row[k] for k in ('job_id', 'run_id', 'run_uid', 'name', 'attempt_uid',
+                 'attempt_id', 'pid', 'pid_start') if row.get(k) is not None}
+        key = hashlib.sha256(ev.canonical(ident).encode()).hexdigest()[:24]
+        state = str(row.get('status') or 'unknown')[:42] if known else 'registered (unverified)'
+        counts[state] += 1
+        item = pick(row, 'job_id run_uid run_id name attempt_uid attempt_id pid pid_start')
+        item['state'] = state
+        if known:
+            progress = pick(ev.obj(row.get('progress')), 'stage completed_units total_units unit_name')
+            if progress:
+                item['progress'] = progress
+        stamp = hashlib.sha256(ev.canonical(item).encode()).hexdigest()[:20]
+        stamps[key] = stamp
+        changed = old.get(key) != stamp
+        jobs.append((changed, bool(row.get('already_harvested')), item))
+    jobs.sort(key=lambda j: (not j[0], j[1]))
+    # A fresh session still needs a picture of live siblings, even if unchanged.
+    brief = {'registered': len(jobs), 'state_counts': dict(counts),
+             'changed_or_new': sum(1 for j in jobs if j[0]),
+             'shown': [j[2] for j in jobs[:limit]],
+             'delivered': len(receipts),
+             'evidence_changed': bool(evidence_id and evidence_id != (previous or {}).get('evidence_id'))}
+    if len(jobs) > limit:
+        brief['additional'] = len(jobs) - limit
+    return brief, stamps
+
+
 ERROR = re.compile(r'Traceback \(most recent call last\)|out of memory|\b\w*(?:error|exception)\b'
                    r'|\bfatal\b|\bfailed\b|segmentation fault|killed process', re.I)
 LOG_WINDOW = 512 * 1024

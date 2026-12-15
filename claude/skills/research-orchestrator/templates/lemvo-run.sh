@@ -477,8 +477,27 @@ assemble_step_message() {  # 设置 MSG_FILE（可空）与 TD 引用清单
     python3 "$RUNTIME_SUPPORT" delivery submitted "$MSG_FILE.slist" "${TURN_ID:-}"
   fi
 }
+# Check only when a model would actually be dispatched, before prepare can run
+# optional model helpers. No turn, steer snapshot or receipt acknowledgement on wait.
+quota_acquire() {
+  local state
+  unset LEMVO_QUOTA_PROBE
+  QUOTA_TOKEN=""
+  export LEMVO_ENGINE_TAG="$(engine_now)"
+  [ -d "${LEMVO_QUOTA_DIR:-$HOME/.local/state/lemvo/service-quota}" ] || return 0
+  state=$(python3 "$RUNTIME_SUPPORT" service-quota acquire "$$") || { set_status "BLOCKED|quota-state"; exit 4; }
+  case "$state" in
+    "") return 0;;
+    probe:*) QUOTA_TOKEN="${state#probe:}"; export LEMVO_QUOTA_PROBE=1; return 0;;
+    *) set_status "WAITING_JOB|service-quota-$state"; return 1;;
+  esac
+}
+
 dispatch_step() {  # 派发单轮；捕获引擎 stdout 解析结构化 reason；rc 透传
   local logf rc _gp_dir
+  if [ -n "${QUOTA_TOKEN:-}" ]; then
+    python3 "$RUNTIME_SUPPORT" service-quota bind "$QUOTA_TOKEN" "$TD" >/dev/null || exit 4
+  fi
   _gp_dir="${LEMVO_GPU_POOL_STATE:-$HOME/.local/state/lemvo/gpu-pool}"
   if [ "${LEMVO_GPU_POOL_AUTOSYNC:-1}" != "0" ] && [ -f "$_gp_dir/auto-paused.json" ]; then
     python3 "$RUNTIME_SUPPORT" gpu-pool-sync active >/dev/null 2>&1 || true
@@ -486,6 +505,9 @@ dispatch_step() {  # 派发单轮；捕获引擎 stdout 解析结构化 reason�
   set_status "RUNNING|turn-${TURN:-adv}"
   logf=$(mktemp)
   # Receipts are runtime events; only a delivered steer batch is new user input.
+  # Only a controller dispatch owns the next reconciliation. A native CLI or a
+  # standalone adapter using the same installed hooks must keep its own waits.
+  export LEMVO_MANAGED_ROOT="$PROJ"
   export LEMVO_MESSAGE_KIND=runtime
   export LEMVO_CURRENT_MESSAGE_PATH="${USER_MSG_SOURCE:-}"
   if [ -n "${MSG_FILE:-}" ] && [ -s "$MSG_FILE.slist" ]; then export LEMVO_MESSAGE_KIND=user; fi
@@ -495,6 +517,10 @@ dispatch_step() {  # 派发单轮；捕获引擎 stdout 解析结构化 reason�
     bash "$AUTOLOOP" "$PROJ" > "$logf" 2>&1
   fi
   rc=$?
+  if [ -n "${QUOTA_TOKEN:-}" ]; then
+    python3 "$RUNTIME_SUPPORT" service-quota finish "$QUOTA_TOKEN" "$rc" >/dev/null || exit 4
+    unset LEMVO_QUOTA_PROBE
+  fi
   REASON=$(grep -m1 -oE 'LEMVO_RC_REASON=[A-Za-z_|]+' "$logf" 2>/dev/null | cut -d= -f2)
   sed 's/^/[engine] /' "$logf" >> "$RUNLOG" 2>/dev/null
   cat "$logf"
@@ -680,6 +706,7 @@ if [ "$CMD" = "advance" ]; then
   fi
   TURN=0; TURN_ID=""; TD=""
   export LEMVO_RESOURCE_WAKE=user-advance
+  quota_acquire || exit 0
   begin_turn || exit 4
   assemble_step_message || { set_status "BLOCKED|instruction-contract"; exit 4; }
   dispatch_step; rc=$?
@@ -986,6 +1013,10 @@ PY
   fi
 
   if [ -f .lemvo-paused ]; then TURN=$((TURN - 1)); continue; fi
+  if ! quota_acquire; then
+    if [ "${LEMVO_RESOURCE_WAKE:-}" = "user-advance" ]; then touch "$REQ_ADV"; fi
+    sleep "$POLL"; TURN=$((TURN - 1)); continue
+  fi
   begin_turn || exit 4
   assemble_step_message || { set_status "BLOCKED|instruction-contract"; exit 4; }
   dispatch_step; rc=$?
@@ -1017,6 +1048,13 @@ PY
        set_status "WAITING_JOB|waiting-resource"; sleep "$POLL"; TURN=$((TURN - 1)); continue;;
     8) FAILS=$((FAILS + 1))
        service_kind=$(cat "$TD/service-kind" 2>/dev/null || echo unknown)
+       if [ "$service_kind" = quota ]; then
+         python3 "$RUNTIME_SUPPORT" service-retry clear || exit 4
+         quota_state=$(python3 "$RUNTIME_SUPPORT" service-quota check) || exit 4
+         [ -n "$quota_state" ] || { set_status "BLOCKED|quota-state"; exit 8; }
+         set_status "WAITING_JOB|service-quota-$quota_state"
+         FAILS=0; TURN=$((TURN - 1)); continue
+       fi
        if [ "$service_kind" != temporary ]; then
          python3 "$RUNTIME_SUPPORT" service-retry clear
          set_status "BLOCKED|service-$service_kind"; exit 8

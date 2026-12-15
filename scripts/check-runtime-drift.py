@@ -28,6 +28,7 @@ CANONICAL_FILES = (
     'research-strategy.py',
     'research-evidence.py',
     'research-brief.py',
+    'research-colleague.py',
     'runtime-contract.py',
     'runtime-heartbeat.py',
     'runtime-idle.py',

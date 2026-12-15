@@ -1,3 +1,10 @@
+# 3.8.0 · 2026-12-16
+
+- Track streamed per-request usage, retain peak and cumulative inputs separately, and hand off at natural boundaries. A change of provider route starts a clean model conversation in the existing project.
+- Let the controller wait for registered long jobs. Honor provider quota resets across known shared accounts on the same host and serialize recovery probes.
+- Deliver changed job progress and compact source indexes alongside the original evidence and instructions. Keep full discovery tools for literature work.
+- Offer optional, tool-free independent advice on competing explanations. The project controller retains all execution and accounting authority.
+
 # 3.7.1 · 2026-12-15
 
 - Use the latest valid observations in both worker and native summaries. Carry comparison groups and independent work across settlement. Late confirmation of a successful zero exit does not redispatch the result.

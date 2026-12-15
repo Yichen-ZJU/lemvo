@@ -72,11 +72,18 @@ def prompt(source, target):
         import shlex
         prefix = shlex.quote(sys.executable) + ' ' + shlex.quote(str(wait_tool))
         wait_target = ' --root ' + shlex.quote(str(Path.cwd()))
-        parts.append('Claude internal/subagent wait tools (ordinary CPU, no model polling): '
-                     + prefix + ' register' + wait_target + ' --pid PID --start START --job-id ID --done RESULT_JSON; '
-                     + prefix + ' wait' + wait_target + ' --job-id ID. Use actual producer identities and original '
-                     'paths; these tools do not start training or allocate GPUs. Codex uses the job/controller '
-                     'handoff above, not Claude native hooks.')
+        register = prefix + ' register' + wait_target + ' --pid PID --start START --job-id ID --done RESULT_JSON'
+        if os.environ.get('LEMVO_MANAGED_ROOT') == str(Path.cwd()) and os.environ.get('LEMVO_TURN_DIR'):
+            parts.append('The outer controller owns waits. Register once with ' + register +
+                         '. Continue independent work if useful. Once only registered dependencies remain, '
+                         'save your handoff in ' + str(Path(os.environ['LEMVO_TURN_DIR']) / 'work-result.json') +
+                         ' with status="waiting" and finish this turn now. The controller will resume on a real event. '
+                         'Do not keep this CLI open with sleep, TaskOutput or repeated status commands.')
+        else:
+            parts.append('Claude internal/subagent wait tools (ordinary CPU, no model polling): '
+                         + register + '; ' + prefix + ' wait' + wait_target + ' --job-id ID. Use actual producer '
+                         'identities and original paths; these tools do not start training or allocate GPUs. '
+                         'Codex uses the job/controller handoff above, not Claude native hooks.')
     contract = Path(__file__).with_name('runtime-contract.py')
     if contract.is_file():
         parts.append(subprocess.check_output([sys.executable, str(contract), 'context']).decode('utf-8'))
@@ -332,8 +339,7 @@ process_identity = _lc.process_start_ticks
 RETRY_FILE = Path('.lemvo-service-retry.json')
 
 
-def service_kind(message):
-    """Only an identified transient transport failure may retry unattended."""
+def _service_text(message):
     # In the absence of a terminal protocol event, the CLI tail can contain
     # tool messages about model architectures, sample counts, etc.
     lines = []
@@ -343,11 +349,47 @@ def service_kind(message):
         except ValueError:
             event = None
         if isinstance(event, dict):
-            if event.get('type') in ('error', 'turn.failed') or event.get('is_error') or 'error' in event:
-                lines.append(str(event.get('error') or event.get('message') or event.get('result') or ''))
+            if event.get('type') in ('error', 'turn.failed', 'turn.aborted', 'rate_limit_error') or event.get('is_error') or event.get('error'):
+                lines.append(str(event))
             continue
         lines.append(line)
-    msg = '\n'.join(lines).lower()
+    return '\n'.join(lines)
+
+
+def _quota_reset(message, now):
+    """Only GLM-style quota errors have a known wall clock for a zone-less date."""
+    import datetime
+    msg = _service_text(message)
+    code = re.search(r"""(?:['"]?code['"]?\s*[:=]\s*['"]?|\[)(1310|1308)\b""", msg, re.I)
+    if not code or not re.search(r'(?:429|rate.limit|quota|reset|\b1310\b.*(?:额度|限额|上限)|重置)', msg, re.I):
+        return None
+    stamp = re.search(
+        r'(?:重置时间|将在|reset(?:s)?(?:\s+(?:at|on|time|until))?)\s*[:：]?\s*'
+        r'(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|UTC|[+-]\d\d:?\d\d)?', msg, re.I)
+    if stamp:
+        zone = (stamp.group(3) or '+0800').upper().replace(':', '')
+        if zone in ('Z', 'UTC'):
+            zone = '+0000'
+        try:
+            dt = datetime.datetime.strptime(stamp.group(1) + ' ' + stamp.group(2) + zone,
+                                            '%Y-%m-%d %H:%M:%S%z')
+            when = int(dt.timestamp())
+            if now < when <= now + 32 * 86400:
+                return when
+        except (ValueError, OverflowError, OSError):
+            pass
+    # A provider can truncate the error or return a stale time just after reset.
+    # Use one delayed recovery attempt instead of either spinning or losing progress.
+    if code.group(1) == '1310':
+        return int(now) + 3600
+    return None
+
+
+def service_kind(message):
+    """Only identified transient failures or timed quota errors can self-recover."""
+    if _quota_reset(message, time.time()) is not None:
+        return 'quota'
+    msg = _service_text(message).lower()
     http = r'(?m)(?:^\s*|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|api|response|code)\s*[:=]?\s*)'
     if (re.search(http + r'(?:401|403)\b', msg)
             or re.search(r'\b(?:unauthorized|forbidden|billing|payment|quota|insufficient_quota)\b'
@@ -360,6 +402,137 @@ def service_kind(message):
                          r'|internal server error|connection (?:reset|refused)|stream disconnected', msg)):
         return 'temporary'
     return 'unknown'
+
+
+def _quota_file():
+    """Use only a verified account alias or explicit credential, never the launcher alone."""
+    env = os.environ
+    engine = env.get('LEMVO_ENGINE_TAG') or env.get('ENGINE') or 'codex'
+    claude = engine == 'claude'
+    provider = (env.get('LEMVO_QUOTA_PROVIDER') or
+                env.get('ANTHROPIC_BASE_URL' if claude else 'OPENAI_BASE_URL') or engine)
+    principal = env.get('LEMVO_QUOTA_ACCOUNT', '').strip()
+    if principal:
+        identity = ('account', principal)
+    else:
+        keys = ('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY') if claude else ('OPENAI_API_KEY',)
+        credentials = [env[k] for k in keys if env.get(k)]
+        # A custom launcher may select credentials different from its parent's.
+        if len(credentials) == 1 and (not claude or Path(env.get('CLAUDE_BIN', 'claude')).name == 'claude'):
+            identity = ('credential', credentials[0])
+        else:
+            identity = ('project', engine, str(Path.cwd()), env.get('CLAUDE_BIN' if claude else 'CODEX_HOME'))
+    # Shared home mounts may span hosts. A probe lease is valid on the local host only.
+    scope = json.dumps([socket.gethostname(), provider.rstrip('/'), identity])
+    digest = hashlib.sha256(scope.encode('utf8')).hexdigest()
+    root = Path(env.get('LEMVO_QUOTA_DIR') or Path.home() / '.local/state/lemvo/service-quota')
+    return root / (digest + '.json')
+
+
+def _quota_label(when):
+    return 'reset-' + time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(when))
+
+
+def _probe_has_response(td):
+    """Release peers on a real provider response, without waiting for a long tool run."""
+    try:
+        with (Path(td) / 'engine-stdout.jsonl').open('rb') as f:
+            lines = f.read(256 * 1024).splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            obj = json.loads(line.decode('utf8'))
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(obj, dict) or obj.get('error') or obj.get('is_error'):
+            continue
+        msg = obj.get('message') or {}
+        event = obj.get('event') or {}
+        if isinstance(event, dict) and event.get('type') == 'message_delta':
+            usage = event.get('usage') or {}
+            if isinstance(usage, dict) and usage.get('output_tokens'):
+                return True
+        if obj.get('type') == 'assistant' and isinstance(msg, dict):
+            usage = msg.get('usage') or {}
+            if isinstance(usage, dict) and usage.get('output_tokens') and msg.get('model') not in (None, '<synthetic>'):
+                return True
+        if obj.get('type') == 'turn.completed':
+            return True
+    return False
+
+
+def _probe_active(probe):
+    if not probe:
+        return False
+    if probe.get('start') and process_identity(probe.get('pid')) == probe['start']:
+        return True
+    # A controller can die before its active adapter or CLI. Do not issue a second
+    # recovery call while that exact invocation is still live.
+    if not probe.get('turn'):
+        return False
+    item = load(Path(probe['turn']) / 'engine.json', {}) or {}
+    return isinstance(item, dict) and any(
+        item.get(k) and item.get(s) and process_identity(item[k]) == str(item[s])
+        for k, s in (('adapter_pid', 'adapter_start'), ('pid_engine', 'pid_engine_start')))
+
+
+def service_quota(action, arg=None, extra=None):
+    """Persist quota expiry and grant at most one live recovery probe per scope."""
+    path = _quota_file()
+    if action != 'record' and not path.is_file():
+        return ''
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _lc.locked_file(path.with_suffix('.lock')):
+        state = load(path, {}) or {}
+        now = time.time()
+        reset = int(state.get('reset_epoch') or 0)
+        probe = state.get('probe') or {}
+        if action == 'record':
+            reset = max(reset, int(arg))
+            atomic(path, {'reset_epoch': reset})
+            return _quota_label(reset)
+        if not state:
+            return ''
+        if action in ('bind', 'finish'):
+            if not probe or probe.get('token') != arg:
+                return ''  # A renewed cooldown always wins over a stale success.
+            if action == 'bind':
+                probe['turn'] = str(Path(extra).resolve())
+                atomic(path, state)
+            elif int(extra) == 0:
+                path.unlink()
+            else:
+                # A transient error on the first attempt should not unleash peers.
+                atomic(path, {'reset_epoch': int(now) + (120 if int(extra) == 8 else 0)})
+            return ''
+        if reset > now:
+            return _quota_label(reset)
+        if _probe_active(probe):
+            if probe.get('turn') and _probe_has_response(probe['turn']):
+                path.unlink()
+                return ''
+            return 'probe-active'
+        if action == 'check':
+            return 'probe-pending'
+        if action != 'acquire':
+            raise ValueError('unknown quota action')
+        start = process_identity(arg)
+        if not start:
+            raise ValueError('quota probe owner is unavailable')
+        token = uuid.uuid4().hex
+        state['probe'] = {'pid': int(arg), 'start': start, 'token': token}
+        atomic(path, state)
+        return 'probe:' + token
+
+
+def report_service_kind(message):
+    kind = service_kind(message)
+    if kind == 'quota' and os.environ.get('LEMVO_TURN_DIR'):
+        reset = _quota_reset(message, time.time())
+        if reset:
+            service_quota('record', str(reset))
+    print(kind)
 
 
 def service_retry(action, td=None):
@@ -989,7 +1162,7 @@ def doctor(controller, invoked=''):
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
             'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
             'lemvo-lens.py','lemvo-peers.py',
-            'research-strategy.py','research-evidence.py','research-brief.py')
+            'research-strategy.py','research-evidence.py','research-brief.py','research-colleague.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())
@@ -1540,7 +1713,14 @@ if __name__ == '__main__':
     elif cmd == 'supervise': raise SystemExit(supervise(sys.argv[2], sys.argv[3:]))
     elif cmd == 'prompt': prompt(*sys.argv[2:4])
     elif cmd == 'wait-check': wait_check(sys.argv[2])
-    elif cmd == 'service-kind': print(service_kind(sys.stdin.read()))
+    elif cmd == 'service-kind': report_service_kind(sys.stdin.read())
+    elif cmd == 'service-quota':
+        if sys.argv[2] == 'record':
+            reset = _quota_reset(sys.stdin.read(), time.time())
+            if reset:
+                print(service_quota('record', str(reset)))
+        else:
+            print(service_quota(*sys.argv[2:5]))
     elif cmd == 'service-retry': service_retry(*sys.argv[2:4])
     elif cmd == 'branch-accept': branch_accept(sys.argv[2])
     elif cmd == 'branch-state': print(branch_state(sys.argv[2]))

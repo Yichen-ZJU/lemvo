@@ -996,69 +996,148 @@ def request_context_tokens(context):
     return None
 
 
+class RequestContextObserver:
+    """Per-CLI context telemetry. Never adds streamed estimates to the cost ledger."""
+
+    _fields = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+
+    def __init__(self):
+        self.active = {}          # parent tool -> current stream message ID
+        self.order = {}           # retain request order even when an older ID reappears
+        self.samples = {}         # ID -> (priority, input, basis, line, lower_bound)
+        self.number = 0
+        self.zero_starts = self.zero_assistants = 0
+        self.fallback = None
+
+    @staticmethod
+    def _valid_id(mid):
+        return (isinstance(mid, str) and 0 < len(mid) <= 512
+                and mid.lower() not in ('none', 'null', 'undefined', 'unknown')
+                and not any(c.isspace() for c in mid))
+
+    @staticmethod
+    def _count(n):
+        return type(n) is int and n >= 0
+
+    def _input(self, usage, delta=False):
+        if not isinstance(usage, dict):
+            return None, False
+        # Some GLM adapters omit cache creation. Keep the observed lower bound
+        # explicit rather than treating a missing field as a measured zero.
+        partial = delta and self._fields[2] not in usage
+        values = [usage.get(k) for k in (self._fields[:2] if partial else self._fields)]
+        if all(self._count(v) for v in values):
+            return sum(values), partial
+        return None, False
+
+    def feed(self, event, line_no=None):
+        self.number += 1
+        line = self.number if line_no is None else line_no
+        if not isinstance(event, dict):
+            return
+        if event.get('type') in ('event_msg', 'event') and isinstance(event.get('payload'), dict):
+            event = event['payload']
+        parent = event.get('parent_tool_use_id')
+        if event.get('type') == 'stream_event' and isinstance(event.get('event'), dict):
+            event = event['event']
+        parent = event.get('parent_tool_use_id', parent)
+        if parent is not None and (not isinstance(parent, str) or len(parent) > 512):
+            return
+        kind = event.get('type')
+        if kind in ('message_stop', 'result'):
+            self.active.pop(parent, None)
+            if kind == 'result' and parent is None:
+                # Only legacy, zero-valued streams need the terminal mean.
+                # The terminal usage is cumulative, never another request.
+                total, _ = self._input(event.get('usage'))
+                calls = event.get('num_turns')
+                if total and (self.zero_starts or self.zero_assistants):
+                    if not self._count(calls) or not calls:
+                        calls = self.zero_starts or self.zero_assistants
+                    self.fallback = (max(1, total // calls), line)
+                self.zero_starts = self.zero_assistants = 0
+            return
+        if kind == 'token_count':
+            info = event.get('info')
+            usage = info.get('last_token_usage') if isinstance(info, dict) else None
+            n = usage.get('input_tokens') if isinstance(usage, dict) else None
+            if self._count(n) and n:
+                self.samples[self.number] = (1, n, 'codex-last-token-usage', line, False)
+            return
+        if kind not in ('assistant', 'message_start', 'message_delta'):
+            return
+        message = event.get('message')
+        message = message if isinstance(message, dict) else {}
+        mid = message.get('id')
+        if kind == 'message_delta':
+            mid = event.get('message_id', message.get('id', self.active.get(parent)))
+            if not self._valid_id(mid):
+                return
+            n, partial = self._input(event.get('usage'), delta=True)
+            priority, basis = 3, 'claude-message-delta-ordinary-plus-cache'
+        else:
+            if kind == 'message_start':
+                self.active[parent] = mid if self._valid_id(mid) else None
+            usage = message.get('usage')
+            n, partial = self._input(usage)
+            if isinstance(usage, dict) and usage.get('input_tokens') == 0 and all(
+                    self._count(usage[k]) and usage[k] == 0 for k in self._fields if k in usage):
+                if kind == 'message_start':
+                    self.zero_starts += 1
+                else:
+                    self.zero_assistants += 1
+            priority = 2 if kind == 'assistant' else 1
+            basis = 'claude-message-ordinary-plus-cache'
+        if self._valid_id(mid):
+            self.order.setdefault(mid, self.number)
+        else:
+            # Anonymous legacy observations can still guide fresh/resume, but
+            # cannot be safely added across wrappers or repeated tool blocks.
+            mid = self.number
+        if not n:
+            return
+        previous = self.samples.get(mid)
+        if previous and previous[0] > priority:
+            return
+        self.samples[mid] = (priority, n, basis, line, partial)
+
+    def snapshot(self, path=''):
+        if self.samples:
+            latest = max(self.samples, key=lambda key: self.order.get(key, key))
+            _, n, basis, line, partial = self.samples[latest]
+            sizes = [v[1] for v in self.samples.values()]
+            identified = all(isinstance(k, str) for k in self.samples)
+            return {'scope': 'per_request', 'input_tokens': n, 'basis': basis,
+                    'source': str(path), 'event_line': line, 'estimated': False,
+                    'latest_input_tokens': n, 'peak_input_tokens': max(sizes),
+                    'observed_total_input_tokens': sum(sizes) if identified else None,
+                    'observed_requests': len(sizes) if identified else None,
+                    'latest_is_lower_bound': partial,
+                    'has_partial_inputs': any(v[4] for v in self.samples.values())}
+        if self.fallback:
+            n, line = self.fallback
+            return {'scope': 'per_request', 'input_tokens': n, 'estimated': True,
+                    'source': str(path), 'event_line': line,
+                    'basis': 'claude-result-zero-stream-fallback',
+                    'latest_input_tokens': None, 'peak_input_tokens': None,
+                    'observed_total_input_tokens': None, 'observed_requests': 0}
+        return None
+
+
 def observe_request_context(path):
-    """Last actual request input; never CLI/session aggregate usage."""
-    last = None
-    zero_msg_starts = 0
-    zero_assistants = 0
+    """Read request observations once, including partial or interrupted CLI runs."""
+    observer = RequestContextObserver()
     try:
         with Path(path).open(encoding='utf-8', errors='replace') as stream:
-            for index, line in enumerate(stream):
+            for line_no, line in enumerate(stream, 1):
                 try:
-                    ev = json.loads(line)
-                except ValueError:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
                     continue
-                if not isinstance(ev, dict):
-                    continue
-                if ev.get('type') in ('event_msg', 'event') and isinstance(ev.get('payload'), dict):
-                    ev = ev['payload']
-                if ev.get('type') == 'stream_event' and isinstance(ev.get('event'), dict):
-                    ev = ev['event']
-                ev_type = ev.get('type')
-                if ev_type == 'token_count':
-                    info = ev.get('info', {})
-                    usage = info.get('last_token_usage') if isinstance(info, dict) else None
-                    n = usage.get('input_tokens') if isinstance(usage, dict) else None
-                    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-                        last = {'scope': 'per_request', 'input_tokens': n,
-                                'basis': 'codex-last-token-usage', 'source': str(path),
-                                'event_line': index + 1}
-                elif ev_type in ('assistant', 'message_start'):
-                    message = ev.get('message', {})
-                    usage = message.get('usage') if isinstance(message, dict) else None
-                    if not isinstance(usage, dict):
-                        continue
-                    keys = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
-                    values = [usage.get(k) for k in keys]
-                    if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values) and sum(values) > 0:
-                        last = {'scope': 'per_request', 'input_tokens': sum(values),
-                                'basis': 'claude-message-ordinary-plus-cache', 'source': str(path),
-                                'event_line': index + 1}
-                    else:
-                        in_tok = usage.get('input_tokens')
-                        present_ints = [v for v in values if isinstance(v, int) and not isinstance(v, bool)]
-                        if (isinstance(in_tok, int) and not isinstance(in_tok, bool) and in_tok == 0
-                                and present_ints and sum(present_ints) == 0):
-                            if ev_type == 'message_start':
-                                zero_msg_starts += 1
-                            else:
-                                zero_assistants += 1
-                elif ev_type == 'result' and last is None and (zero_msg_starts > 0 or zero_assistants > 0):
-                    usage = ev.get('usage')
-                    if not isinstance(usage, dict):
-                        continue
-                    keys = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
-                    values = [usage.get(k) for k in keys]
-                    if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values) and sum(values) > 0:
-                        nt = ev.get('num_turns')
-                        calls = (nt if (isinstance(nt, int) and not isinstance(nt, bool) and nt > 0)
-                                 else (zero_msg_starts if zero_msg_starts > 0 else max(1, zero_assistants)))
-                        last = {'scope': 'per_request', 'input_tokens': max(1, int(sum(values) // calls)),
-                                'basis': 'claude-result-zero-stream-fallback', 'source': str(path),
-                                'event_line': index + 1}
+                observer.feed(event, line_no)
     except OSError:
         pass
-    return last
+    return observer.snapshot(path)
 
 
 def choose_session(previous, current_sid, engine, phase, branch, p):
@@ -1493,8 +1572,13 @@ def _load_mock_json(raw_spec):
 
 def _invoke_readonly_cli(engine, prompt_txt, timeout_sec, err_log_path):
     usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0}
+    if os.environ.get('LEMVO_QUOTA_PROBE') == '1':
+        return None, usage
     if engine == 'claude':
-        cmd = ['claude', '-p', prompt_txt, '--output-format', 'json']
+        cmd = [os.environ.get('CLAUDE_BIN') or 'claude', '-p', '--tools', '',
+               '--disable-slash-commands', '--no-session-persistence',
+               '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+               '--output-format', 'json', prompt_txt]
     else:
         cmd = ['codex', 'exec', '--skip-git-repo-check', '--json', '-s', 'read-only', prompt_txt]
     proc = None
@@ -4513,6 +4597,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         or initial_kind_low in ('confirmation', 'replication', 'reproduction')
     )
     action, reason = choose_session(previous, current_sid, engine, phase, branch, p)
+    # Never submit another provider's chat history after a transport switch.
+    # A non-secret explicit route label can also invalidate a pre-3.8 session.
+    route_label = os.environ.get('LEMVO_SESSION_ROUTE', '')
+    route = hashlib.sha256(json.dumps([engine, route_label,
+            os.environ.get('ANTHROPIC_MODEL' if engine == 'claude' else 'CODEX_MODEL', ''),
+            os.environ.get('ANTHROPIC_BASE_URL' if engine == 'claude' else 'OPENAI_BASE_URL', '')
+            ], ensure_ascii=False).encode()).hexdigest()
+    if current_sid and (route_label or previous.get('session_route')) and previous.get('session_route') != route:
+        action, reason = 'fresh', 'model-route-changed'
     try:
         empty_count = int(text('.autoloop-stall-count').strip() or 0)
         last_chance = int(os.environ.get('LEMVO_STALL_ARTIFACT_N', '5')) - 1
@@ -5242,7 +5335,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     plan = {'schema': 'lemvo-context-plan', 'schema_version': VERSION,
             'strategy_issue': strategy_issue,
             'turn_id': td.name, 'session_action': action, 'reason': reason,
-            'previous_sid': current_sid or None, 'engine': engine,
+            'previous_sid': current_sid or None, 'engine': engine, 'session_route': route,
             'phase': phase, 'branch': branch, 'policy': p,
             'adopted_session': reason == 'adopt-existing-session',
             'macro_review_triggered': bool(macro_review_active and (not ideation_checkpoint_triggered or ideation_mode == 'hard_pivot')),
@@ -5319,9 +5412,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         else:
             assignment = ('Follow the current user instructions and agreed scope. For open decisions, choose the action '
                           'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
+    managed = bool(os.environ.get('LEMVO_MANAGED_ROOT') and
+                   Path(os.environ['LEMVO_MANAGED_ROOT']).resolve() == Path.cwd())
+    compact = (os.environ.get('LEMVO_DISPATCH_STYLE', 'compact' if managed else 'full') == 'compact'
+               and not ideation_checkpoint_triggered and not fixed_protocol_task)
+    auto_brief = os.environ.get('LEMVO_AUTO_BRIEF', '1' if managed else '0') == '1'
+    dispatch_brief = None
+    if auto_brief:
+        try:
+            helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)
+            dispatch_brief, plan['dispatch_jobs'] = helper.dispatch_snapshot(
+                raw_jobs, _load_fresh_jobstates(raw_jobs), previous, pending_receipts,
+                (research_view or {}).get('evidence_id'))
+            atomic(td/'dispatch-brief.json', dispatch_brief)
+        except (OSError, ValueError, TypeError, ImportError, AttributeError) as err:
+            plan['brief_issue'] = type(err).__name__
+            dispatch_brief = None
+    plan['dispatch_style'] = 'compact' if compact else 'full'
+    plan['auto_brief'] = bool(dispatch_brief)
     packet = dict(packet)
     packet.pop('delivered_receipts', None)
-    if lean_handoff or local_lookup:
+    if lean_handoff or local_lookup or compact:
         # Detailed commitment and strategy already have their own sections.
         packet.pop('open_commitment', None)
         packet.pop('strategy', None)
@@ -5335,6 +5446,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if use_open_packet and prior_suggestion_doc is not None:
         # Place prior suggestion at the end of the packet as an optional reference rather than ahead of current facts.
         packet['previously_suggested_next_task'] = prior_suggestion_doc
+        if compact and len(_ev.canonical(prior_suggestion_doc)) > 750:
+            packet['previously_suggested_next_task'] = {
+                'excerpt': excerpt(str(prior_suggestion_doc.get('suggestion') or ''), 440)[0],
+                'details': 'work-unit.json#previously_suggested_next_task'}
+    if compact and dispatch_brief:
+        packet.pop('jobs', None)
+        packet.pop('additional_jobs', None)
     parts = [
         'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(packet, ensure_ascii=False),
         assignment + ' Update findings.md / research-log.md only when your research judgment changes (no fixed length, questionnaire, or empty-card filling required). '
@@ -5400,7 +5518,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if any(titles):
                 focus.append('Local title matches only (not read): ' + ' | '.join(titles))
         parts.insert(1, '\n'.join(focus))
-    if has_pending_receipts or has_strategy_data:
+    if dispatch_brief:
+        parts.insert(1, 'RESEARCH BRIEF (controller snapshot, changes since successful handoff). '
+                     'Use these job states and scoped outcomes directly. Inspect originals for missing '
+                     'details. Recheck availability before launching. Full registry in .lemvo-jobs.json. '
+                     'An absent row does not imply completion.\n' + _ev.canonical(dispatch_brief))
+    if has_pending_receipts or has_strategy_data or dispatch_brief:
         parts.insert(1, 'One read for jobs, comparable evidence and first errors: python3 %s/research-brief.py '
                      '[--run ID] [--compare CANDIDATE BASELINE] [--log logs/train.log] [--gpu]. '
                      'For newly finished jobs handled within this turn, return their exact event_key values in '
@@ -5661,7 +5784,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                         )
                     )
     if action == 'fresh':
+        indexed = []
         for f in files:
+            if compact and (f['path'] in ('findings.md', 'research-log.md', 'STATE.md',
+                                            'logs/experiments.jsonl', 'results.tsv')
+                            or f['path'].startswith('literature/')):
+                indexed.append(f['path'])
+                continue
             if lean_handoff and f['path'] in represented:
                 continue
             if delivery['invalid_ids'] and f['path'] in ('logs/experiments.jsonl', 'results.tsv'):
@@ -5674,6 +5803,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                          (f['path'], f['fingerprint'], f['fingerprint_basis'],
                           'EXCERPT ONLY; omitted text remains authoritative, consult source for relevant permissions/evidence' if f['excerpt_truncated'] else 'complete',
                           f['excerpt']))
+        if indexed:
+            parts.append('Source index (open relevant sections as needed, including prior limitations): '
+                         + ', '.join(indexed))
     else:
         changed = [f['path'] for f in refs if not any(old.get('path') == f['path'] and
                    old.get('fingerprint') == f['fingerprint'] for old in previous.get('files', []))]
@@ -5684,7 +5816,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         prior = {k: v for k, v in last.items() if not use_open_packet or k != 'next_task'}
         prior = _current_handoff(prior, delivery['invalid_ids'])
         if set(prior) - {'status', 'turn_id', 'schema', 'schema_version'}:
-            parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(prior, lean_handoff or local_lookup))
+            parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(prior, lean_handoff or local_lookup or compact))
     if open_choice:
         observation = first(fields, ['prep.last_informative_observation', 'last_informative_observation'])
         obs_text = str(observation).strip() if observation is not None else ''
@@ -5699,6 +5831,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             parts.append(decision)
         elif obs_valid:
             parts.append('Recorded observation (research-state.yaml): ' + excerpt(obs_text, 480)[0])
+    if managed:
+        parts.append('When a registered long job is the only remaining work, write status="waiting" '
+                     'in this turn’s work-result.json and end the turn. The controller watches the job. '
+                     'Do not poll in a shell loop or claim unprocessed results.')
     parts.append('At completion, optionally write %s as JSON with status (completed, partial, waiting or failed), summary, artifact_refs, '
                  'metrics (only actually observed values with their conditions), and a suggested next_task {kind, objective}. '
                  'Record completed measurements, including local ones, in logs/experiments.jsonl. Use exp_id, status="completed", '
@@ -6011,6 +6147,36 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         parts.append('NEW CURRENT GUIDANCE: the preserved input takes priority over the suggested objective/previous next_task. '
                      'Apply it to current work without reviving superseded tasks or inventing extra resource permission.')
+    # A narrower Claude tool catalogue is appropriate for hands-on code work,
+    # never for a new user request, discovery, literature search or a pivot.
+    pref = os.environ.get('LEMVO_CLAUDE_PROFILE', 'auto')
+    focused = bool(managed and engine == 'claude' and compact and pref in ('auto', 'focused')
+                   and task['current_input_kind'] != 'user' and not single_decision_locked
+                   and not (literature_trigger or local_lookup or direction_pivot_suggested
+                            or bootstrap_scout_suggested or macro_review_active)
+                   and (continuing_impl or pref == 'focused'))
+    plan['claude_profile'] = 'focused' if focused else 'standard'
+    if focused:
+        parts.append('Focused implementation. Read any needed skill directly from its SKILL.md. '
+                     'For a new literature task, hand back that specific question for normal research tools.')
+    # Optional single peer. No automatic call, separate approval round, or vote.
+    if (managed and os.environ.get('LEMVO_COLLEAGUE') == 'claude'
+            and os.environ.get('LEMVO_QUOTA_PROBE') != '1' and not single_decision_locked
+            and not fixed_protocol_task and not continuing_impl and not bootstrap_scout_suggested
+            and not (plan['supervisor_invoked'] or plan['pi_arbiter_invoked'] or plan['ideation_tournament_invoked'])
+            and (brief.get('series') or comp_lines) and mode_str == 'unattended'):
+        try:
+            peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
+            packet_path = peer.offer(td, task, brief, comp_lines)
+        except (OSError, ImportError, ValueError, TypeError, AttributeError):
+            packet_path = None
+        if packet_path:
+            plan['colleague_packet'] = str(packet_path)
+            parts.append('Only if competing mechanisms would change your next decision and existing work will '
+                         'not resolve it, ask one independent colleague with a neutral question, without your '
+                         'preferred explanation: python3 %s/research-colleague.py --question "..." . '
+                         'Use contrasting predictions to design one shared comparison. Advice cannot grant '
+                         'permission, issue jobs or overrule evidence. Proceed independently if unavailable.' % tools_dir)
     current = _source_without_receipt_copy(td, source, pending_receipts)
     parts.insert(1 if task['current_input_kind'] == 'user' else len(parts),
                  'PRESERVED CURRENT INPUT AND RUNTIME INSTRUCTIONS (verbatim; do not discard or replace with the packet):\n' + current)
@@ -7096,10 +7262,11 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             if confirmed:
                 same = sid == context.get('sid') and plan.get('session_action') != 'fresh'
                 new = {'schema': 'lemvo-context-runtime', 'schema_version': VERSION,
-                       'sid': sid, 'engine': plan.get('engine'),
+                       'sid': sid, 'engine': plan.get('engine'), 'session_route': plan.get('session_route'),
                        'phase': plan.get('phase'), 'branch': plan.get('branch'),
                        'successful_turns': (int(context.get('successful_turns', 0)) + 1) if same else 1,
                        'last_settled_turn': td.name, 'files': plan.get('files', []),
+                       'dispatch_jobs': plan.get('dispatch_jobs', {}),
                        'evidence_id': (plan.get('research_view') or {}).get('evidence_id'),
                        'dispatch_order': order,
                        'ended_epoch': time.time(),
