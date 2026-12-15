@@ -1,8 +1,8 @@
 window.RESEARCH_DATA = {
- "checkedAt": "2026-12-14",
+ "checkedAt": "2026-12-15",
  "commits": {
-  "claude": "06e8b007022538ae23f173e26ab7137c7feb3da5",
-  "codex": "06e8b007022538ae23f173e26ab7137c7feb3da5"
+  "claude": "0e08ff3e841f98a4e5b86f889e1b65b74e2b50ea",
+  "codex": "0e08ff3e841f98a4e5b86f889e1b65b74e2b50ea"
  },
  "sharedCount": 114,
  "groups": [
@@ -697,75 +697,5 @@ window.RESEARCH_DATA = {
    "ko": "연산과 실험 관리"
   }
  ],
- "repository": "https://github.com/Yichen-ZJU/lemvo",
- "demo": {
-  "0.5": [
-   [
-    99.08,
-    7,
-    765
-   ],
-   [
-    98.04,
-    15,
-    765
-   ]
-  ],
-  "0.8": [
-   [
-    98.04,
-    15,
-    765
-   ],
-   [
-    96.86,
-    24,
-    765
-   ]
-  ],
-  "1.1": [
-   [
-    91.63,
-    64,
-    765
-   ],
-   [
-    96.99,
-    23,
-    765
-   ]
-  ],
-  "avg": [
-   [
-    96.25
-   ],
-   [
-    97.3
-   ]
-  ],
-  "inner": [
-   [
-    91.76,
-    63,
-    765
-   ],
-   [
-    98.04,
-    15,
-    765
-   ]
-  ],
-  "final": [
-   [
-    90.26,
-    175,
-    1797
-   ],
-   [
-    93.77,
-    112,
-    1797
-   ]
-  ]
- }
+ "repository": "https://github.com/Yichen-ZJU/lemvo"
 };

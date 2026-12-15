@@ -1,4 +1,4 @@
-LEMVO 3.6  /  PROJECT SITE
+LEMVO 3.7  /  PROJECT SITE
 https://yichen-zju.github.io/lemvo/
 https://github.com/Yichen-ZJU/lemvo
 
@@ -12,19 +12,22 @@ Languages
   The matching installation and source links use claude/ or codex/ in main.
 
 Reading the site
-  index.html, styles.css and app.js provide navigation, the research loop,
-  the interactive walkthrough, the library and the installation tabs.
+  index.html, styles.css and app.js provide navigation and interaction.
+  #orchestrator, #lens and #peers open the three research engine views.
+  #continuity explains the run modes. #start opens the installation guide.
+  #skills opens the optional, searchable skill catalog.
   assets/flow.js draws the moving strands of the research loops.
   The animation pauses offscreen and respects reduced motion.
-  The cover source and renderer are maintained in main under assets/.
+  The sharing preview at assets/social-cover.png uses the same cover.
   skills-data.js and demo/release-snapshot.json record the catalog from
   the two public SKILL.md trees. Update both when the inventory changes.
 
-Recorded demonstration
-  The walkthrough presents an existing handwritten digit experiment.
-  Metrics come from demonstration/example/results.json in the main branch.
-  The pixel illustration is illustrative. The browser does not train a model,
-  invoke a CLI, contact a research service or start a background job.
+Illustrated research designs
+  #post-training explores visual evidence with a controlled color change.
+  #visual-opd separates a teacher's stopping signal from content feedback.
+  Both are conceptual illustrations. The SVGs encode no measured values.
+  No private data, model outputs or experiment logs are needed.
+  The walkthrough runs entirely in the browser.
 
 Lemvo Lens and Lemvo Peers are the Lemvo interfaces to literature search
 and peer comparison. Upstream sources and credits are linked on the page
