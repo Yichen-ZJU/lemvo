@@ -186,7 +186,7 @@ def dispatch_snapshot(registered, reconciled, previous, receipts, evidence_id, l
         key = hashlib.sha256(ev.canonical(ident).encode()).hexdigest()[:24]
         state = str(row.get('status') or 'unknown')[:42] if known else 'registered (unverified)'
         counts[state] += 1
-        item = pick(row, 'job_id run_uid run_id name attempt_uid attempt_id pid pid_start')
+        item = pick(row, 'job_id run_uid run_id name attempt_uid attempt_id pid pid_start delivery_batch_id delivery_batch_size')
         item['state'] = state
         if known:
             progress = pick(ev.obj(row.get('progress')), 'stage completed_units total_units unit_name')
@@ -196,7 +196,8 @@ def dispatch_snapshot(registered, reconciled, previous, receipts, evidence_id, l
         stamps[key] = stamp
         changed = old.get(key) != stamp
         jobs.append((changed, bool(row.get('already_harvested')), item))
-    jobs.sort(key=lambda j: (not j[0], j[1]))
+    # Long histories can otherwise fill the whole brief with old, finished work.
+    jobs.sort(key=lambda j: (j[1], j[2]['state'] not in ('running', 'exit_pending'), not j[0]))
     # A fresh session still needs a picture of live siblings, even if unchanged.
     brief = {'registered': len(jobs), 'state_counts': dict(counts),
              'changed_or_new': sum(1 for j in jobs if j[0]),
@@ -427,9 +428,94 @@ def usage_summary(args):
     return result
 
 
+def source_table(name):
+    """Project explicit numeric measurements without inventing units, winners or runs."""
+    if not isinstance(name, str) or not name.lower().endswith('.json'):
+        return None
+    path = local(name)
+    if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+        return None
+    with path.open('rb') as fp:
+        raw = fp.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        return None
+    obj = json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(obj, dict) or ev.invalid(obj) or ev.pending(obj):
+        return None
+    rows = []
+    def visit(part, loc):
+        if not isinstance(part, dict) or len(loc) > 6 or len(rows) >= 128 or ev.invalid(part) or ev.pending(part):
+            return
+        values = {}
+        for k, v in part.items():
+            if len(k) > 90 or len(values) >= 24:
+                continue
+            if type(v) in (float, int) and ev.finite(v) is not None:
+                values[k] = v
+            elif isinstance(v, list) and len(v) == 2 and all(
+                    type(x) in (float, int) and ev.finite(x) is not None for x in v):
+                values[k] = v
+        if values:
+            rows.append({'path': loc, 'values': values})
+        for k, v in part.items():
+            if isinstance(v, dict) and len(k) <= 120:
+                visit(v, loc + [k])
+    for key in ('arms', 'pairs', 'metrics'):
+        visit(obj.get(key), [key])
+    if not rows and isinstance(obj.get('result'), dict):
+        visit(obj['result'].get('metrics'), ['result', 'metrics'])
+    if not rows:
+        return None
+    return {'file': path.relative_to(Path.cwd()).as_posix(), 'sha256': hashlib.sha256(raw).hexdigest(),
+            'scope': pick(obj, 'run_id attempt_uid arm_id eval_contract split metric_name protocol preset'),
+            'rows': rows}
+
+
+def measurement_tables(refs):
+    tables, seen = [], set()
+    for ref in (refs if isinstance(refs, list) else []):
+        name = ref.get('path') if isinstance(ref, dict) else ref
+        if not isinstance(name, str) or name in seen or not name.lower().endswith('.json'):
+            continue
+        seen.add(name)
+        try:
+            tab = source_table(name)
+        except (OSError, ValueError, OverflowError, RecursionError, RuntimeError):
+            tab = None
+        if tab and not any(t['file'] == tab['file'] for t in tables):
+            tables.append(tab)
+        if len(tables) >= 8 or len(seen) >= 24:
+            break
+    tables.sort(key=lambda t: t['rows'][0]['path'][0] != 'arms')
+    return tables
+
+
+def table_excerpt(tables, budget=1800):
+    lines = []
+    for table in tables:
+        file = table['file']
+        if len(file) > 240:
+            continue
+        header = file + '  sha256=' + table['sha256'][:12]
+        lines.append(header)
+        budget -= len(header)
+        for row in sorted(table['rows'], key=lambda r: len(r['path'])):
+            text = ev.canonical(row)
+            if len(text) > budget:
+                lines.append('More rows in source.')
+                return '\n'.join(lines)
+            budget -= len(text)
+            lines.append(text)
+        if budget < 100:
+            break
+    return '\n'.join(lines)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root', default='.')
+    p.add_argument('--table', action='append', metavar='RESULT.json',
+                   help='read a project-local measurement table, repeat for more sources')
     p.add_argument('--run', action='append', metavar='ID', help='exact run/observation alias, repeatable')
     p.add_argument('--compare', nargs=2, metavar=('CANDIDATE', 'BASELINE'))
     p.add_argument('--symbol', nargs=2, metavar=('FILE.py', 'NAME'), help='definition and same-file call sites')
@@ -452,6 +538,9 @@ def main(argv=None):
     cwd = os.getcwd()
     try:
         os.chdir(args.root)
+        if args.table:
+            print(json.dumps({'tables': measurement_tables(args.table)}, ensure_ascii=False))
+            return 0
         rows = strategy.load_experiments(Path.cwd())
         runs = set(args.run or [])
         if runs:

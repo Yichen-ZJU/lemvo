@@ -18,6 +18,7 @@ if [ -f "$REPO_ROOT/scripts/check-runtime-drift.py" ]; then
 fi
 
 TESTS=(
+  tests/v38_harvest_test.py
   tests/v38_dispatch_test.py
   tests/v38_usage_test.py
   tests/v38_wait_test.py

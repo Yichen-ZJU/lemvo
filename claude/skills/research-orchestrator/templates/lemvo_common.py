@@ -95,7 +95,7 @@ def classify_marker_json(obj, expected_run_id=None, expected_pid=None, expected_
 JOB_BINDING_KEYS = ('project_uid', 'run_uid', 'attempt_uid', 'arm_id')
 # Routing links can be shared across jobs. They never establish ownership.
 JOB_ROUTING_KEYS = ('comparison_group', 'depends_on', 'branch', 'branch_id',
-                    'method_branch', 'family_id', 'dag_independent')
+                    'method_branch', 'family_id', 'dag_independent', 'delivery_batch_id', 'delivery_batch_size')
 
 
 def apply_runtime_job_fields(target, rj, source_label):
@@ -137,6 +137,8 @@ def apply_runtime_job_fields(target, rj, source_label):
     if target.get('source') not in ('event-wait', 'runtime-events-sync'):
         target['source'] = source_label
 
+    if rj.get('result_file'):
+        target['result_file'] = rj['result_file']
     done_files = [str(x) for x in (rj.get('done_files') or []) if isinstance(x, str) and x]
     failed_files = [str(x) for x in (rj.get('failed_files') or []) if isinstance(x, str) and x]
     for alias in ('done_path', 'terminal_receipt', 'wait_file'):

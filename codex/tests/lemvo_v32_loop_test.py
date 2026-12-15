@@ -2124,7 +2124,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.8.0')
+        self.assertEqual(snap['strategy_version'], '3.8.1')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])

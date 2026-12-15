@@ -135,3 +135,18 @@ For controlled comparisons set LEMVO_DISPATCH_STYLE=full or compact and LEMVO_AU
 A confirmed periodic quota error records the provider reset time on this host. A single recovery turn tries again after reset. Ordinary transient failures use the normal retry schedule. If a wrapper hides credentials, identify a known shared allowance with the same non-secret LEMVO_QUOTA_ACCOUNT and LEMVO_QUOTA_PROVIDER on the relevant launches. Never put tokens in these labels.
 
 Independent advice is off by default. With LEMVO_COLLEAGUE=claude and an authorized Claude-compatible CLI, a managed unattended worker can ask one neutral question when competing explanations change a decision. This is a separate model request and can consume allowance. The optional adviser receives a bounded evidence packet in an empty working directory, with tools, skills and MCP disabled. The colleague's question and response are cached in .lemvo-colleague. It cannot enter the queue, approve work, control a GPU, or wake a waiting project. No repeated request on the same packet. The primary researcher can proceed without it.
+
+## 3.8.1 · 批量结果与轮内收割
+
+多条作业服务于同一个决策时，可在控制器托管的项目中给这一波独立作业一个唯一批号，每个成员用各自的生产进程、作业 ID 和回执路径。注册分批启动的对照时同样适用。下面的 `T` 指当前模板目录。
+
+```bash
+python3 "$T/event-wait.py" register --root "$PWD" --pid "$PID" --job-id "$ID" \
+  --done "$DONE" --result-file "$SCORES" --batch-id "$WAVE" --batch-size "$N"
+```
+
+若完成标志本身就是测量 JSON，省去 `--result-file`。串行包装脚本也可只在自身环境设置 `LEMVO_BATCH_ID` 和 `LEMVO_BATCH_SIZE`。批次仅改变唤醒时间。需要依赖前一步才能设计下一步、或彼此独立决策的作业按原方式单独登记。未注册的下一成员最多等 90 秒，最早待交成功回执最多等两小时（`LEMVO_BATCH_JOIN_SEC`、`LEMVO_BATCH_MAX_SEC`）。失败、更正、里程碑、其他就绪决策和用户指导可提前交付。大批次沿用单次 20 份回执上限。无独立工作时交回 waiting 并结束这一轮。控制器负责等待，保留活作业。
+
+轮内已处理的新增结果，可用 `python3 "$T/event-wait.py" harvest --root "$PWD" --job-id A --job-id B` 一次领取。成功显式提交工作结果后确认所见的准确版本。查询状态、工具失败、进程退出、删除登记都不等于确认。等待时移除且已有成功结果的旧登记可随下一次有效事件一并交付，默认最长一小时（`LEMVO_LATE_JOIN_SEC`）。把对应等待参数设为 0 可取消等待。
+
+把项目下的测量 JSON 路径列入 `artifact_refs`，由程序在轮次目录写入 `measurement-table.json`。支持 arms、pairs、metrics 和 result.metrics，保留字段路径和原始单位。下一轮仅摘取未变更的来源。也可用 `python3 "$T/research-brief.py" --table results.json` 直接读数。大文件、预测数组、未完成和已撤回的测量请回看原件。该表是数字索引，不给实验定胜负，不自动新增实验条目。

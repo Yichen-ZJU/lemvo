@@ -670,9 +670,13 @@ def settle(root, td):
         # Never sample readiness during confirmation. A ready condition becomes
         # acknowledged only when this successful turn received that exact event.
         condition = delivered_condition or (old.get('declared_wait_condition') if old.get('armed') else None)
+        removed = []
         if status == 'waiting':
+            if plan.get('dispatch_bindings'):
+                removed = _load_sibling('job-events.py').returned_jobs(plan, root)
             _ensure_waiting_jobs_indexed(root)
         record = {'schema': 'lemvo-runtime-idle-v1', 'armed': status == 'waiting',
+                  'removed_while_waiting': removed,
                   'turn_id': td.name, 'settled': True, 'work_status': status,
                   'reason': 'structured-waiting' if status == 'waiting' else 'successful-work',
                   'has_declared_wait': (root / '.lemvo-wait.json').exists(),

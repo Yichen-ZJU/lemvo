@@ -2699,7 +2699,9 @@ def confirm_observed(td, directory='.lemvo-receipts'):
     """Called only on successful settlement or replay of that same commit."""
     td, directory = Path(td), Path(directory)
     result = load(td / 'work-result.json')
-    if not isinstance(result, dict) or result.get('status') in ('failed', 'error'):
+    if (not isinstance(result, dict) or result.get('status') in ('failed', 'error')
+            or result.get('engine_rc') not in (None, 0, '0')
+            or _ev.obj(load(td / 'work-settlement.json')).get('promoted') is False):
         return 0
     handled = result.get('handled_events')
     if not isinstance(handled, list) or not handled:
@@ -2737,13 +2739,15 @@ def confirm_observed(td, directory='.lemvo-receipts'):
     return count
 
 
-def pending(directory, merge_legacy=False):
+def pending(directory, merge_legacy=False, snapshot=None):
     # An upgrade can find an archived batch with both a completed marker and
     # an unconsumed PID-only exit from older releases. No live job is needed.
     weak = set()
     found = False
     for p in Path(directory).glob('*.json'):
         r = load(p)
+        if snapshot is not None and isinstance(r, dict) and (not r.get('consumed', True) or r.get('delivery_batch_id')):
+            snapshot.append(r)
         if isinstance(r, dict) and not r.get('consumed', True):
             if not merge_legacy:
                 return True
@@ -2899,6 +2903,109 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
         return changed
 
 
+
+def _delay_seconds(name, default):
+    seconds = _to_float_opt(os.environ.get(name))
+    return max(0., seconds) if seconds is not None and math.isfinite(seconds) else default
+
+
+def binding(row):
+    """A physical job, including its marker. Never use experiment names as a join."""
+    start = row.get('pid_start') or row.get('start')
+    job = row.get('job_id') or row.get('run_id')
+    marker_path = row.get('done_file') or row.get('result_file')
+    if not (job and start and row.get('pid') and marker_path):
+        return None
+    return _ev.digest([str(job), str(row['pid']), str(start), str(marker_path),
+                       row.get('attempt_uid'), row.get('arm_id')])
+
+
+def returned_jobs(plan, root):
+    """Remember removed bindings only for co-delivery. Disappearance is never an ACK."""
+    started = plan.get('dispatch_bindings')
+    if not isinstance(started, list) or not started:
+        return []
+    jobs = load(Path(root)/'.lemvo-jobs.json', [])
+    if not isinstance(jobs, list):
+        return []
+    present = {binding(j) for j in jobs if isinstance(j, dict)}
+    removed = set(k for k in started if isinstance(k, str)) - present
+    source = load(Path(root)/'.runtime-events/jobs.json', [])
+    rows = []
+    for j in source if removed and isinstance(source, list) else ():
+        if not isinstance(j, dict) or not j.get('job_id') or not j.get('start') or not str(j.get('pid')).isdigit():
+            continue
+        entry = _lc.apply_runtime_job_fields({}, j, 'runtime-events-sync')
+        if binding(entry) in removed:
+            row = classify(entry)
+            if row.get('status') == 'succeeded':
+                rows.append(row)
+    return [k for k in terminal_keys(rows, Path(root)/'.lemvo-receipts') if k]
+
+
+def _routine_success(rec):
+    return (rec.get('trigger') == 'job-terminal' and rec.get('status') == 'succeeded'
+            and confirmable(rec) and not rec.get('supersedes_event_key')
+            and rec.get('terminal_revision', 1) == 1 and not rec.get('depends_on')
+            and not _ev.invalid(rec) and not _ev.invalid(_ev.obj(rec.get('result')))
+            and not _ev.pending(_ev.obj(rec.get('result'))))
+
+
+def coalesce_reason(directory, rows, now, snapshot=None):
+    """Delay only the wake. Pending receipts stay durable, visible and unconsumed.
+
+    Any independent decision, failure, milestone, correction or operator command
+    can take the entire snapshot immediately. No waiting on a guessed series.
+    """
+    directory = Path(directory)
+    records = []
+    if snapshot is None:
+        snapshot = [load(p) for p in directory.glob('*.json')]
+    cohorts = {}
+    for rec in snapshot:
+        if isinstance(rec, dict) and isinstance(rec.get('delivery_batch_id'), str) and rec.get('trigger') == 'job-terminal':
+            cohorts.setdefault(rec['delivery_batch_id'], []).append(rec)
+        if isinstance(rec, dict) and not rec.get('consumed', True):
+            if not _routine_success(rec):
+                return None
+            records.append(rec)
+    if not records:
+        return None
+    idle = _ev.obj(load(directory.parent/'.lemvo-idle-state.json'))
+    removed = idle.get('removed_while_waiting') if idle.get('armed') is True else []
+    live = [r for r in rows if r.get('status') in ('running', 'exit_pending')]
+    cap = _delay_seconds('LEMVO_BATCH_MAX_SEC', 7200.)
+    gap = _delay_seconds('LEMVO_BATCH_JOIN_SEC', 90.)
+    reasons = set()
+    for rec in records:
+        ts = _to_float_opt(rec.get('ended_epoch'))
+        if ts is None or not 0 <= now - ts < cap:
+            return None
+        batch, size = rec.get('delivery_batch_id'), rec.get('delivery_batch_size')
+        if isinstance(batch, str) and batch and type(size) is int and size > 1:
+            series = cohorts[batch]
+            if not all(_routine_success(r) for r in series):
+                return None
+            waiting = [r for r in live if r.get('delivery_batch_id') == batch]
+            members = series + waiting
+            ids = {str(r.get('job_id') or r.get('run_id') or '') for r in members}
+            if (len(ids) != len(members) or '' in ids or len(series) >= size or len(ids) > size
+                    or any(r.get('delivery_batch_size') != size or r.get('depends_on') for r in members)):
+                return None
+            # A sequential producer may register the next arm after the previous
+            # one has exited. Never strand its last result if the chain dies.
+            if not waiting and now - max(_to_float_opt(r.get('ended_epoch')) or 0 for r in series) >= gap:
+                return None
+            reasons.add('batch')
+        elif (live and isinstance(removed, list) and rec.get('event_key') in removed
+              and now - ts < _delay_seconds('LEMVO_LATE_JOIN_SEC', 3600.)
+              and not any(r.get('depends_on') for r in live)):
+            reasons.add('late-success')
+        else:
+            return None
+    return '+'.join(sorted(reasons)) if reasons else None
+
+
 def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     sync_runtime_event_jobs(jobs_file, receipts)
     if stamp_started_flag:
@@ -2946,9 +3053,15 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     publish_telemetry_advisories(jobs, public_rows, receipts, root)
     active = [r['name'] or '?' for r in public_rows
               if r['status'] in ('running', 'exit_pending') or r.get('producer_alive')]
+    snapshot = []
+    queued = pending(receipts, merge_legacy=True, snapshot=snapshot)
+    if queued and not any(r.get('status') in ('timed_out', 'ended', 'failed', 'stale', 'unknown') for r in public_rows):
+        join = coalesce_reason(receipts, public_rows, time.time(), snapshot)
+        if join:
+            return 'PENDING ' + join + (',' + ','.join(active) if active else '')
     if active:
-        return 'EVENTS' if pending(receipts, merge_legacy=True) else 'PENDING ' + ','.join(active)
-    if not public_rows and pending(receipts, merge_legacy=True):
+        return 'EVENTS' if queued else 'PENDING ' + ','.join(active)
+    if not public_rows and queued:
         return 'EVENTS'
     if any(r['status'] == 'timed_out' for r in public_rows):
         return 'TIMEOUT'

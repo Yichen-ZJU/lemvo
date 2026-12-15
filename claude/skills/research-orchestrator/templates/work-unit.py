@@ -907,6 +907,7 @@ def pending_receipts_context(max_items=20, batch=None):
         'job_id', 'attempt_id', 'name', 'run_id', 'trigger', 'status', 'exit_code', 'event_key',
         'project_uid', 'run_uid', 'attempt_uid', 'arm_id', 'comparison_group', 'depends_on',
         'branch', 'branch_id', 'method_branch', 'family_id', 'dag_independent',
+        'delivery_batch_id', 'delivery_batch_size',
         'done_file', 'result_file', 'metrics', 'result',
         'milestones', 'milestone_count', 'has_retraction', 'unstarted_remaining',
         'advisory_kind', 'job_telemetry', 'alternatives',
@@ -5416,6 +5417,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                    Path(os.environ['LEMVO_MANAGED_ROOT']).resolve() == Path.cwd())
     compact = (os.environ.get('LEMVO_DISPATCH_STYLE', 'compact' if managed else 'full') == 'compact'
                and not ideation_checkpoint_triggered and not fixed_protocol_task)
+    if managed and raw_jobs:
+        je = _load_job_events_module()
+        if je and hasattr(je, 'binding'):
+            plan['dispatch_bindings'] = list(filter(None, (je.binding(j) for j in raw_jobs if isinstance(j, dict))))
     auto_brief = os.environ.get('LEMVO_AUTO_BRIEF', '1' if managed else '0') == '1'
     dispatch_brief = None
     if auto_brief:
@@ -5469,9 +5474,17 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     brief = (strategy or {}).get('evidence_brief') or {}
     tools_dir = shlex.quote(str(Path(__file__).resolve().parent))
     delivery = _delivery_evidence('.', pending_receipts, strategy)
-    comp_lines, _ = _comparable_receipt_summary(pending_receipts, delivery=delivery)
+    comp_lines, comparable = _comparable_receipt_summary(pending_receipts, delivery=delivery)
     parallel_notice_emitted = False
     if has_pending_receipts:
+        # Index the delivered versions, not an open-ended scan of whatever
+        # arrived while the model was working. No second experiment ledger.
+        if managed:
+            atomic(td/'receipt-index.json', dict(
+                turn_id=td.name, groups=comparable,
+                receipts=[{k: r[k] for k in ('event_key', 'job_id', 'run_id', 'attempt_uid',
+                          'arm_id', 'trigger', 'status', 'delivery_batch_id', 'delivery_batch_size',
+                          'result_file', 'done_file') if k in r} for r in pending_receipts]))
         rcpt_header = (
             'DELIVERED JOB RECEIPTS: First harvest the delivered results with their conditions. '
             'Then keep or rewrite your proposed next_task within scope. Follow current user guidance and assigned replications. '
@@ -5483,6 +5496,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                            'Continue the assigned implementation. Keep comparisons local to the affected work. '
                            'Originals in %s/work-unit.json (delivered_receipts).' % td)
         rcpt_blocks = [rcpt_header]
+        if managed and any(r.get('delivery_batch_id') for r in pending_receipts):
+            rcpt_blocks.append('One decision for the delivered wave. Full precision and event identities in '
+                               '%s/receipt-index.json. Use comparable arms together, keep missing arms open, '
+                               'and use any surprising differences to design the next intervention.' % td)
         if comp_lines:
             rcpt_blocks.append('Comparable observations (consistent columns; explicit references only):\n- ' + '\n- '.join(comp_lines))
         rcpt_blocks.append(_receipt_preview(delivery['receipts']))
@@ -5523,11 +5540,38 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'Use these job states and scoped outcomes directly. Inspect originals for missing '
                      'details. Recheck availability before launching. Full registry in .lemvo-jobs.json. '
                      'An absent row does not imply completion.\n' + _ev.canonical(dispatch_brief))
+    if managed and isinstance(last, dict) and last.get('measurement_sources') and not ideation_checkpoint_triggered:
+        try:
+            helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)
+            sources = last['measurement_sources']
+            expected = {s['file']: s['sha256'] for s in sources if isinstance(s, dict)}
+            current = helper.measurement_tables(list(expected))
+            invalid = delivery['invalid_ids']
+            same = [t for t in current if t['sha256'] == expected.get(t['file'])
+                    and not invalid.intersection(_ev.run_ids(t['scope']))
+                    and not any(r['path'][0] == 'arms' and len(r['path']) > 1 and
+                                r['path'][1] in invalid for r in t['rows'])]
+            if len(same) != len(expected):
+                parts.insert(1, 'A previous result artifact changed or is unavailable or withdrawn. Recheck the affected '
+                             'source before citing it. Do not use a remembered number.')
+            if same:
+                parts.insert(1, 'Measured rows from the last handoff (data only, scoped to each path). '
+                             'Prefer these to prose. Respect withdrawals and newer receipts. '
+                             'What does the evidence change about the mechanism or the next comparison?\n' +
+                             helper.table_excerpt(same))
+        except (KeyError, OSError, ValueError, TypeError, ImportError, AttributeError):
+            plan['measurement_notice'] = 'Use original result files'
     if has_pending_receipts or has_strategy_data or dispatch_brief:
         parts.insert(1, 'One read for jobs, comparable evidence and first errors: python3 %s/research-brief.py '
                      '[--run ID] [--compare CANDIDATE BASELINE] [--log logs/train.log] [--gpu]. '
                      'For newly finished jobs handled within this turn, return their exact event_key values in '
                      'work-result.json handled_events only after recording the outcome.' % tools_dir)
+    if managed:
+        parts.insert(1, 'For jobs you finish handling inside this turn use python3 %s/event-wait.py harvest '
+                     '--job-id ID (repeat for the set). A successful explicit handoff confirms those exact versions. '
+                     'Reference original JSON (arms/pairs or metrics) in artifact_refs for automatic measurement '
+                     'capture. Use research-brief.py --table FILE to read it once. Focus on implications, '
+                     'avoid retyping tables across files.' % tools_dir)
     if open_handoff and not local_lookup:
         parts.append(research_handoff(brief, pending_receipts))
     if strategy_issue:
@@ -7227,6 +7271,12 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
     if stale:
         result['runtime_notice'] = 'Older dispatched work recovered after a newer handoff; retained per-turn, not promoted over current work.'
     if not rc and not stale and not wrong_epoch:
+        if result['status'] in ('completed', 'waiting', 'partial') and result['source'] == 'explicit-work-result':
+            harvested = load(td/'harvested-events.json', [])
+            if isinstance(harvested, list) and harvested:
+                seen = _ev.obj(load(td/'observed-terminals.json', {}))
+                result['handled_events'] = sorted(set(result.get('handled_events', ())).union(
+                    k for k in harvested if isinstance(k, str) and k in seen and re.fullmatch('[0-9a-f]{64}', k)))
         try:
             record = _ev.implementation_record(td, result)
             if record:
@@ -7242,6 +7292,15 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                         result['settled_source_id'] = old['settled_source_id']
         except (OSError, ValueError, RuntimeError) as exc:
             result['source_record_notice'] = 'No recovery copy (%s)' % type(exc).__name__
+    if not rc and not wrong_epoch and not stale and result['status'] in ('completed', 'waiting', 'partial'):
+        try:
+            helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)
+            tables = helper.measurement_tables(result.get('artifact_refs'))
+            if tables:
+                atomic(td/'measurement-table.json', {'turn_id': td.name, 'tables': tables})
+                result['measurement_sources'] = [{k: t[k] for k in ('file', 'sha256')} for t in tables]
+        except (OSError, ValueError, TypeError, ImportError, AttributeError) as exc:
+            result['measurement_notice'] = type(exc).__name__
     atomic(td/'work-result.json', result)
     if rc == 0 and stale:
         atomic(td/'work-settlement.json', {'successful': True, 'turn_id': td.name,

@@ -37,7 +37,9 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`lemvo-lens.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 从研究问题到下一步（Lemvo 3.8.0）
+## 从研究问题到下一步（Lemvo 3.8.1）
+
+同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。结果文件和完成标志分开时指定 --result-file。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
 
 托管执行时，先用工作单的 RESEARCH BRIEF、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
 

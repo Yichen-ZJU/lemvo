@@ -1,3 +1,9 @@
+# 3.8.1 · 2026-12-16
+
+- Group independent comparison jobs by a declared wave, including sequential registrations. Keep individual receipts durable and deliver failures, corrections and user guidance promptly.
+- Allow explicit in-turn harvest with version-specific acknowledgement after successful settlement. Keep managed Claude polling loops out of long-running model turns.
+- Capture numeric tables from referenced result artifacts and refresh the handoff from unchanged sources. Research choices stay with the researcher.
+
 # 3.8.0 · 2026-12-16
 
 - Track streamed per-request usage, retain peak and cumulative inputs separately, and hand off at natural boundaries. A change of provider route starts a clean model conversation in the existing project.

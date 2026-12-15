@@ -411,7 +411,8 @@ class Runtime:
                     and str(job.get('pid')) == str(j.get('pid'))
                     and str(job.get('start')) == str(j.get('pid_start'))):
                 entry.update({k: j[k] for k in ('run_id', 'attempt_id', 'project_uid', 'attempt_uid', 'run_uid',
-                                               'arm_id', 'requested_config') if j.get(k) is not None})
+                                               'arm_id', 'requested_config', 'delivery_batch_id',
+                                               'delivery_batch_size') if j.get(k) is not None})
                 break
         row = je.classify(entry)
         pairs = je.publish([row], self.root / '.lemvo-receipts', [entry])
@@ -554,7 +555,7 @@ class Runtime:
 
     def register(self, pid, start=None, job_id=None, done=None, failed=None,
                  task_ids=None, done_format='auto', run_uid=None, attempt_uid=None,
-                 arm_id=None, project_uid=None):
+                 arm_id=None, project_uid=None, batch_id=None, batch_size=None, result_file=None):
         now = self.identity(pid)
         if not now or now['state'] in ('Z', 'X') or now['uid'] != os.getuid():
             raise ValueError('A live producer owned by the current user is required')
@@ -579,11 +580,22 @@ class Runtime:
                    pid=int(pid), start=now['start'], done_files=paths(done),
                    failed_files=paths(failed), task_ids=task_ids or [], done_format=done_format,
                    registered_at=time.time())
+        if batch_id or batch_size is not None:
+            if not batch_id or not batch_id.strip() or not job_id or not str(batch_size).isdigit() or int(batch_size) < 1:
+                raise ValueError('Batch registration requires a batch ID, size and distinct job ID')
+            job.update(delivery_batch_id=batch_id, delivery_batch_size=int(batch_size))
+        if result_file:
+            job['result_file'] = paths([result_file])[0]
         with locked(self.state / 'jobs.lock'):
             jobs = self.jobs()
             old = next((j for j in jobs if j['job_id'] == job['job_id']), None)
             if old and (old['pid'] != job['pid'] or str(old['start']) != job['start']):
                 raise ValueError('job_id already belongs to a different producer; use a new id')
+            for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file'):
+                if old and old.get(key) is not None:
+                    if key in job and old[key] != job[key]:
+                        raise ValueError('Conflicting ' + key + ' for a registered producer')
+                    job[key] = old[key]
             # Only a per-producer launcher may pass its binding implicitly. A
             # model turn can register unrelated jobs and must not label them all
             # with one inherited run/attempt.
@@ -639,13 +651,85 @@ class Runtime:
             'Keep working until that boundary; leave running jobs intact.' % (current, limit)).strip()
         return reply
 
+    def harvest(self, jobs):
+        """Explicitly take a version for *this* turn. Only committed work consumes it."""
+        turn = self.managed_turn()
+        if not turn or not jobs or len(self.controller_bindings(jobs)) != len(jobs):
+            raise ValueError('harvest needs managed, registered job IDs in this project')
+        je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+        result, keys = [], []
+        for job in jobs:
+            event = self._wait_event(job)
+            if not event:
+                result.append(dict(job_id=job['job_id'], state='no_terminal_receipt'))
+                continue
+            rec = read(self.root / '.lemvo-receipts' / event['receipt_file'], {})
+            key = event['event_key']
+            out = {k: rec.get(k) for k in ('job_id', 'event_key', 'status', 'metrics',
+                                           'result_file', 'done_file', 'consumed')}
+            if (rec.get('event_key') == key and not rec.get('consumed')
+                    and rec.get('status') == 'succeeded' and je.confirmable(rec)
+                    and not je._ev.invalid(rec) and not je._ev.pending(rec)):
+                je.record_observed(turn, rec, key)
+                keys.append(key)
+                out['ack_on_success'] = True
+            result.append(out)
+        if keys:
+            with locked(turn / '.observations.lock'):
+                path = turn / 'harvested-events.json'
+                prior = read(path, [])
+                atomic(path, sorted(set(keys + (prior if isinstance(prior, list) else []))))
+        return result
+
+    @staticmethod
+    def timed_poll(command):
+        """Only a pure inspection loop. Never rewrite, suppress or split a work script."""
+        cmd = re.sub(r'(?:[12]?>|&>)\s*/dev/null\b', '', command.strip())
+        header = re.match(r'for\s+\w+\s+in\s+\$\(seq\s+[\d\s]+\)\s*[;\n]\s*do\b', cmd)
+        if header:
+            cmd = cmd[header.end():]
+        elif not re.match(r'(while|until)\s', cmd):
+            return False
+        if re.search(r'[<>$(){}\x60\\]', cmd):
+            return False
+        probe = timer = done = False
+        for segment in re.split(r'[;|&\n]+', cmd):
+            try:
+                words = shlex.split(segment)
+            except ValueError:
+                return False
+            while words and words[0] in ('while', 'until', 'do', 'if', 'then', 'else', '!', 'fi'):
+                words.pop(0)
+            if not words:
+                continue
+            op = words[0]
+            if op == 'done' and len(words) == 1:
+                done = True
+            elif op == 'sleep' and len(words) == 2 and re.fullmatch(r'\d+(\.\d+)?[smh]?', words[1]):
+                timer = True
+            elif op in ('test', '[', 'pgrep', 'ps', 'tail', 'head', 'cat', 'wc', 'grep', 'stat'):
+                probe = True
+            elif op == 'kill' and words[1:2] == ['-0']:
+                probe = True
+            elif op not in ('break', 'echo', 'true', 'false', ':'):
+                return False
+        return done and timer and probe
+
+
     def _hook(self, event):
         name = event.get("hook_event_name")
         if name == "PreToolUse":
             tool = event.get("tool_name")
             rest = None
             if tool == "Bash":
-                rest = self.status_poll(event.get("tool_input", {}).get("command", ""))
+                command = event.get("tool_input", {}).get("command", "")
+                if self.managed_turn() and self.timed_poll(command):
+                    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                            'permissionDecision': 'deny', 'permissionDecisionReason':
+                            'Controller-managed wait. Read the current state once without a loop. '
+                            'If unfinished, register the exact producer if missing, return waiting_jobs '
+                            'and end this turn. Do not retry this polling loop.'}}
+                rest = self.status_poll(command)
                 if rest is None:
                     return {}
             elif tool != "TaskOutput":
@@ -716,7 +800,7 @@ def read_json_string(value):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["hook", "register", "status", "wait"], nargs="?", default="hook")
+    parser.add_argument("mode", choices=["hook", "register", "status", "wait", "harvest"], nargs="?", default="hook")
     parser.add_argument("--root", default=os.environ.get("RUNTIME_EVENTS_ROOT") or
                         os.environ.get('LEMVO_MANAGED_ROOT') or str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--interval", type=float, default=2)
@@ -729,6 +813,11 @@ def main():
     parser.add_argument('--attempt-uid')
     parser.add_argument('--arm-id')
     parser.add_argument('--project-uid')
+    parser.add_argument('--batch-id', default=os.environ.get('LEMVO_BATCH_ID'),
+                        help='Shared ID for an autonomous comparison, unique per wave')
+    parser.add_argument('--batch-size', default=os.environ.get('LEMVO_BATCH_SIZE'),
+                        help='Number of distinct job IDs in this wave, including sequential arms')
+    parser.add_argument('--result-file', help='Measured result JSON separate from the completion marker')
     parser.add_argument('--done', action='append', default=[])
     parser.add_argument('--failed', action='append', default=[])
     parser.add_argument('--task-id', action='append', default=[])
@@ -742,7 +831,8 @@ def main():
                     parser.error('register requires --pid and at most one --job-id')
                 output = runtime.register(args.pid, args.start, args.job_id[0] if args.job_id else None,
                                           args.done, args.failed, args.task_id, args.done_format,
-                                          args.run_uid, args.attempt_uid, args.arm_id, args.project_uid)
+                                          args.run_uid, args.attempt_uid, args.arm_id, args.project_uid,
+                                          args.batch_id, args.batch_size, args.result_file)
                 if runtime.managed_turn():
                     if not runtime.controller_bindings([output]):
                         raise ValueError('Producer registered locally but missing from .lemvo-jobs.json; '
@@ -757,7 +847,11 @@ def main():
                     jobs = [j for j in jobs if j['job_id'] in args.job_id]
                     if len(jobs) != len(set(args.job_id)):
                         raise ValueError('Unknown registered job_id')
-                if args.mode == 'wait':
+                if args.mode == 'harvest':
+                    if not args.job_id:
+                        parser.error('harvest requires exact --job-id(s)')
+                    output = runtime.harvest(jobs)
+                elif args.mode == 'wait':
                     if not jobs:
                         raise ValueError('No identified jobs to wait on')
                     output = runtime.wait({}, jobs, 'explicit', args.brief_seconds)

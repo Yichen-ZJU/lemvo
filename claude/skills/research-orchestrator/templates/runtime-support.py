@@ -75,7 +75,10 @@ def prompt(source, target):
         register = prefix + ' register' + wait_target + ' --pid PID --start START --job-id ID --done RESULT_JSON'
         if os.environ.get('LEMVO_MANAGED_ROOT') == str(Path.cwd()) and os.environ.get('LEMVO_TURN_DIR'):
             parts.append('The outer controller owns waits. Register once with ' + register +
-                         '. Continue independent work if useful. Once only registered dependencies remain, '
+                         '. For comparable arms meant for a single decision, use distinct IDs and the same '
+                         '--batch-id UNIQUE_WAVE --batch-size N on each registration (also for sequential arms). '
+                         'Use --result-file METRICS_JSON for a separate measured result. '
+                         'Continue independent work if useful. Once only registered dependencies remain, '
                          'save your handoff in ' + str(Path(os.environ['LEMVO_TURN_DIR']) / 'work-result.json') +
                          ' with status="waiting" and finish this turn now. The controller will resume on a real event. '
                          'Do not keep this CLI open with sleep, TaskOutput or repeated status commands.')
@@ -1435,6 +1438,14 @@ def receipts_consume(list_file):
     lp = Path(list_file)
     if not lp.is_file():
         return
+    if lp.name == 'job-batch.list':
+        committed = load(lp.parent/'work-settlement.json', {}) or {}
+        result = load(lp.parent/'work-result.json', {}) or {}
+        if (not isinstance(result, dict) or not isinstance(committed, dict)
+                or committed.get('promoted') is False or committed.get('successful') is False
+                or result.get('engine_rc') not in (None, 0, '0')
+                or result.get('status') in ('failed', 'error')):
+            return
     for raw in lp.read_text(encoding='utf-8', errors='replace').splitlines():
         rp = raw.strip()
         if not rp:
