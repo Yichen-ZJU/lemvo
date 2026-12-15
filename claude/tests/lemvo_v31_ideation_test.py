@@ -771,7 +771,7 @@ class LemvoV31IdeationTests(unittest.TestCase):
             self.assertTrue(res_good_cm['ok'], res_good_cm['errors'])
 
             # 3. Pre-tournament prefetch fetches paper cards into ideation-clean-packet.json BEFORE tournament, and disjoint sibling job does not block
-            os.environ.pop('LEMVO_DISABLE_PREFETCH_INSIGHTPRO', None)
+            os.environ['LEMVO_DISABLE_PREFETCH_INSIGHTPRO'] = '0'
             os.environ['INSIGHTPRO_API_BASE_URL'] = base_url
             os.environ['LEMVO_IDEATION_MOCK_TOURNAMENT_JSON'] = json.dumps({
                 'recommended_candidates': [{'family_id': 'foveal_t3', 'intervention_tier': 'T3'}],

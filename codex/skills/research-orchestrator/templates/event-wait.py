@@ -20,6 +20,7 @@ import lemvo_common as _lc
 
 read = _lc.load_json
 locked = _lc.locked_file
+_EVENT_HELPERS = {}
 
 
 def atomic(path, value):
@@ -136,6 +137,10 @@ class Runtime:
                         continue
                     e_ids = {str(entry.get(k)) for k in ('job_id', 'run_id', 'name') if entry.get(k)}
                     if jid in e_ids:
+                        if (entry.get('pid') is not None and str(entry['pid']) != str(job.get('pid'))
+                                or entry.get('pid_start') is not None and
+                                str(entry['pid_start']) != str(job.get('start'))):
+                            continue
                         if isinstance(entry.get('result_files'), (list, tuple)):
                             for x in entry.get('result_files'):
                                 _add(x)
@@ -392,6 +397,34 @@ class Runtime:
         winners = [j for j in jobs if scores.get(j["job_id"]) == best]
         return winners if len(winners) == 1 else []  # No all-fleet/unrelated fallback.
 
+    def _wait_event(self, job):
+        """Map a raw signal to the same durable publication used by both owners."""
+        raw = self.event(job)
+        if raw is None:
+            return None
+        je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+        entry = _lc.apply_runtime_job_fields(dict(job), job, 'event-wait')
+        entry['result_files'] = self._declared_result_files(job)
+        registry = read(self.root / '.lemvo-jobs.json', [])
+        for j in registry if isinstance(registry, list) else ():
+            if (isinstance(j, dict) and job['job_id'] == j.get('job_id')
+                    and str(job.get('pid')) == str(j.get('pid'))
+                    and str(job.get('start')) == str(j.get('pid_start'))):
+                entry.update({k: j[k] for k in ('run_id', 'attempt_id', 'project_uid', 'attempt_uid', 'run_uid',
+                                               'arm_id', 'requested_config') if j.get(k) is not None})
+                break
+        row = je.classify(entry)
+        pairs = je.publish([row], self.root / '.lemvo-receipts', [entry])
+        pair = pairs.get(je.terminal_identity(row))
+        if pair is None:
+            return None
+        path, rec = pair
+        state = ('completed' if rec['status'] == 'succeeded' else
+                 'failed' if rec['status'] == 'failed' and je.confirmable(rec) else 'producer_exited')
+        raw.update(state=state, event_key=rec['event_key'], receipt_file=path.name,
+                   consumed=bool(rec.get('consumed')))
+        return raw
+
     def wait(self, hook_event, jobs, kind):
         token = str(hook_event.get("tool_use_id") or hook_event.get("toolUseID") or
                     hashlib.sha256(json.dumps({"session": hook_event.get("session_id"),
@@ -405,10 +438,13 @@ class Runtime:
         if has_tool_id and previous.get("state") == "terminal":
             return previous["terminal"]
         process = self.identity(os.getpid())
-        initial_terminal = list(filter(None, (self.event(job) for job in jobs)))
+        # One snapshot. A producer finishing between two scans must not vanish
+        # from both the ready set and the active set.
+        snapshot = [(job, self._wait_event(job)) for job in jobs]
+        initial_terminal = [value for _, value in snapshot if value]
         fresh_terminal = [value for value in initial_terminal
-                          if not self.delivered_path(hook_event, jobs, value).exists()]
-        active = [job for job in jobs if self.event(job) is None]
+                          if not value.get('consumed') and not self.delivered_path(hook_event, jobs, value).exists()]
+        active = [job for job, value in snapshot if value is None]
         spec = {"pid": os.getpid(), "start": process["start"] if process else None,
                 "session_id": hook_event.get("session_id"), "agent_id": hook_event.get("agent_id"),
                 "job_ids": [j["job_id"] for j in jobs], "created": time.time(),
@@ -425,7 +461,10 @@ class Runtime:
             if fresh_terminal:
                 terminal = fresh_terminal[0]
                 break
-            terminal = next(filter(None, (self.event(j) for j in active)), None)
+            terminal = next(filter(None, (self._wait_event(j) for j in active)), None)
+            if terminal and terminal.get('consumed'):
+                active = [j for j in active if j['job_id'] != terminal['job_id']]
+                terminal = None
             if not active:
                 terminal = {"state": "already_delivered" if initial_terminal else "no_jobs",
                             "job_ids": [job['job_id'] for job in jobs]}
@@ -435,6 +474,14 @@ class Runtime:
         spec.update(state="terminal", terminal=terminal, ended=time.time())
         atomic(path, spec)
         if terminal.get('job_id'):
+            td = os.environ.get('LEMVO_TURN_DIR')
+            if td and terminal.get('receipt_file'):
+                turn = (self.root / td).resolve()
+                rec = read(self.root / '.lemvo-receipts' / terminal['receipt_file'])
+                je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+                if (turn.is_dir() and self.root in turn.parents and isinstance(rec, dict)
+                        and je.confirmable(rec) and rec.get('event_key') == terminal['event_key']):
+                    je.record_observed(turn, rec, terminal['event_key'])
             atomic(self.delivered_path(hook_event, jobs, terminal), terminal)
         self.emit("wait_terminal", wait_id=token, session_id=spec["session_id"],
                   agent_id=spec["agent_id"], **terminal)
@@ -442,6 +489,10 @@ class Runtime:
 
     def delivered_path(self, hook_event, jobs, event):
         job = next((j for j in jobs if j['job_id'] == event.get('job_id')), {})
+        scope = [hook_event.get('session_id'), hook_event.get('agent_id')]
+        if event.get('event_key'):
+            signature = hashlib.sha256(json.dumps([scope, event['event_key']]).encode()).hexdigest()
+            return self.state / 'delivered' / (signature + '.json')
         markers = []
         for name in event.get('files', []):
             try:
@@ -449,13 +500,13 @@ class Runtime:
                 markers.append([name, value.st_mtime_ns, value.st_size])
             except OSError:
                 markers.append([name, None, None])
-        scope = [hook_event.get('session_id'), hook_event.get('agent_id')]
         payload = [scope, job.get('job_id'), job.get('pid'), job.get('start'), event.get('state'), markers]
         signature = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         return self.state / 'delivered' / (signature + '.json')
 
     def register(self, pid, start=None, job_id=None, done=None, failed=None,
-                 task_ids=None, done_format='auto'):
+                 task_ids=None, done_format='auto', run_uid=None, attempt_uid=None,
+                 arm_id=None, project_uid=None):
         now = self.identity(pid)
         if not now or now['state'] in ('Z', 'X') or now['uid'] != os.getuid():
             raise ValueError('A live producer owned by the current user is required')
@@ -476,6 +527,7 @@ class Runtime:
                 result.append(str(p))
             return result
         job = dict(job_id=job_id or 'registered-%s-%s' % (pid, now['start']),
+                   auto_job_id=not bool(job_id),
                    pid=int(pid), start=now['start'], done_files=paths(done),
                    failed_files=paths(failed), task_ids=task_ids or [], done_format=done_format,
                    registered_at=time.time())
@@ -484,6 +536,27 @@ class Runtime:
             old = next((j for j in jobs if j['job_id'] == job['job_id']), None)
             if old and (old['pid'] != job['pid'] or str(old['start']) != job['start']):
                 raise ValueError('job_id already belongs to a different producer; use a new id')
+            # Only a per-producer launcher may pass its binding implicitly. A
+            # model turn can register unrelated jobs and must not label them all
+            # with one inherited run/attempt.
+            scoped = (os.environ.get('LEMVO_JOB_ID') == job['job_id'] or
+                      os.environ.get('LEMVO_JOB_PID') == str(pid))
+            supplied = dict(run_uid=run_uid, attempt_uid=attempt_uid,
+                            arm_id=arm_id, project_uid=project_uid)
+            mirrors = read(self.root / '.lemvo-jobs.json', [])
+            bound = [old] if old else []
+            if isinstance(mirrors, list):
+                bound.extend(j for j in mirrors if isinstance(j, dict)
+                             and job['job_id'] in (j.get('job_id'), j.get('run_id'))
+                             and str(j.get('pid')) == str(pid)
+                             and str(j.get('pid_start') or j.get('start')) == str(job['start']))
+            for key in _lc.JOB_BINDING_KEYS:
+                prior = next((j[key] for j in bound if j.get(key)), None)
+                value = supplied[key] or (os.environ.get('LEMVO_' + key.upper()) if scoped else None)
+                if prior and supplied[key] and str(prior) != str(supplied[key]):
+                    raise ValueError('Cannot rebind ' + key + ' for the same producer')
+                if prior or value:
+                    job[key] = prior or value
             jobs = [j for j in jobs if j['job_id'] != job['job_id']] + [job]
             atomic(self.state / 'jobs.json', jobs)
         self.emit('producer_registered', job_id=job['job_id'], pid=job['pid'], start=job['start'])
@@ -557,6 +630,10 @@ def main():
     parser.add_argument('--pid', type=int)
     parser.add_argument('--start', help='Optional expected /proc start ticks')
     parser.add_argument('--job-id', action='append', default=[])
+    parser.add_argument('--run-uid')
+    parser.add_argument('--attempt-uid')
+    parser.add_argument('--arm-id')
+    parser.add_argument('--project-uid')
     parser.add_argument('--done', action='append', default=[])
     parser.add_argument('--failed', action='append', default=[])
     parser.add_argument('--task-id', action='append', default=[])
@@ -569,7 +646,8 @@ def main():
                 if args.pid is None or len(args.job_id) > 1:
                     parser.error('register requires --pid and at most one --job-id')
                 output = runtime.register(args.pid, args.start, args.job_id[0] if args.job_id else None,
-                                          args.done, args.failed, args.task_id, args.done_format)
+                                          args.done, args.failed, args.task_id, args.done_format,
+                                          args.run_uid, args.attempt_uid, args.arm_id, args.project_uid)
             else:
                 jobs = runtime.jobs()
                 if args.job_id:

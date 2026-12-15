@@ -989,7 +989,7 @@ def doctor(controller, invoked=''):
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
             'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
             'lemvo-lens.py','lemvo-peers.py',
-            'research-strategy.py','research-evidence.py')
+            'research-strategy.py','research-evidence.py','research-brief.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'].values())
@@ -1211,18 +1211,30 @@ def receipts_format(out_file, receipt_paths):
     for rp in receipt_paths:
         r = load(rp, None)
         if not isinstance(r, dict):
-            continue
+            raise ValueError('Unreadable receipt in dispatch batch: %s' % rp)
         trig = str(r.get('trigger') or '')
         if trig == 'job-milestone' or r.get('status') == 'milestone':
-            lines.append('- [MILESTONE] %s (run_id=%s producer_alive=%s, %d completed/updated arm(s); parent wrapper still active — harvest arm result(s) and update/cancel unstarted downstream arms before launch if decision changes):' % (
-                r.get('name'), r.get('run_id'), bool(r.get('producer_alive')), len(r.get('milestones') or [])))
-            for m in (r.get('milestones') or [])[:8]:
-                m_str = json.dumps(m.get('metrics'), ensure_ascii=False)[:400] if m.get('metrics') is not None else 'none'
-                lines.append('  * arm=%s status=%s retracted=%s attempt=%s result_path=%s split=%s condition=%s metrics=%s' % (
-                    m.get('milestone_id'), m.get('status'), bool(m.get('retracted')),
-                    m.get('attempt'), m.get('result_path'), m.get('split'), m.get('condition'), m_str))
+            milestones = r.get('milestones') or []
+            lines.append('- [MILESTONE] %s run_id=%s producer_alive=%s arms=%d retractions=%d receipt=%s' % (
+                r.get('name'), r.get('run_id'), bool(r.get('producer_alive')), len(milestones),
+                sum(bool(m.get('retracted')) for m in milestones), rp))
+            lines.append('  Review changes before launching dependent arms. Adjust or cancel unstarted work if needed.')
+            # Confirmation covers the entire receipt. Limit inline details only.
+            detail_limit = min(400, 3200 // max(1, len(milestones)))
+            for i, m in enumerate(milestones):
+                line = '  * arm=%s status=%s retracted=%s' % (
+                    m.get('milestone_id'), m.get('status'), bool(m.get('retracted')))
+                for key in ('attempt', 'revision', 'result_path'):
+                    if m.get(key) is not None:
+                        line += ' %s=%s' % (key, m[key])
+                details = {k: m[k] for k in ('split', 'condition', 'metrics') if m.get(k) is not None}
+                if details:
+                    encoded = json.dumps(details, ensure_ascii=False, separators=(',', ':'))
+                    line += ' ' + encoded if len(encoded) <= detail_limit else ' read=milestones[%d]' % i
+                lines.append(line)
             if r.get('unstarted_remaining'):
-                lines.append('  * unstarted_remaining (0 sunk cost; adjust or cancel before launch): ' + json.dumps(r.get('unstarted_remaining'), ensure_ascii=False)[:600])
+                remaining = json.dumps(r['unstarted_remaining'], ensure_ascii=False)
+                lines.append('  * unstarted_remaining=' + (remaining if len(remaining) <= 600 else 'see receipt'))
             continue
         if trig == 'runtime-advisory' or r.get('status') == 'advisory':
             lines.append('- [MONITORING ADVISORY] %s (run_id=%s advisory_kind=%s; CPU telemetry only — never auto-kill authorized running jobs for duration or slow-kernel logs; prioritize idle GPU allocation or unstarted queue adjustment):' % (
@@ -1252,10 +1264,14 @@ def receipts_consume(list_file):
         return
     for raw in lp.read_text(encoding='utf-8', errors='replace').splitlines():
         rp = raw.strip()
-        if not rp or not Path(rp).is_file():
+        if not rp:
             continue
-        rec = load(rp, None)
-        if isinstance(rec, dict):
+        with _lc.locked_file(Path(rp).parent / '.events.lock'):
+            rec = load(rp, None)
+            if not isinstance(rec, dict):
+                raise ValueError('Cannot confirm unreadable receipt: %s' % rp)
+            if rec.get('consumed'):
+                continue
             rec['consumed'] = True
             _lc.atomic_write(rp, rec, indent=1, fsync=True)
 

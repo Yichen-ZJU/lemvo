@@ -12,6 +12,10 @@
 
 ## 项目连续，聊天可以轮换
 
+交接时按实际作业和观察记录合并最新结果。失败记录用于排错，撤回或更正前的数值只保留在原始记录里。两项测量有明确的基线关系、评测条件相容时才展示差值。缺少对照不会阻止继续做独立工作。
+
+并行时沿用已有的 `next_task`。可选的 `branch` 和 `comparison_group` 标明所属分支和对照组，`depends_on` 列出要等的作业，`dag_independent: true` 表示当前实现可以独立继续。明确相关的结果优先于独立提示。修改项目目标正文或更新有效指导后，旧建议可以重新评估，无需重启项目。
+
 - 连续修复同一实现时保留会话，复用工具上下文与缓存。
 - 阶段/方法分支变化或上下文较大时，运行时可用当前任务包开启新会话；不把整个战役聊天作为唯一记忆。
 - 新会话先获得当前目标、有效指导、相关结果与原件路径，再按需查看具体代码、论文或日志。
@@ -62,6 +66,25 @@ writer(result_file, exp_id=run_id, metrics={"accuracy": measured_accuracy},
 
 普通作业等待用程序，不需模型反复报告“还没结束”。新指导、作业结束或可行动异常才唤醒下一项工作。调研请求依旧走现有调研管线，实验工作单元不反复重开综述或全局审判。
 
+### 按需一次取回当前证据
+
+在项目目录运行已安装的只读工具。参数可独立使用，以下名称按项目替换。
+
+```bash
+brief=/path/to/research-orchestrator/templates/research-brief.py
+python3 "$brief" --run C --run B --compare C B --log logs/train.jsonl --gpu
+python3 "$brief" --symbol src/train.py compute_loss --log logs/train.log
+python3 "$brief" --turn TURN_ID --activity
+```
+
+- 默认显示最近的观察和作业。比较给出候选减对照的原始差，不自动判断胜负。存在重名或口径冲突时查看来源，能明确定位时改用 `observation_uid`。GPU 快照仅描述当时状态，不代表授权或占用。
+- 日志按窗口返回首个疑似错误和末尾片段，结构化曲线优先显示数值。用同一 `--log` 配合 `--cursor` 传回上次的 `next_cursor` 可继续读取。遇到文件替换或截断会标记 `reset`。详情按原件路径展开。
+- `--costs` 查近期已结算轮次，`--activity` 另读工具轨迹。缓存读、写、输出与非缓存输入分列，未知项保留为空。仅在所选轮次计费口径和费率明确时，可用 `--input-basis` 指定原始输入包含哪些缓存量，并以 `--prices INPUT READ WRITE OUTPUT` 传入每百万 token 美元单价估算。工具块数、CLI 轮数与消息 ID 均不能代替真实请求量。摘要只合计显示的轮次。
+
+一条分支有了能改变判断的新发现，可以在同一轮构造方法或补关键对照。另一条分支未完成时保留其作业和未决比较。若需查机制，可先用本地同行目录和已有材料。联网时仅使用获准的公开学术词，私有结果、日志、未公开假设和路径不外发。
+
+若作业在本轮执行中结束，且已读到终态、记录并处理结果，可将工具返回的精确 `event_key` 放进本轮 `work-result.json` 的 `"handled_events": ["<event_key>"]`。只列实际处理的版本，不以作业名、PID 或旧结果代替。缺少键或尚未处理可省略，留给控制器下轮交付。
+
 ## 兼容与边界
 
 旧项目没有工作单元或显式结果时仍可推进；缺少这些文件不是准入门。用户直接从可跑代码开始时照常进入实验，不强制回到构思。guided 在既有安全交接点等人，unattended 在真实授权内继续，不因新增格式多问一次。
@@ -78,7 +101,11 @@ python3 /path/to/research-orchestrator/templates/work-unit.py report turns/<turn
   --next "读取现有A/B作业结果并修订选择器" --artifact src/selector.py
 ```
 
-可用状态为 `completed` / `partial` / `waiting` / `failed` / `unknown`，表示本项工作状态，不是论文成熟度或方法价值评级。可选 `--metrics-file` 引用真实JSON测量；`--evidence-scope` 保留测量范围；不需要为了运行捏造测量。未写显式结果也会兼容交接。
+可用状态为 `completed` / `partial` / `waiting` / `failed` / `unknown`，表示本项工作状态。可选 `--metrics-file` 引用真实 JSON 测量，`--evidence-scope` 保留测量范围。未写显式结果也会兼容交接。
+
+实验队列在启动前保存项目、实验和尝试的身份。自定义启动器可调用 `python3 templates/research-strategy.py reserve --root . --launch-id stable-key --attempt 1`，将返回的 `env` 只传给本次作业。若 `already_reserved` 为真，先核对原作业的会话、完成标志和回执。基础设施重试只增加 attempt，有意重跑更换 launch-id。同一训练的不同臂或评测分别记录条件。出现同名歧义时，按精确的运行或观测标识引用，其他无关实验照常推进。
+
+无明确结果的进程退出默认从首次发现起等待 20 秒，重启仍使用首次时间。可用 `LEMVO_EXIT_GRACE_SEC` 调整。有效完成和明确失败即时处理。晚到的实测结果可以更正早期退出通知。
 
 项目可选 `.lemvo-context-policy.json`：
 

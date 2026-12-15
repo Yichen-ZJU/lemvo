@@ -27,6 +27,7 @@ CANONICAL_FILES = (
     'peer-catalog.py',
     'research-strategy.py',
     'research-evidence.py',
+    'research-brief.py',
     'runtime-contract.py',
     'runtime-heartbeat.py',
     'runtime-idle.py',

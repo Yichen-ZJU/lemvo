@@ -41,6 +41,7 @@ State file format (queue_state.json):
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -132,7 +133,8 @@ def now():
 
 def run(cmd, check=False, capture=True):
     """Run shell command, return (stdout, returncode)."""
-    r = subprocess.run(cmd, shell=True, capture_output=capture, text=True)
+    pipe = subprocess.PIPE if capture else None
+    r = subprocess.run(cmd, shell=True, stdout=pipe, stderr=pipe, universal_newlines=True)
     if check and r.returncode != 0:
         raise RuntimeError(f"Command failed: {cmd}\n{r.stderr}")
     return r.stdout, r.returncode
@@ -473,9 +475,11 @@ def load_state(state_file, manifest):
 
 
 def save_state(state, state_file):
-    tmp = state_file + ".tmp"
+    tmp = str(state_file) + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, state_file)
 
 
@@ -569,7 +573,38 @@ def screen_name_for(meta, job_id):
     run_id = sanitize_name(str(meta.get("run_id", "norun")), "run_id")
     jid = sanitize_name(job_id, "job id")
     name = f"EQ_{project}_{run_id}_{jid}"
-    return name[:60]
+    if len(name) > 60:
+        return name[:47] + "_" + uuid.uuid5(uuid.NAMESPACE_URL, name).hex[:12]
+    return name
+
+
+def reserve_job(job, meta, cwd, log_dir):
+    """Reserve a launch before screen. State carries the IDs across restarts."""
+    attempt = job.get("attempts", 0) + 1
+    if job.get("reserved_attempt") == attempt and job.get("attempt_uid"):
+        return
+    launch_id = "%s:%s" % (meta.setdefault("run_id", "r" + uuid.uuid4().hex[:12]), job["id"])
+    client = Path(__file__).resolve().parent.parent.parent / "research-orchestrator/templates/research-evidence.py"
+    if client.is_file():
+        spec = importlib.util.spec_from_file_location("lemvo_queue_evidence", str(client))
+        ev = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ev)
+        entry = ev.reserve_launch(cwd, launch_id, attempt)
+        meta["project_uid"] = entry["project_uid"]
+    else:
+        # Standalone SCP installs may contain only queue_manager.py.
+        project = meta.setdefault("project_uid", uuid.uuid4().hex)
+        run_id = uuid.uuid5(uuid.NAMESPACE_URL, "lemvo:%s:%s" % (project, launch_id))
+        entry = dict(project_uid=project, run_uid=run_id.hex,
+                     attempt_uid=uuid.uuid5(run_id, str(attempt)).hex)
+    for key in ("project_uid", "run_uid", "attempt_uid"):
+        job[key] = entry[key]
+    job["launch_id"] = launch_id
+    job["reserved_attempt"] = attempt
+    job["started_ts"] = time.time()
+    job["log_file"] = os.path.abspath(os.path.join(
+        log_dir, "%s.%s.a%d.log" % (sanitize_name(job["id"]), job["attempt_uid"][:12], attempt)))
+    job["exit_file"] = job["log_file"] + ".exit"
 
 
 def launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook, meta=None):
@@ -580,24 +615,16 @@ def launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook, meta=None):
     marker/log from a previous attempt. The inner bash writes the
     command's real exit code to the marker just before exiting.
     """
-    screen_name = screen_name_for(meta or {}, job["id"])
-    if screen_exists(screen_name):
-        # Shouldn't happen; clean up
-        kill_screen(screen_name)
-        time.sleep(2)
-    attempt = job["attempts"] + 1
-    log_file = os.path.join(log_dir, f"{job['id']}.a{attempt}.log")
-    exit_file = log_file + ".exit"
+    meta = meta if meta is not None else {}
+    reserve_job(job, meta, cwd, log_dir)
+    screen_name = screen_name_for(meta, job["id"])
+    log_file, exit_file = job["log_file"], job["exit_file"]
+    if screen_exists(screen_name) or read_exit_marker(exit_file) is not None:
+        # Already handed off: attach to this attempt, never kill and relaunch it.
+        return screen_name, None
     exit_tmp = exit_file + ".tmp"
-    # Remove stale markers from a previous attempt, if any
-    for f in (exit_file, exit_tmp):
-        try:
-            os.remove(f)
-        except OSError:
-            pass
-    # H2: stamp BEFORE the child starts, so completion checks
-    # (mtime >= started_ts) accept outputs from fast (<2s) tasks.
-    job["started_ts"] = time.time()
+    identity_env = " ".join("LEMVO_%s=%s" % (k.upper(), shlex.quote(job[k]))
+                            for k in ("project_uid", "run_uid", "attempt_uid"))
     cmd = job["cmd"]
     # Substitute GPU placeholder if present
     cmd_with_gpu = cmd.replace("${GPU}", str(gpu))
@@ -616,7 +643,8 @@ def launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook, meta=None):
     full = (
         f'{{ ( cd {shlex.quote(cwd)} && {conda_hook} && '
         f'conda activate {conda_env} && '
-        f'( CUDA_VISIBLE_DEVICES={gpu} {cmd_with_gpu} ) ); ec=$?; '
+        f'( unset LEMVO_OBSERVATION_UID; export {identity_env}; '
+        f'CUDA_VISIBLE_DEVICES={gpu} {cmd_with_gpu} ) ); ec=$?; '
         f'echo $ec > {shlex.quote(exit_tmp)}; '
         f'mv -f {shlex.quote(exit_tmp)} {shlex.quote(exit_file)}; '
         f'exit $ec; }} 2>&1 | tee {shlex.quote(log_file)}'
@@ -734,10 +762,14 @@ def step(manifest, state, state_file, log_dir):
             sname = screen_name_for(state["meta"], job["id"])
         except ValueError:
             sname = None
-        if sname and screen_exists(sname):
+        reserved = (job.get("reserved_attempt") == job.get("attempts", 0) + 1
+                    and bool(job.get("attempt_uid")))
+        if (sname and screen_exists(sname)) or (reserved and read_exit_marker(job.get("exit_file")) is not None):
             job["status"] = "running"
             job["screen_name"] = sname
-            if not job.get("attempts"):
+            if reserved:
+                job["attempts"] = job["reserved_attempt"]
+            elif not job.get("attempts"):
                 job["attempts"] = 1
             if not job.get("started"):
                 job["started"] = now()
@@ -787,7 +819,9 @@ def step(manifest, state, state_file, log_dir):
             job["error"] = (job.get("error") or "CUDA OOM") + ", retry attempts exhausted"
             continue
         if job["completed"]:
-            last = datetime.fromisoformat(job["completed"].rstrip("Z"))
+            done = job["completed"].rstrip("Z")
+            last = (datetime.fromisoformat(done) if hasattr(datetime, "fromisoformat") else
+                    datetime.strptime(done, "%Y-%m-%dT%H:%M:%S.%f" if "." in done else "%Y-%m-%dT%H:%M:%S"))
             elapsed = (datetime.utcnow() - last).total_seconds()
             if elapsed >= oom_delay:
                 job["status"] = "pending"  # Requeue
@@ -817,6 +851,9 @@ def step(manifest, state, state_file, log_dir):
         if claimed_gpu is None:
             break
         try:
+            reserve_job(job, state["meta"], cwd, log_dir)
+            job["gpu"] = claimed_gpu
+            save_state(state, state_file)
             screen_name, pid = launch_job(job, claimed_gpu, conda_env, cwd, log_dir, conda_hook, state["meta"])
         except Exception:
             release_gpu_claim(claimed_gpu, state["meta"], job["id"])
@@ -908,6 +945,17 @@ def main():
                     help="Per-job log directory (default: cwd)")
     ap.add_argument("--poll", type=int, default=POLL_INTERVAL_SEC)
     args = ap.parse_args()
+
+    # Hold one owner per state file for the screen submission window. Never
+    # share this lock across unrelated queues, projects or model sessions.
+    if fcntl is not None:
+        owner = open(args.state + ".owner.lock", "a+b")
+        try:
+            fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            owner.close()
+            print("Queue already running for this state file. No duplicate submission.")
+            return
 
     with open(args.manifest) as f:
         manifest = json.load(f)

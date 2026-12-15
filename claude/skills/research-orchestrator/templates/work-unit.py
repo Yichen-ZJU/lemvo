@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -462,6 +463,426 @@ def _has_active_job(raw_jobs):
     return False
 
 
+def _research_view(fixed, locked, active, pending, strategy, previous):
+    """A view in the current model turn. Never a wake, a launch or a branch transition."""
+    facts = (strategy or {}).get('evidence_brief') or {}
+    updated = bool(facts.get('evidence_id') and facts['evidence_id'] != previous.get('evidence_id')
+                   and (facts.get('series') or facts.get('latest_qualitative') or facts.get('unassigned_reports')))
+    delivered = any(r.get('status') in ('succeeded', 'milestone', 'completed')
+                    or r.get('trigger') == 'job-milestone' for r in pending)
+    choice = bool(not fixed and not locked and (delivered or updated))
+    return dict(available=choice, parallel=bool(active and choice),
+                affected_runs=[r['run_id'] for r in pending if r.get('run_id')],
+                review=bool(choice and ((strategy or {}).get('direction_pivot_suggested')
+                                         or (strategy or {}).get('macro_review_armed'))),
+                evidence_id=facts.get('evidence_id'))
+
+
+def _prompt_evidence(brief):
+    view = {k:v for k,v in brief.items() if k not in ('evidence_id', 'unassigned_reports')}
+    # A configured tolerance is not a measurement of sampling uncertainty.
+    if view.get('series'):
+        view['series'] = [{k:v for k,v in group.items()
+                           if k not in ('n', 'breakthroughs', 'noise_band', 'observed_advances')}
+                          for group in view['series']]
+    return view
+
+
+def _receipt_preview(receipts):
+    """Bound each observation separately. No sliced JSON or silent tail loss."""
+    rows = []
+    for i, item in enumerate(receipts):
+        record = {k: v for k, v in item.items() if k != 'event_key'}
+        if len(_ev.canonical(record)) > max(450, 4700 // max(1, len(receipts))):
+            record = {k: str(item[k])[:110] for k in
+                      ('run_id', 'attempt_id', 'status', 'trigger', 'has_retraction', 'milestone_count')
+                      if k in item}
+            record['read_full'] = 'work-unit.json#delivered_receipts[%d]' % i
+        rows.append(record)
+    return _ev.canonical(rows)
+
+
+def _receipt_rows(receipt):
+    """Accept controller envelopes and historical inline lists without mixing arms."""
+    payload = receipt.get('milestones') or receipt.get('result')
+    batch = isinstance(payload, list)
+    unusable = _ev.invalid(receipt) or _ev.pending(receipt) or receipt.get('unverified_exit')
+    rows = []
+    for part in (payload if batch else [payload or {}]):
+        if not isinstance(part, dict):
+            continue
+        if batch:
+            row = dict(part)
+            # Milestone revision tracks delivery, not measurement revision.
+            if receipt.get('milestones'):
+                row.pop('revision', None)
+        else:
+            row = {k: v for k, v in receipt.items() if k not in ('result', 'event_key')}
+            row.update(part)
+            if not row.get('metrics') and receipt.get('metrics'):
+                row['metrics'] = receipt['metrics']
+        if receipt.get('project_uid'):
+            row.setdefault('project_uid', receipt['project_uid'])
+            if row['project_uid'] != receipt['project_uid']:
+                row['invalidated'] = True
+        if unusable and not _ev.invalid(row):
+            row['status'] = 'failed'
+        rows.append(row)
+    return rows
+
+
+def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None):
+    """Resolve the receipt preview, comparison index and prior note against one read-only view."""
+    smod = _load_strategy_module()
+    invalid_ids = {str(r) for k in ('retracted_ids', 'retracted_run_ids')
+                   for r in (_ev.obj(strategy).get(k) or ()) if r}
+    if ledger_rows is None:
+        if not receipts and isinstance(strategy, dict) and 'retracted_ids' in strategy:
+            return dict(rows=[], ledger=[], receipts=[], invalid_ids=invalid_ids)
+        try:
+            ledger_rows = smod.load_experiments(Path(root)) if smod else []
+        except (OSError, ValueError, TypeError):
+            ledger_rows = []
+    uid = _ev.project_uid(root) if root else ''
+    batches = [_receipt_rows(r) for r in receipts]
+    delivered = [r for batch in batches for r in batch]
+    # Use the strategy's own lifecycle/withdrawal semantics including retracts=[...].
+    records = list(ledger_rows or ()) + delivered
+    if uid:
+        records = [r if r.get('project_uid') else dict(r, project_uid=uid)
+                   for r in records if not r.get('project_uid') or r['project_uid'] == uid]
+    if smod and delivered:
+        records = smod._consolidate_records(records)
+    index = _ev.index_records(records)
+    for row in records:
+        if _ev.invalid(row):
+            invalid_ids.update(_ev.run_ids(row))
+    rows, previews, replaced = {}, [], set()
+    for receipt, batch in zip(receipts, batches):
+        stale = False
+        for original in batch:
+            if uid and original.get('project_uid') not in (None, '', uid):
+                stale = True
+                continue
+            current, mirrors = _ev.current_observation(index, original)
+            if current is None or _ev.invalid(original) or _ev.pending(original):
+                stale = True
+                invalid_ids.update(_ev.run_ids(original))
+                continue
+            if _ev.field(original, 'observation_uid') and current.get('revision', 0) != original.get('revision', 0):
+                stale = True
+                invalid_ids.update(_ev.run_ids(original))
+            replaced.update(id(r) for r in mirrors)
+            rows[_ev.digest(current)] = current
+        if stale:
+            # Retain receipt identity and error state. Full records remain on disk for diagnosis.
+            receipt = {k: receipt[k] for k in ('run_id', 'attempt_uid', 'trigger', 'status',
+                       'exit_code', 'done_file', 'result_file', 'has_retraction') if k in receipt}
+            receipt['measurement_notice'] = 'Original values invalid, superseded or unresolved. See current ledger.'
+        previews.append(receipt)
+    # The initial consolidation may have counted both an envelope and its ledger
+    # mirror. Rebuild references on the folded index, never retain that transient tie.
+    effective = [{k: v for k, v in row.items() if k not in ('_ambiguous_reference', '_reference_error')}
+                 for row in rows.values()]
+    return dict(rows=effective, ledger=[r for r in records if id(r) not in replaced] + effective,
+                receipts=previews, invalid_ids=invalid_ids)
+
+
+def _comparable_receipt_summary(receipts, ledger_rows=None, delivery=None):
+    """Order-invariant, column-consistent display of delivered comparable observations.
+
+    Never picks an arbitrary first row as baseline or selects metrics alphabetically.
+    Only computes paired differences when a record declares an explicit, unambiguous
+    compatible reference resolvable via research-evidence.py.
+    """
+    if delivery is None:
+        delivery = _delivery_evidence(None, [r for r in receipts or () if isinstance(r, dict)],
+                                      ledger_rows=ledger_rows or [])
+    valid = delivery['rows']
+    if not valid:
+        return [], []
+    index = _ev.index_records(delivery['ledger'])
+    groups = {}
+    for row in valid:
+        view = _ev.evaluation_view(row)
+        contract = str(_ev.field(view, 'eval_contract') or '')
+        split = str(_ev.field(view, 'split') or '')
+        metric_name = str(_ev.field(view, 'metric_name') or '')
+        if not (contract and split and metric_name):
+            continue
+        # Missing conditions form their own scope. They cannot bridge two different sample sizes.
+        scope_key = (contract, split, metric_name, _ev.canonical(
+            [_ev.field(view, *axis) for axis in _ev.COMPARISON_AXES]))
+        groups.setdefault(scope_key, []).append((row, view))
+
+    lines = []
+    structured = []
+    for scope_key in sorted(groups.keys()):
+        contract, split, metric_name, _ = scope_key
+        sg = groups[scope_key]
+        # Consistent ordered metric columns: primary metric ALWAYS first, then sorted secondary metrics
+        extra_keys = set()
+        for row, _ in sg:
+            for k, v in _ev.obj(_ev.field(row, 'metrics')).items():
+                if k != metric_name and _ev.finite(v) is not None:
+                    extra_keys.add(str(k))
+        cols = [metric_name] + sorted(extra_keys)[:5]
+
+        # Deterministic row ordering: explicit reference targets first, then lexical ID
+        explicit_targets = set()
+        for row, _ in sg:
+            rid = _ev.reference_id(row)
+            if rid:
+                ref_row, err = _ev.resolve_record(index, rid, row)
+                if not err and ref_row is not None:
+                    explicit_targets.add(str(ref_row.get('exp_id') or ref_row.get('run_id') or ''))
+
+        def _row_label(r):
+            return str(r.get('exp_id') or r.get('run_id') or r.get('arm_id') or r.get('name') or 'obs')[:80]
+
+        def _row_metrics(r):
+            m = _ev.obj(_ev.field(r, 'metrics'))
+            vals = {}
+            for c in cols:
+                v = _ev.primary_value(r) if c == metric_name else _ev.finite(m.get(c))
+                if v is None and c in m:
+                    v = _ev.finite(m.get(c))
+                vals[c] = v
+            return vals
+
+        ordered = sorted(sg, key=lambda pair: (0 if _row_label(pair[0]) in explicit_targets else 1,
+                                                _row_label(pair[0]), _ev.canonical(pair[0])))
+        # Shared condition tags (uniform across subgroup)
+        conds = []
+        for label, keys in (('n', _ev.AXES[1]), ('seed', ('seed', 'eval_seed'))):
+            vals = []
+            for _, vw in ordered:
+                val = _ev.field(vw, *keys)
+                if val is not None:
+                    vals.append(str(val))
+            if vals and len(set(vals)) == 1 and len(vals) == len(ordered):
+                conds.append('%s=%s' % (label, vals[0]))
+        header_parts = [contract, split] + conds
+        header = ' | '.join(header_parts)
+
+        row_strs = []
+        row_docs = []
+        explicit_diffs = []
+        for row, _ in ordered:
+            lbl = _row_label(row)
+            vals = _row_metrics(row)
+            val_str = ', '.join(
+                '%s=%.5g' % (c, vals[c]) if vals.get(c) is not None else '%s=?' % c
+                for c in cols
+            )
+            row_strs.append('%s (%s)' % (lbl, val_str))
+            row_docs.append({'id': lbl, 'metrics': vals})
+            ref_id = _ev.reference_id(row)
+            if ref_id:
+                ref_row, err = _ev.resolve_record(index, ref_id, row)
+                if err == 'ambiguous_reference':
+                    explicit_diffs.append('%s vs %s: ambiguous_reference' % (lbl, ref_id))
+                elif (not err and ref_row is not None and _ev.reference_matches(row, ref_row)
+                      and all(_ev.field(ref_row, key) is not None for key in ('eval_contract', 'split', 'metric_name'))):
+                    ref_vals = _row_metrics(ref_row)
+                    ref_lbl = _row_label(ref_row)
+                    deltas = []
+                    for c in cols:
+                        if vals.get(c) is not None and ref_vals.get(c) is not None:
+                            deltas.append('%s %+.5g' % (c, vals[c] - ref_vals[c]))
+                    if deltas:
+                        explicit_diffs.append('%s minus %s: %s' % (lbl, ref_lbl, ', '.join(deltas)))
+
+        line = '[%s] cols=(%s): %s' % (header[:120], ', '.join(cols), ' ; '.join(row_strs))
+        if explicit_diffs:
+            line += ' | explicit comparisons: ' + ' ; '.join(explicit_diffs)
+        lines.append(line)
+        structured.append({
+            'scope': [contract, split, metric_name],
+            'conditions': conds,
+            'columns': cols,
+            'rows': row_docs,
+            'explicit_comparisons': explicit_diffs,
+        })
+        if len(lines) >= 4:
+            return lines, structured
+    return lines, structured
+
+
+def _current_handoff(last, invalid_ids):
+    """Keep implementation pointers, but never repeat a withdrawn conclusion as evidence."""
+    if not invalid_ids or not isinstance(last, dict):
+        return last
+    refs = _ev.run_ids(last)
+    for key in ('experiment_ids', 'run_ids', 'observation_uids', 'source_observation_ids'):
+        values = last.get(key)
+        refs.update(str(v) for v in (values if isinstance(values, list) else [values]) if v)
+    prior_text = ' '.join(str(last.get(k) or '') for k in ('summary', 'metrics', 'evidence_scope', 'limitations'))
+    # Prefer explicit lineage. A single-letter experiment ID must not match
+    # ordinary prose such as "A new method" or "I measured throughput".
+    def mentioned(rid):
+        if not rid or rid not in prior_text:
+            return False
+        if len(rid) == 1:
+            return bool(re.search(r'(?i)\b(?:exp(?:eriment)?|run|arm|id)\s*[=:# ]\s*'
+                                  + re.escape(rid) + r'\b', prior_text))
+        return re.search(r'(?<![A-Za-z0-9_-])' + re.escape(rid) + r'(?![A-Za-z0-9_-])', prior_text)
+
+    if refs & invalid_ids or (not refs and any(mentioned(rid) for rid in invalid_ids)):
+        return {k: v for k, v in last.items() if k not in ('summary', 'metrics', 'evidence_scope', 'limitations')}
+    return last
+
+
+def _prior_carryover_note(root, last, commitment, strategy, delivery=None):
+    """Carry one compact prior conclusion + source/code pointers when reliable and non-retracted."""
+    if delivery is None:
+        delivery = _delivery_evidence(root, [], strategy)
+    last = _current_handoff(last, delivery['invalid_ids'])
+
+    summary = ''
+    source = ''
+    code_refs = []
+    if isinstance(last, dict):
+        raw_sum = str(last.get('summary') or '').strip()
+        if raw_sum and not raw_sum.startswith(('Runtime completed; inspect referenced artifacts', 'Execution did not complete;')):
+            summary = ' '.join(raw_sum.split())[:260]
+            tid = str(last.get('turn_id') or '').strip()
+            source = ('turns/%s/work-result.json' % tid) if tid else '.lemvo-last-work-result.json'
+        for ref in (last.get('artifact_refs') or ()):
+            sref = str(ref or '').strip()
+            if sref and not _is_runtime_internal_artifact(sref) and sref not in code_refs:
+                code_refs.append(sref)
+                if len(code_refs) >= 4:
+                    break
+    if not summary and isinstance(commitment, dict):
+        sci = str(commitment.get('last_scientific_evidence') or '').strip()
+        if sci and sci != '(none yet)' and _current_handoff({'summary': sci}, delivery['invalid_ids']):
+            summary = ' '.join(sci.split())[:260]
+            source = '.lemvo-commitment-state.json'
+    if not summary and not code_refs:
+        return None
+    out = {'summary': summary, 'source': source, 'code_refs': code_refs}
+    parts_n = []
+    if summary:
+        parts_n.append(summary)
+    if source:
+        parts_n.append('(source: %s)' % source)
+    if code_refs:
+        parts_n.append('[artifacts: %s]' % ', '.join(code_refs))
+    out['text'] = ' '.join(parts_n)
+    return out
+
+
+def readonly_task_summary(root='.', fields=None, last=None, raw_jobs=None, pending_receipts=None,
+                          strategy=None, commitment=None, user_guidance=None, mode=None):
+    """Pure read-only task/evidence summary shared by shell prepare() and native-event-owner.py.
+
+    Never writes files, mutates state, invokes external CLIs, or triggers prepare() side effects.
+    """
+    rpath = Path(root).resolve()
+    if fields is None:
+        fields = {}
+        ys = rpath / 'research-state.yaml'
+        if ys.is_file():
+            try:
+                old_cwd = os.getcwd()
+                os.chdir(str(rpath))
+                try:
+                    fields = state_fields()
+                finally:
+                    os.chdir(old_cwd)
+            except OSError:
+                fields = {}
+    if last is None:
+        last = load(rpath / LAST_RESULT.name, {})
+        last = last if isinstance(last, dict) else {}
+    if commitment is None:
+        commitment = load(rpath / COMMITMENT_STATE.name, None)
+        commitment = commitment if isinstance(commitment, dict) else None
+    if mode is None:
+        mode = text(rpath / '.lemvo-mode').strip() or 'unspecified'
+    if raw_jobs is None:
+        raw_jobs = []
+        jp = rpath / '.lemvo-jobs.json'
+        if jp.is_file():
+            data = load(jp, [])
+            raw_jobs = data.get('jobs', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    effective_goal = _full_project_goal(fields, root=rpath)
+    proj_goal = _goal_excerpt(effective_goal)
+    phase = str(first(fields, ['research_plan.stage', 'campaign.phase', 'project.phase', 'project.stage',
+                               'current_phase', 'phase', 'stage'], '') or '')
+    branch = str(first(fields, ['research_plan.method_branch', 'research_plan.branch',
+                                'project.method_branch', 'method_branch'], '') or '')
+    fixed_protocol = phase.lower() in ('confirmation', 'replication', 'reproduction')
+    pending_receipts = list(pending_receipts or ())
+    terminal_ids = {ident for r in pending_receipts if r.get('trigger') == 'job-terminal'
+                    for ident in _links(r, ('run_id', 'job_id', 'run_uid'))}
+    running_siblings = []
+    for j in raw_jobs or ():
+        if not isinstance(j, dict):
+            continue
+        st = str(j.get('status') or '').strip().lower()
+        if (st in ('running', 'active', 'in_progress')
+                and not _links(j, ('run_id', 'job_id', 'run_uid')) & terminal_ids):
+            rid = str(j.get('run_id') or j.get('job_id') or j.get('name') or '').strip()
+            if rid and rid not in running_siblings:
+                running_siblings.append(rid)
+    delivery = _delivery_evidence(rpath, pending_receipts or (), strategy)
+    comp_lines, comp_struct = _comparable_receipt_summary(pending_receipts, delivery=delivery)
+    prior = _prior_carryover_note(rpath, last, commitment, strategy, delivery=delivery)
+    text_lines = []
+    if proj_goal:
+        text_lines.append('Current goal: ' + proj_goal)
+    if fixed_protocol:
+        text_lines.append('Fixed protocol stage (%s): follow agreed protocol and constraints.' % phase)
+    next_step = _ev.obj(last.get('next_task'))
+    if pending_receipts:
+        outstanding = _outstanding_comparisons(next_step, pending_receipts, raw_jobs, running_siblings)
+        if outstanding:
+            text_lines.append('Pending arms or prerequisites: ' + _ev.canonical(outstanding))
+        if (not user_guidance and not fixed_protocol and mode == 'unattended'
+                and last.get('status') != 'waiting' and next_step.get('objective')
+                and str(next_step.get('kind') or '').lower() in _IMPLEMENTATION_KINDS
+                and _independent_delivery(next_step, pending_receipts)
+                and not _versions_changed(last, _plan_and_guidance_versions(
+                    fields, commitment, root=rpath, effective_goal=effective_goal), 'next_task_')):
+            text_lines.append('Continue the independent implementation: ' + str(next_step['objective'])[:500])
+    if comp_lines:
+        text_lines.append('Delivered comparable observations:\n- ' + '\n- '.join(comp_lines))
+    if prior and prior.get('text'):
+        text_lines.append('Prior carryover: ' + prior['text'])
+    if running_siblings:
+        text_lines.append('Running sibling jobs (keep undisturbed): ' + ', '.join(running_siblings[:6]))
+    return {
+        'project_objective': proj_goal,
+        'mode': mode,
+        'phase': phase,
+        'branch': branch,
+        'fixed_protocol': fixed_protocol,
+        'comparable_lines': comp_lines,
+        'comparable_groups': comp_struct,
+        'prior_note': prior,
+        'running_siblings': running_siblings[:8],
+        'summary_text': '\n'.join(text_lines),
+    }
+
+
+def _source_without_receipt_copy(td, source, receipts):
+    # Remove only an exact controller-produced suffix. Neither user input nor
+    # the runtime preamble is identified by patterns in their content.
+    raw = text(source)
+    if not receipts or not (td / 'job-batch.list').is_file():
+        return raw
+    original = text(td / 'input.md')
+    steer = text(td / 'steer-message.md')
+    if (not original or not raw.endswith(original) or not original.endswith(steer)
+            or (os.environ.get('LEMVO_MESSAGE_KIND') == 'user' and not steer)):
+        return raw
+    if (td / 'receipt-input.md').is_file() and original == text(td / 'receipt-input.md') + steer:
+        return raw[:-len(original)] + steer
+    return raw
+
+
 def research_handoff(brief, receipts):
     updated = any(r.get('trigger') in ('job-terminal', 'job-milestone') for r in receipts)
     lead = ('Read changed results for the affected branch before committing to downstream work. '
@@ -484,6 +905,8 @@ def pending_receipts_context(max_items=20, batch=None):
     out = []
     keys = (
         'job_id', 'attempt_id', 'name', 'run_id', 'trigger', 'status', 'exit_code', 'event_key',
+        'project_uid', 'run_uid', 'attempt_uid', 'arm_id', 'comparison_group', 'depends_on',
+        'branch', 'branch_id', 'method_branch', 'family_id', 'dag_independent',
         'done_file', 'result_file', 'metrics', 'result',
         'milestones', 'milestone_count', 'has_retraction', 'unstarted_remaining',
         'advisory_kind', 'job_telemetry', 'alternatives',
@@ -494,7 +917,7 @@ def pending_receipts_context(max_items=20, batch=None):
         paths = [p for p in paths if p.name in names]
     for p in paths:
         obj = load(p)
-        if not isinstance(obj, dict) or obj.get('consumed', True):
+        if not isinstance(obj, dict) or obj.get('consumed', False):
             continue
         item = {k: obj.get(k) for k in keys if obj.get(k) is not None}
         out.append(item)
@@ -523,14 +946,14 @@ def skill_paths(kind):
     return []
 
 
-def bounded_handoff(last):
+def bounded_handoff(last, compact=False):
     selection = {k: last[k] for k in ('turn_id', 'status', 'summary', 'artifact_refs', 'metrics',
                  'limitations', 'next_task', 'source', 'evidence_scope', 'source_at_settlement', 'invalid_observation') if k in last}
     raw = json.dumps(selection, ensure_ascii=False)
-    if len(raw) <= 10000:
+    if len(raw) <= (2600 if compact else 10000):
         return raw
     small = {k: selection[k] for k in ('turn_id', 'status', 'next_task', 'source', 'source_at_settlement', 'invalid_observation') if k in selection}
-    small['summary_excerpt'], _ = excerpt(str(selection.get('summary', '')), 3000)
+    small['summary_excerpt'], _ = excerpt(str(selection.get('summary', '')), 1200 if compact else 3000)
     small['evidence_scope_excerpt'], _ = excerpt(str(selection.get('evidence_scope', '')), 1000)
     small['artifact_refs'] = selection.get('artifact_refs', [])[:20]
     small['projection_notice'] = 'Large handoff projected; full scoped metrics and limitations remain in .lemvo-last-work-result.json and its turn work-result.json. Read relevant originals before interpreting them.'
@@ -700,7 +1123,7 @@ def _planned_next_task(fields, last):
     return None, None, None
 
 
-def next_task(fields, source, last):
+def next_task(fields, source, last, project_goal=None):
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         original = os.environ.get('LEMVO_CURRENT_MESSAGE_PATH')
         raw = text(original).strip() if original else ''
@@ -725,10 +1148,11 @@ def next_task(fields, source, last):
                 'new-runtime-event-after-wait', 'analysis')
     if planned_obj:
         return planned_obj, planned_src, planned_kind
-    objective = first(fields, ['project.objective', 'project.question', 'objective', 'question'])
+    objective = _read_project_goal(fields) if project_goal is None else project_goal
     if objective:
         return str(objective), 'research-state.yaml project objective', None
-    for name in ('prompt.txt', 'CHARTER.md', 'STATE.md'):
+    # Do not resurrect a rejected charter section via its document title.
+    for name in ('prompt.txt', 'STATE.md'):
         if Path(name).is_file():
             raw = text(name).strip()
             if raw:
@@ -736,6 +1160,71 @@ def next_task(fields, source, last):
                              if line.strip('# \t')), '')
                 return head[:1000], name + ' (read source to resolve task)', 'bootstrap'
     return 'Resolve the concrete research task from the preserved input below, then perform its next useful work.', 'input', 'bootstrap'
+
+
+_IMPLEMENTATION_KINDS = ('implement', 'implementation', 'code', 'coding', 'debug', 'repair', 'fix')
+
+
+def _links(row, keys):
+    """Explicit identifiers only. A job's display name says nothing about dependency."""
+    ids = set()
+    for key in keys:
+        value = row.get(key)
+        for item in (value if isinstance(value, list) else [value]):
+            if type(item) in (str, int) and str(item).strip():
+                ids.add(str(item).strip())
+    return ids
+
+
+def _independent_delivery(task, receipts):
+    """Mixed batches stay open for replanning as soon as one result may affect this task."""
+    run_keys = ('run_id', 'run_uid', 'job_id', 'arm_id')
+    branch_keys = ('branch', 'method_branch', 'branch_id')
+    for receipt in receipts:
+        if receipt.get('trigger') not in ('job-terminal', 'job-milestone'):
+            return False
+        if _links(task, ('depends_on',) + run_keys) & _links(receipt, run_keys):
+            return False
+        distinct = task.get('dag_independent') is True
+        for axis in (branch_keys, ('comparison_group',)):
+            left, right = _links(task, axis), _links(receipt, axis)
+            if left and right:
+                if left & right:
+                    return False
+                distinct = True
+        if not distinct:
+            return False
+    return bool(receipts)
+
+
+def _versions_changed(snapshot, current, prefix=''):
+    return any(snapshot.get(prefix + key) and current.get(key)
+               and snapshot[prefix + key] != current[key]
+               for key in ('plan_version', 'guidance_version'))
+
+
+def _outstanding_comparisons(task, receipts, jobs, active_ids):
+    deps = set()
+    for row in [task] + list(receipts):
+        deps.update(_links(row, ('depends_on',)))
+    groups = {g for r in receipts for g in _links(r, ('comparison_group',))}
+    finished = {ident for r in receipts if r.get('trigger') == 'job-terminal'
+                for ident in _links(r, ('run_id', 'run_uid', 'job_id'))}
+    pending = set()
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        rid = _job_run_id(job)
+        keys = _links(job, ('run_id', 'job_id', 'run_uid'))
+        if not rid or keys & finished:
+            continue
+        if rid not in active_ids and str(job.get('status') or '').lower() not in (
+                'running', 'active', 'in_progress', 'pending', 'queued', 'unstarted'):
+            continue
+        if (groups & _links(job, ('comparison_group',))
+                or deps & (keys | _links(job, ('arm_id',)))):
+            pending.add(rid)
+    return sorted(pending)
 
 
 def _dag_handoff_override(last, raw_jobs, pending_receipts):
@@ -749,7 +1238,7 @@ def _dag_handoff_override(last, raw_jobs, pending_receipts):
     if any(str(j.get('status') or '').strip().lower() in ('pending', 'queued', 'unstarted') for j in raw_jobs):
         return True
     if any(
-        str(r.get('status') or '').strip().lower() in ('failed', 'timeout', 'ended', 'milestone', 'advisory')
+        str(r.get('status') or '').strip().lower() in ('succeeded', 'completed', 'failed', 'timeout', 'ended', 'milestone', 'advisory')
         or str(r.get('trigger') or '').strip().lower() in ('job-milestone', 'runtime-advisory')
         or bool(r.get('unstarted_remaining'))
         for r in pending_receipts
@@ -798,7 +1287,7 @@ def _decision_evidence_summary(strategy):
                 ','.join((pg.get('families') or [])[:4]),
                 pg.get('quality_or_zero_switch_failures', 0),
             ))
-        lines.append('- STAGNANT/DORMANT_SHARED_PREDICTIONS (cross-name rollup): ' + ' | '.join(r_strs))
+        lines.append('- Grouped history (counts across conditions do not establish failure): ' + ' | '.join(r_strs))
     eng_smokes = int(strategy.get('engineering_smoke_runs') or 0)
     pend_eval = int(strategy.get('pending_eval_runs') or 0)
     if eng_smokes or pend_eval:
@@ -1052,7 +1541,7 @@ def _run_hard_pivot_tournament(td, engine, fields, strategy, cards, smod, run_pi
     blueprint = load(ACTIVE_BLUEPRINT, None)
     clean_packet = {
         'turn_id': td.name,
-        'project_objective': first(fields, ['project.objective', 'project.question', 'objective', 'question']),
+        'project_objective': _read_project_goal(fields),
         'charter_excerpt': charter_excerpt,
         'empirical_cards': cards[:24] if isinstance(cards, list) else [],
         'active_blueprint': blueprint if isinstance(blueprint, dict) else None,
@@ -1373,7 +1862,8 @@ def _literature_preview(packet, source_file, limit):
     return render({'full_records': source_file, 'excerpts_only': True})
 
 
-def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), explicit_public_queries=None):
+def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), explicit_public_queries=None,
+                                  local_only=False):
     """Retrieve local literature notes, local peer catalog hits + InsightPro mechanism/paper cards."""
     out = {'local_notes': [], 'queries': [], 'external_queries': [], 'local_queries': [],
            'entries': [], 'paper_cards': [], 'peer_hits': [], 'peer_catalog_status': 'disabled', 'errors': []}
@@ -1411,7 +1901,7 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), expli
             out['peer_catalog_status'] = 'error'
             out['errors'].append('peer_catalog: %s' % exc)
 
-    if os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
+    if local_only or os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1':
         out['disabled'] = True
         return out
     ip_mod = _load_insightpro_module()
@@ -1623,17 +2113,24 @@ def _collect_job_run_states(raw_jobs):
     hist_path = Path('.lemvo-jobs-history.jsonl')
     if hist_path.is_file():
         try:
+            historical = []
             for line in hist_path.read_text(encoding='utf-8', errors='replace').splitlines()[-80:]:
                 s = line.strip()
                 if not s or not s.startswith('{'):
                     continue
-                item = json.loads(s)
+                try:
+                    historical.append(json.loads(s))
+                except ValueError:
+                    continue
+            module = jmod or _load_job_events_module()
+            for item in reversed(module.current_history(historical) if module else historical):
                 if not isinstance(item, dict):
                     continue
                 rid = str(item.get('run_id') or item.get('job_id') or item.get('name') or '').strip()
                 st = str(item.get('status') or '').strip().lower()
-                if rid and rid not in status_by_run:
-                    status_by_run[rid] = st
+                if not rid or rid in status_by_run:
+                    continue
+                status_by_run[rid] = st
                 if rid and st in ('succeeded', 'success', 'ok', 'complete', 'completed') and rid not in active_ids:
                     succeeded_ids.add(rid)
                 elif rid and st in ('failed', 'error', 'oom', 'crashed', 'timed_out', 'ended', 'stale', 'cancelled') and rid not in active_ids:
@@ -1743,11 +2240,10 @@ def _active_job_blocks_ideation(raw_jobs, objective, branch, last):
     if not running_rows:
         return False
 
-    cur_tokens = set()
-    for s in (branch, (last.get('family_id') if isinstance(last, dict) else ''), objective):
-        for tok in re.findall(r'[a-z0-9]{3,}', str(s or '').lower()):
-            if tok not in ('the', 'and', 'for', 'with', 'run', 'next', 'task', 'research', 'experiment', 'tweak', 'alpha'):
-                cur_tokens.add(tok)
+    # This check governs the optional *exclusive* workflow only. Never
+    # infer dependencies or independence from words in a display name.
+    explicit = {str(x).strip().casefold() for x in
+                (branch, _ev.obj(last).get('family_id'), _ev.obj(last).get('method_branch')) if x}
 
     for j in running_rows:
         jid = str(j.get('run_id') or j.get('job_id') or '').strip()
@@ -1760,12 +2256,9 @@ def _active_job_blocks_ideation(raw_jobs, objective, branch, last):
                     jb = str(rj.get('branch') or rj.get('method_branch') or rj.get('family_id') or '').strip().lower()
                     is_explicit_parallel = bool(rj.get('parallel_branch'))
                     break
-        if not jb and not is_explicit_parallel:
+        if jb and jb.casefold() in explicit:
             return True
-        if not cur_tokens:
-            return True
-        j_tokens = set(re.findall(r'[a-z0-9]{3,}', (jb + ' ' + str(j.get('name') or '') + ' ' + jid).lower()))
-        if cur_tokens & j_tokens:
+        if not is_explicit_parallel:
             return True
     return False
 
@@ -2100,7 +2593,7 @@ def _run_pi_arbiter_if_needed(td, engine, objective, branch, branch_kind, fields
         'proposal_digest': proposal_digest,
         'context_digest': context_digest,
         'trigger_reasons': trigger_reasons,
-        'project_objective': first(fields, ['project.objective', 'project.question', 'objective', 'question']),
+        'project_objective': _read_project_goal(fields),
         'charter_excerpt': charter_excerpt,
         'proposed_next_task': {'kind': branch_kind, 'objective': objective, 'matched_prediction': matched_obj_pid},
         'marginal_value': mv_ctx,
@@ -2195,18 +2688,140 @@ def _blocker_fp_text(smod, txt):
     return hashlib.sha256(s.encode('utf-8')).hexdigest()[:16] if s else ''
 
 
-def _read_project_goal(fields):
-    goal = first(fields, ['research_plan.goal_ref', 'project.objective', 'project.question', 'objective', 'question'], '')
-    if goal and str(goal).strip():
-        return str(goal).strip()[:220]
+def _goal_section(body, anchor=''):
+    """Read the goal prose, excluding front matter, comments and neighboring sections."""
+    body = re.sub(r'\A---[ \t]*\n.*?\n---[ \t]*(?:\n|$)', '', body.lstrip('\ufeff').strip(), count=1, flags=re.S)
+    body = re.sub(r'<!--.*?(?:-->|\Z)', '', body, flags=re.S)
+    lines = body.splitlines()
+    headings = []
+    for pos, line in enumerate(lines):
+        heading = re.match(r'^\s{0,3}(#{1,6})\s+(.+?)\s*$', line)
+        if heading:
+            title = re.sub(r'\s+#+$', '', heading.group(2)).casefold()
+            headings.append((pos, len(heading.group(1)), title))
+    if anchor:
+        def slug(title):
+            return re.sub(r'[\W_]+', '-', title, flags=re.UNICODE).strip('-')
+
+        anchor = anchor.casefold()
+        matches = [h for h in headings if h[2] == anchor]
+        if not matches and slug(anchor):
+            matches = [h for h in headings if slug(h[2]) == slug(anchor)]
+        if len(matches) != 1:
+            return ''
+        start, depth, _ = matches[0]
+        end = next((i for i, level, _ in headings if i > start and level <= depth), len(lines))
+    else:
+        # A charter often has an empty document title followed by a goal section.
+        # Do not allow edits to later notes to invalidate an unchanged goal.
+        boundaries = [-1] + [i for i, _, _ in headings] + [len(lines)]
+        for start, end in zip(boundaries, boundaries[1:]):
+            if any(line.strip() for line in lines[start + 1:end]):
+                break
+    return ' '.join(line.strip() for line in lines[start + 1:end] if line.strip())
+
+
+def _resolve_goal_ref(ref_val, root=None):
+    """Resolve a local goal_ref file/section inside workspace root; return '' if unresolvable."""
+    raw = str(ref_val or '').strip()
+    if not raw or len(raw) > 240 or '\0' in raw or '\n' in raw:
+        return ''
+    rpath = Path(root or '.').resolve()
+    file_part, separator, anchor = raw.partition('#')
+    file_part = file_part.strip()
+    anchor = anchor.strip()
+    if not file_part or (separator and not anchor):
+        return ''
+    candidates = [file_part]
+    if not Path(file_part).suffix:
+        candidates.extend([file_part + '.md', file_part + '.txt'])
+    target = None
+    for cand in candidates:
+        try:
+            path = rpath / cand
+            if path.is_symlink():
+                continue
+            p = path.resolve()
+            p.relative_to(rpath)
+            if p.is_file() and p.stat().st_size <= 65536:
+                target = p
+                break
+        except (OSError, ValueError, RuntimeError):
+            continue
+    if target is None:
+        return ''
+    return _goal_section(text(target), anchor)
+
+
+def _full_project_goal(fields, root=None):
+    """Return the effective goal before clipping for compact displays."""
+    goal_ref = _first_meaningful(fields, ['research_plan.goal_ref'])
+    if goal_ref:
+        resolved = _resolve_goal_ref(goal_ref, root=root)
+        if resolved:
+            return resolved
+    direct = _first_meaningful(fields, ['project.objective', 'project.question', 'objective', 'question'])
+    if direct:
+        return direct
     for name in ('CHARTER.md', 'TASK.md'):
-        raw = text(name, '').strip()
-        if raw:
-            for ln in raw.splitlines():
-                cl = ln.strip().lstrip('#').strip()
-                if cl and len(cl) >= 6:
-                    return cl[:220]
+        # A failed section reference must not silently select the first section of that file.
+        if goal_ref and '#' in goal_ref and Path(goal_ref.partition('#')[0]).stem.casefold() == Path(name).stem.casefold():
+            continue
+        resolved = _resolve_goal_ref(name, root=root)
+        if resolved:
+            return resolved
     return ''
+
+
+def _goal_excerpt(goal):
+    return goal if len(goal) <= 220 else goal[:144] + ' … ' + goal[-73:]
+
+
+def _read_project_goal(fields, root=None):
+    return _goal_excerpt(_full_project_goal(fields, root))
+
+
+def _guidance_version(td, root):
+    override = str(os.environ.get('LEMVO_GUIDANCE_VERSION') or '').strip()
+    if override:
+        return override
+    # runtime-contract activates the batch before prepare, then freezes it for replay.
+    # The registry revision persists after successful delivery removes queue files.
+    frozen = load(Path(td) / 'instructions.json', {}) if td is not None else {}
+    if isinstance(frozen, dict) and frozen.get('revision'):
+        return 'rev:' + str(frozen['revision'])
+    registry = load(root / '.lemvo-instructions.json', {})
+    if isinstance(registry, dict) and registry.get('revision'):
+        return 'rev:' + str(registry['revision'])
+    # Direct CLI and legacy callers may only supply a steer snapshot. Hash the
+    # whole ordered batch, including hyphenated message IDs and message bodies.
+    candidates = [os.environ.get('LEMVO_CURRENT_MESSAGE_PATH')]
+    if td is not None:
+        candidates.append(Path(td) / 'steer-message.md')
+    for path in candidates:
+        raw = text(path).strip() if path else ''
+        if raw:
+            return 'sha:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+    legacy = load(root / '.lemvo-guidance-state.json', {})
+    if isinstance(legacy, dict):
+        return str(legacy.get('active_instruction_id') or legacy.get('last_message_id') or legacy.get('version') or '').strip()
+    return ''
+
+
+def _plan_and_guidance_versions(fields, commitment, td=None, root=None, effective_goal=None):
+    """Compute lightweight plan and user-guidance versions to judge whether an old suggestion still applies."""
+    rpath = Path(root or '.')
+    plan_rev = first(fields, ['research_plan.version', 'research_plan.revision', 'research_plan.plan_version', 'project.plan_version'], '')
+    proj_goal = _full_project_goal(fields, root=rpath) if effective_goal is None else effective_goal
+    stage = str(first(fields, ['research_plan.stage', 'campaign.phase', 'project.phase', 'project.stage', 'phase', 'stage'], '') or '')
+    branch = str(first(fields, ['research_plan.method_branch', 'research_plan.branch', 'project.method_branch', 'method_branch'], '') or '')
+    plan_sig = hashlib.sha256(json.dumps(
+        {'rev': str(plan_rev or ''), 'goal': proj_goal, 'stage': stage, 'branch': branch},
+        sort_keys=True, ensure_ascii=False,
+    ).encode('utf-8')).hexdigest()[:12]
+    plan_version = ('%s:%s' % (str(plan_rev).strip(), plan_sig)) if str(plan_rev or '').strip() else plan_sig
+
+    return {'plan_version': plan_version, 'guidance_version': _guidance_version(td, rpath)}
 
 
 def _is_runtime_internal_artifact(path_str):
@@ -2588,6 +3203,7 @@ def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, t
     pos_toks = ('breakthrough', 'positive', 'improv', 'better', 'outperform')
     subj_arm, comp_arm = _parse_comparison_arms(target_texts)
     is_comp_q = _is_comparative_question(target_texts)
+    references = _ev.index_records(all_exps or ())
     for rec in (attr_rows or ()):
         if not isinstance(rec, dict):
             continue
@@ -2605,12 +3221,11 @@ def _adjudicate_attributed_outcome(attr_rows, sum_txt='', target_anchors=None, t
         ref_id = _ev.reference_id(rec)
         # An explicit reference wins over a stale copied comparison or delta.
         if ref_id:
-            pairs = [o for o in all_exps or () if _row_is_valid_completed(o)
-                     and ref_id in _ev.run_ids(o) and _ev.reference_matches(rec, o)]
-            if len(pairs) != 1:
+            other, _ = _ev.resolve_record(references, ref_id, rec)
+            if not other or not _row_is_valid_completed(other) or not _ev.reference_matches(rec, other):
                 row_verdicts.append('awaiting_comparator' if is_comp_q else 'observed')
                 continue
-            b_val = _ev.primary_value(pairs[0])
+            b_val = _ev.primary_value(other)
         d_val = _to_float_or_none(rec.get('delta'))
         if m_val is not None and b_val is not None:
             d_val = (b_val - m_val) if r_dir == 'minimize' else (m_val - b_val)
@@ -2789,27 +3404,8 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
     if not src.is_dir():
         raise ValueError('Source workspace does not exist: %s' % src)
 
-    src_fields = {}
     st_p = src / 'research-state.yaml'
-    if st_p.is_file():
-        cur_s = ''
-        for line in st_p.read_text(encoding='utf-8', errors='replace').splitlines():
-            m = re.match(r'^(\s*)([\w-]+)\s*:\s*(.*)$', line)
-            if not m:
-                continue
-            ind, k_y, v_y = len(m.group(1)), m.group(2), m.group(3).strip().strip('"\'')
-            if ind == 0:
-                cur_s = k_y
-                src_fields[k_y] = v_y
-            elif ind == 2:
-                src_fields[cur_s + '.' + k_y] = v_y
-    goal_str = str(src_fields.get('project.objective') or src_fields.get('project.question') or src_fields.get('objective') or '').strip()
-    if not goal_str and (src / 'CHARTER.md').is_file():
-        for cl in (src / 'CHARTER.md').read_text(encoding='utf-8', errors='replace').splitlines():
-            cs = cl.strip().lstrip('#').strip()
-            if cs:
-                goal_str = cs[:240]
-                break
+    goal_str = _full_project_goal(state_fields(st_p), root=src)
 
     ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     raw_slug = re.sub(r'[^a-z0-9-]+', '-', str(branch_name or 'clean').strip().lower()).strip('-')[:24] or 'clean'
@@ -2824,6 +3420,7 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
     if dst.exists() and any(dst.iterdir()):
         raise ValueError('Target branch directory already exists and is non-empty: %s' % dst)
     dst.mkdir(parents=True, exist_ok=True)
+    _ev.ensure_project_uid(dst, parent_root=src)
     for sub in ('turns', 'logs', 'literature', '.lemvo-steer-queue', '.lemvo-receipts', '.lemvo-steer-archive'):
         (dst / sub).mkdir(parents=True, exist_ok=True)
 
@@ -2857,17 +3454,7 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
 
     # Summarize reusable baselines, conditioned results, mixed trade-offs, runtime failures, and unadjudicated measurements
     exps = smod.load_experiments(src) if (smod is not None and hasattr(smod, 'load_experiments')) else []
-    retracted_ids = set()
-    references = {}
-    for rec in exps:
-        if not isinstance(rec, dict):
-            continue
-        rec_st = str(rec.get('status') or rec.get('outcome') or '').strip().lower()
-        if _is_truthy_flag(rec.get('retracted')) or rec_st in ('retracted', 'invalidated', 'superseded'):
-            retracted_ids.update(i.lower() for i in _ev.run_ids(rec))
-        elif _row_is_valid_completed(rec):
-            for rid in _ev.run_ids(rec):
-                references[rid] = rec if rid not in references else None
+    references = _ev.index_records(exps)
     baselines = []
     positives = []
     negatives = []
@@ -2899,7 +3486,7 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         is_ret = bool(
             _is_truthy_flag(rec.get('retracted'))
             or raw_st in ('retracted', 'invalidated', 'superseded')
-            or any(i.lower() in retracted_ids for i in _ev.run_ids(rec))
+            or rec.get('_retracted')
         )
         if is_ret:
             row_info['retracted'] = True
@@ -2928,8 +3515,8 @@ def create_clean_branch_workspace(source_root, target_dir=None, branch_name='', 
         value = _ev.primary_value(rec)
         ref = _ev.finite(_ev.field(rec, 'baseline_metric', 'comparator_metric'))
         if ref_id:
-            other = references.get(ref_id)
-            if ref_id.lower() in retracted_ids or not _ev.reference_matches(rec, other):
+            other, _ = _ev.resolve_record(references, ref_id, rec)
+            if not other or not _row_is_valid_completed(other) or not _ev.reference_matches(rec, other):
                 unadjudicated.append(row_info)
                 continue
             ref = _ev.primary_value(other)
@@ -3248,6 +3835,9 @@ def _load_or_init_commitment(fields, strategy, last, raw_jobs, smod):
             'persisted': False,
         }
     cur = dict(cur)
+    live_goal = _read_project_goal(fields)
+    if live_goal:
+        cur['goal'] = live_goal
     if due_init is not None:
         oqc_c = dict(cur.get('open_question_commitment') or {}) if isinstance(cur.get('open_question_commitment'), dict) else {}
         if oqc_c.get('due_work_turns') is None and str(oqc_c.get('status') or 'open') == 'open':
@@ -3558,7 +4148,7 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             'event_fingerprint': ev_fp,
             'triggers': triggers,
             'state_version': base_sv,
-            'goal': (commitment or {}).get('goal') or _read_project_goal(fields),
+            'goal': _read_project_goal(fields) or (commitment or {}).get('goal') or '',
             'project_progress': {k: v for k, v in parent.items() if k != 'value_keys'},
             'diagnostic_run_count': diag_n,
             'open_commitment': {k: commitment[k] for k in (
@@ -3809,6 +4399,7 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         cur_disk['schema_version'] = VERSION
         cur_disk['state_version'] = new_sv
         cur_disk['last_exp_count'] = cur_exp_snap_cnt
+        cur_disk['observed_row_key_version'] = 2
         cur_disk['observed_row_keys'] = sorted({_ev.row_key(r) for r in cur_rows})
         cur_disk['last_job_hist_count'] = cur_jh_snap_cnt
         if verdict.get('next_action') and verdict['action'] != 'CONTINUE_ENGINEERING':
@@ -3902,16 +4493,21 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     previous = load(CONTEXT, {})
     previous = previous if isinstance(previous, dict) else {}
     fields, p = state_fields(), policy()
-    phase = first(fields, ['research_plan.stage', 'campaign.phase', 'project.phase',
+    phase = first(fields, ['research_plan.stage', 'campaign.phase', 'project.phase', 'project.stage',
                            'current_phase', 'phase', 'stage'], '')
     branch = first(fields, ['research_plan.method_branch', 'research_plan.branch',
                             'project.method_branch', 'method_branch'], '')
     last = load(LAST_RESULT, {})
-    objective, origin, kind = next_task(fields, source, last)
+    effective_goal = _full_project_goal(fields)
+    project_obj = _goal_excerpt(effective_goal)
+    objective, origin, kind = next_task(fields, source, last, project_obj)
     phase = str(phase or '')
     branch = str(branch or '')
     kind = kind or ('research' if not phase else phase)
     initial_kind_low = str(kind or '').lower()
+    mode_str = text('.lemvo-mode').strip() or 'unspecified'
+    is_guided_mode = (mode_str == 'guided')
+    is_user_turn = (os.environ.get('LEMVO_MESSAGE_KIND') == 'user')
     fixed_protocol_task = bool(
         phase.lower() in ('confirmation', 'replication', 'reproduction')
         or initial_kind_low in ('confirmation', 'replication', 'reproduction')
@@ -3960,13 +4556,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     dag_handoff_override = bool(active_job_running and _dag_handoff_override(last, raw_jobs, pending_receipts))
 
     commitment = _load_or_init_commitment(fields, strategy, last, raw_jobs, smod)
+    versions = _plan_and_guidance_versions(fields, commitment, td, effective_goal=effective_goal)
+    stale_by_version = _versions_changed(_ev.obj(last), versions, 'next_task_')
 
     active_bp = None
     bp_override = False
-    if os.environ.get('LEMVO_MESSAGE_KIND') != 'user':
+    if not is_user_turn and not fixed_protocol_task and not is_guided_mode:
         active_bp, bp_override = _active_blueprint_for_dispatch(
             last, origin, objective, raw_jobs=raw_jobs, has_pending_receipts=has_pending_receipts, smod=smod,
         )
+        if (active_bp and not active_bp.get('supervisor_decision_id')
+                and (stale_by_version or _versions_changed(active_bp, versions))):
+            # Its running producers still belong to the job manager, never rewrite them here.
+            active_bp, bp_override = None, False
         if (active_bp and active_bp.get('supervisor_decision_id')
                 and (has_pending_receipts or (active_bp.get('context_id') and
                      active_bp['context_id'] != _supervision_context(strategy, commitment, pending_receipts)))):
@@ -3980,8 +4582,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             origin = 'active-blueprint:' + str(active_bp.get('turn_id') or '')
             kind = active_bp.get('derived_kind') or 'experiment'
 
-    # Single-decision arbitration: runtime supervisor -> opt-in PI -> opt-in ideation (never double-decide per evidence batch)
-    supervisor_verdict = None if fixed_protocol_task else _run_supervisor_if_needed(
+    # Single-decision arbitration: explicit user / fixed protocol / guided handoff take precedence;
+    # otherwise runtime supervisor -> opt-in PI -> opt-in ideation (never double-decide per evidence batch)
+    supervisor_verdict = None if (fixed_protocol_task or is_user_turn or is_guided_mode) else _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
     )
@@ -4068,7 +4671,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     except OSError:
                         pass
     pi_verdict = None
-    if has_strategy_data and not single_decision_locked:
+    if has_strategy_data and not single_decision_locked and not fixed_protocol_task and not is_user_turn and not is_guided_mode:
         pi_verdict = _run_pi_arbiter_if_needed(
             td, engine, objective, branch, kind, fields, strategy, jobs,
             pending_receipts, smod, run_pi_arbiter=run_pi_arbiter,
@@ -4081,6 +4684,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             except Exception:
                 pass
     strategy_mode = str((strategy or {}).get('macro_review_mode') or 'advisory').lower()
+    research_view = _research_view(fixed_protocol_task or is_guided_mode, single_decision_locked, active_job_running,
+                                   pending_receipts, strategy, previous)
+    if active_job_running and research_view['available']:
+        research_view['outstanding_comparisons'] = _outstanding_comparisons(
+            _ev.obj(_ev.obj(last).get('next_task')), pending_receipts, raw_jobs, pre_active_ids)
     plateau_ready = bool(
         strategy
         and strategy.get('macro_review_armed') is True
@@ -4102,7 +4710,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     )
     base_gate_eligible = bool(
         strategy
-        and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
+        and not is_user_turn
+        and not is_guided_mode
         and not branch_blocked_by_job
         and not fixed_protocol_task
         and not supervisor_override_active
@@ -4166,6 +4775,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             prefetched_lit = _prefetch_ideation_literature(
                 fields, strategy, cards or [], root=Path('.'),
                 explicit_public_queries=ic_pub or None,
+                local_only=os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') != '0',
             )
             atomic(td / 'prefetched-literature.json', prefetched_lit)
         if ideation_mode == 'hard_pivot':
@@ -4296,16 +4906,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     )
     direction_pivot_suggested = bool(
         isinstance(strategy, dict)
+        and not single_decision_locked
         and strategy.get('direction_pivot_suggested') is True
-        and os.environ.get('LEMVO_MESSAGE_KIND') != 'user'
+        and not is_user_turn
+        and not is_guided_mode
         and not fixed_protocol_task
         and not active_job_running
         and not ideation_checkpoint_triggered
     )
     pivot_prefetched_lit = None
-    if direction_pivot_suggested:
+    # A live sibling restricts execution, not inspection. A read-only review
+    # never calls the destructive direction-pivot path, even without DAG tags.
+    parallel_review = research_view['parallel'] and research_view['review']
+    local_lookup = research_view['available'] and not ideation_checkpoint_triggered
+    if direction_pivot_suggested or local_lookup:
+        local_only = (not direction_pivot_suggested or
+                      os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') != '0')
         pivot_cards = []
         pivot_public_queries = []
+        # This is a query the worker formulated after seeing the results.
+        if isinstance(last, dict) and isinstance(last.get('public_query'), str):
+            pivot_public_queries.append(last['public_query'])
         act_d = (dir_frontier or {}).get('active_direction') if isinstance(dir_frontier, dict) else None
         if isinstance(act_d, dict) and act_d:
             # Prefer explicit public_query so automated outer-loop retrieval never
@@ -4324,7 +4945,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                         'kind': 'ANOMALY_PROBLEM',
                         'statement': pub_s,
                     })
-        if smod is not None and hasattr(smod, 'distill_empirical_cards') and not pivot_public_queries:
+        if smod is not None and hasattr(smod, 'distill_empirical_cards') and not local_only and not pivot_public_queries:
             try:
                 pivot_cards.extend(smod.distill_empirical_cards(Path('.'), snapshot=strategy) or [])
             except Exception:
@@ -4333,6 +4954,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             pivot_prefetched_lit = {'local_notes': [], 'queries': [], 'external_queries': [], 'local_queries': [], 'entries': [], 'paper_cards': [], 'peer_hits': [], 'errors': [], 'disabled': True}
         else:
             pc_for_key = _load_peer_catalog_module()
+            catalog = getattr(pc_for_key, 'find_catalog_dir', lambda: None)()
+            catalog_version = ''
+            if catalog:
+                try:
+                    catalog_version = hashlib.sha256((Path(catalog) / 'manifest.json').read_bytes()).hexdigest()
+                except OSError:
+                    pass
             qinfo_key = _resolve_automated_queries(
                 fields, strategy, pivot_cards,
                 explicit_public_queries=pivot_public_queries or None,
@@ -4341,12 +4969,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             pref_key = hashlib.sha256(json.dumps({
                 'base_url': str(os.environ.get('INSIGHTPRO_API_BASE_URL') or '').strip(),
                 'peer_dir': str(os.environ.get('LEMVO_PEER_CATALOG_DIR') or os.environ.get('P_ACCEPT_PRESETS_DIR') or '').strip(),
-                'ip_disabled': os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1',
+                'ip_disabled': local_only,
+                'catalog': catalog_version,
                 'dir': (act_d or {}).get('id') if isinstance(act_d, dict) else '',
                 'external_queries': qinfo_key['external_queries'],
                 'local_queries': qinfo_key['local_queries'],
-                'runs': int((act_d or {}).get('completed_runs') or 0) if isinstance(act_d, dict) else 0,
-                'evidence': (strategy.get('evidence_brief') or {}).get('evidence_id'),
             }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
             try:
                 backoff_sec = max(10, int(os.environ.get('LEMVO_PIVOT_PREFETCH_BACKOFF_SEC') or 300))
@@ -4360,13 +4987,14 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if (
                 isinstance(cent, dict)
                 and isinstance(cent.get('result'), dict)
-                and (now_ep - float(cent.get('ts') or 0.0)) < backoff_sec
+                and isinstance(cent.get('ts'), (float, int))
+                and 0 <= now_ep - cent['ts'] < backoff_sec
             ):
                 pivot_prefetched_lit = cent['result']
             else:
                 pivot_prefetched_lit = _prefetch_ideation_literature(
                     fields, strategy, pivot_cards, root=Path('.'),
-                    explicit_public_queries=pivot_public_queries or None,
+                    explicit_public_queries=pivot_public_queries or None, local_only=local_only,
                 )
                 if isinstance(pivot_prefetched_lit, dict):
                     pcache[pref_key] = {'ts': round(now_ep, 3), 'result': pivot_prefetched_lit}
@@ -4442,11 +5070,67 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 rel_skills.append(extra_ic)
         if ideation_mode == 'paper_matrix' and 'paper-writing/SKILL.md' not in rel_skills:
             rel_skills.append('paper-writing/SKILL.md')
+    non_sup_bp = bool(isinstance(active_bp, dict) and not active_bp.get('supervisor_decision_id'))
+    revisable_origin = (
+        origin in ('previous-work-result.next_task', 'research-state.yaml')
+        or origin.startswith('runtime-event+previous-work-result.next_task')
+        or origin.startswith('runtime-event+research-state.yaml')
+        or (origin.startswith('active-blueprint:') and (has_pending_receipts or (non_sup_bp and not bp_override)))
+    )
+    open_handoff = (not is_user_turn and not is_guided_mode and not single_decision_locked
+                    and (not active_job_running or dag_handoff_override or research_view['parallel'])
+                    and not fixed_protocol_task
+                    and kind_low not in ('confirmation', 'replication', 'reproduction'))
+    open_choice = (open_handoff and not has_pending_receipts
+                   and not (isinstance(last, dict) and last.get('status') == 'waiting'))
+    independent_delivery = (origin == 'previous-work-result.next_task'
+                            and _independent_delivery(_ev.obj(_ev.obj(last).get('next_task')), pending_receipts))
+    continuing_impl = (
+        kind_low in _IMPLEMENTATION_KINDS
+        and not supervisor_verdict
+        and not stale_by_version
+        and (independent_delivery or not any(
+            r.get('trigger') in ('job-terminal', 'job-milestone') for r in pending_receipts))
+    )
+    use_open_packet = (not continuing_impl and open_handoff and revisable_origin
+                       and (open_choice or has_pending_receipts or stale_by_version))
+    superseded_by_new_facts = bool(use_open_packet and (has_pending_receipts or stale_by_version))
+    prior_suggestion_doc = None
+    resolved_objective = objective
+    resolved_origin = origin
+    if use_open_packet:
+        prior_suggestion_doc = {'kind': kind, 'suggestion': objective, 'source': origin}
+        if stale_by_version:
+            prior_suggestion_doc['superseded_by_version'] = True
+        if isinstance(active_bp, dict) and non_sup_bp:
+            prior_suggestion_doc['prior_blueprint'] = {
+                'turn_id': active_bp.get('turn_id'),
+                'status': active_bp.get('status'),
+                'decision': active_bp.get('decision'),
+                'family_id': active_bp.get('family_id'),
+                'derived_next_task': active_bp.get('derived_next_task'),
+            }
+        if superseded_by_new_facts:
+            if has_pending_receipts:
+                resolved_objective = (
+                    ('Evaluate delivered results and advance project goal: ' + project_obj)
+                    if project_obj else 'Evaluate delivered results and choose the next authorized research step.'
+                )
+                resolved_origin = 'open-evidence-handoff'
+            else:
+                resolved_objective = (
+                    ('Advance project goal using updated plan/guidance: ' + project_obj)
+                    if project_obj else 'Choose the next authorized research step under updated plan/guidance.'
+                )
+                resolved_origin = 'open-research-handoff'
+
     task = {'schema': 'lemvo-work-unit', 'schema_version': VERSION,
-            'turn_id': td.name, 'kind': str(kind), 'objective': objective,
-            'objective_source': origin, 'phase': phase, 'method_branch': branch,
-            'project_objective': first(fields, ['project.objective', 'project.question', 'objective', 'question']),
-            'mode': text('.lemvo-mode').strip() or 'unspecified', 'engine': engine,
+            'turn_id': td.name, 'kind': str(kind), 'objective': resolved_objective,
+            'objective_source': resolved_origin, 'phase': phase, 'method_branch': branch,
+            'project_objective': project_obj or None,
+            'plan_version': versions['plan_version'],
+            'guidance_version': versions['guidance_version'] or None,
+            'mode': mode_str, 'engine': engine,
             'current_input_kind': os.environ.get('LEMVO_MESSAGE_KIND', 'runtime'),
             'jobs': jobs, 'source_refs': refs,
             'relevant_skill_paths': rel_skills,
@@ -4489,7 +5173,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     mv_work = None
     if isinstance(strategy, dict) and smod is not None and hasattr(smod, 'assess_proposal_marginal_value'):
         try:
-            mv_work = smod.assess_proposal_marginal_value(objective, strategy, root=Path('.'), branch=branch, kind=kind)
+            mv_work = smod.assess_proposal_marginal_value(resolved_objective, strategy, root=Path('.'), branch=branch, kind=kind)
         except Exception:
             mv_work = None
     if has_strategy_data:
@@ -4582,6 +5266,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'pre_turn_job_ids': pre_turn_job_ids,
             'pre_turn_active_job_ids': pre_turn_active_job_ids,
             'target_metric': (strategy or {}).get('primary_metric') or '',
+            'initial_row_key_version': 2,
             'initial_rows': ([_ev.row_key(r) for r in _completed_experiments_snapshot(smod)[3]]
                              if not (commitment or {}).get('persisted') else []),
             'blueprint_dispatched_turn_id': (active_bp.get('turn_id') if (isinstance(active_bp, dict) and not ideation_checkpoint_triggered) else None),
@@ -4604,61 +5289,52 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'pi_arbiter_invoked': bool(isinstance(pi_verdict, dict)),
             'pi_arbiter_reused_cached': bool(isinstance(pi_verdict, dict) and pi_verdict.get('reused_cached')),
             'pi_arbiter_decision': pi_verdict.get('decision') if isinstance(pi_verdict, dict) else None,
-            'literature_inspiration_surfaced': literature_trigger,
+            'literature_inspiration_surfaced': bool(literature_trigger or local_lookup),
+            'research_view': research_view,
+            'parallel_review': parallel_review,
             'bootstrap_scout_suggested': bootstrap_scout_suggested,
             'direction_pivot_suggested': direction_pivot_suggested,
             'direction_pivot_prefetch_count': len((pivot_prefetched_lit or {}).get('paper_cards') or []) + len((pivot_prefetched_lit or {}).get('entries') or []),
             'macro_review_mode': strategy_mode,
             'macro_review_exp_count': strategy.get('completed_experiments', 0) if strategy else 0,
+            'resolved_objective': resolved_objective,
+            'resolved_objective_source': resolved_origin,
+            'plan_version': versions['plan_version'],
+            'guidance_version': versions['guidance_version'] or None,
             'files': refs, 'created_utc': now(), 'created_epoch': time.time()}
-    non_sup_bp = bool(isinstance(active_bp, dict) and not active_bp.get('supervisor_decision_id'))
-    revisable_origin = (
-        origin in ('previous-work-result.next_task', 'research-state.yaml')
-        or origin.startswith('runtime-event+previous-work-result.next_task')
-        or origin.startswith('runtime-event+research-state.yaml')
-        or (origin.startswith('active-blueprint:') and (has_pending_receipts or non_sup_bp))
-    )
-    open_handoff = (task['current_input_kind'] != 'user' and task['mode'] != 'guided'
-                    and (not active_job_running or dag_handoff_override)
-                    and not fixed_protocol_task
-                    and kind_low not in ('confirmation', 'replication', 'reproduction'))
-    open_choice = (open_handoff and not has_pending_receipts
-                   and not (isinstance(last, dict) and last.get('status') == 'waiting'))
-    continuing_impl = kind_low in ('implementation', 'debug', 'repair') and not supervisor_verdict and not any(
-        r.get('trigger') in ('job-terminal', 'job-milestone') for r in pending_receipts)
-    use_open_packet = not continuing_impl and bool((open_choice or (open_handoff and has_pending_receipts)) and revisable_origin)
+    if prior_suggestion_doc is not None:
+        task['previously_suggested_next_task'] = prior_suggestion_doc
     packet = task
     assignment = 'Use the dispatch and current evidence to carry out the assigned work, then hand back useful changes/results.'
     if use_open_packet:
         packet = {}
         if task['project_objective']:
             packet['project_objective'] = task['project_objective']
-        prop_doc = {'kind': kind, 'suggestion': objective, 'source': origin}
-        if isinstance(active_bp, dict) and non_sup_bp:
-            prop_doc['prior_blueprint'] = {
-                'turn_id': active_bp.get('turn_id'),
-                'status': active_bp.get('status'),
-                'decision': active_bp.get('decision'),
-                'family_id': active_bp.get('family_id'),
-                'derived_next_task': active_bp.get('derived_next_task'),
-            }
-        packet['previously_suggested_next_task'] = prop_doc
         packet.update((k, v) for k, v in task.items()
-                      if k not in ('project_objective', 'objective', 'objective_source', 'kind'))
+                      if k not in ('project_objective', 'objective', 'objective_source', 'kind', 'previously_suggested_next_task'))
         if has_pending_receipts:
-            assignment = ('First harvest the delivered results with their conditions. Then follow current user instructions '
-                          'and agreed scope, choosing or rewriting the next action that best answers the project question '
-                          'in light of the new evidence. Honor assigned replications and fixed protocols.')
+            assignment = ('Follow current user instructions and agreed scope, choosing or rewriting the next action '
+                          'that best answers the project question in light of the delivered results. '
+                          'Honor assigned replications and fixed protocols.')
         else:
             assignment = ('Follow the current user instructions and agreed scope. For open decisions, choose the action '
                           'that best answers the project question in light of the evidence. Honor assigned replications and fixed protocols.')
-    if lean_handoff:
-        packet = dict(packet)
+    packet = dict(packet)
+    packet.pop('delivered_receipts', None)
+    if lean_handoff or local_lookup:
         # Detailed commitment and strategy already have their own sections.
         packet.pop('open_commitment', None)
         packet.pop('strategy', None)
         packet['source_refs'] = [ref['path'] for ref in refs]
         packet['full_handoff'] = str(td / 'work-unit.json')
+        packet['jobs'] = [{k: j[k] for k in ('run_id', 'name', 'status') if k in j} for j in jobs[:10]]
+        if len(jobs) > 10:
+            packet['additional_jobs'] = len(jobs) - 10
+        if len(packet['source_refs']) > 8:
+            packet['source_refs'] = packet['source_refs'][:8] + ['see full_handoff for other sources']
+    if use_open_packet and prior_suggestion_doc is not None:
+        # Place prior suggestion at the end of the packet as an optional reference rather than ahead of current facts.
+        packet['previously_suggested_next_task'] = prior_suggestion_doc
     parts = [
         'WORK UNIT (runtime dispatch, not a scientific admission gate):\n' + json.dumps(packet, ensure_ascii=False),
         assignment + ' Update findings.md / research-log.md only when your research judgment changes (no fixed length, questionnaire, or empty-card filling required). '
@@ -4673,9 +5349,63 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
     brief = (strategy or {}).get('evidence_brief') or {}
-    if open_handoff:
-        if pending_receipts:
-            parts.append('Complete batch: %s/work-unit.json (delivered_receipts). Inspect relevant omitted arms before deciding.' % td)
+    tools_dir = shlex.quote(str(Path(__file__).resolve().parent))
+    delivery = _delivery_evidence('.', pending_receipts, strategy)
+    comp_lines, _ = _comparable_receipt_summary(pending_receipts, delivery=delivery)
+    parallel_notice_emitted = False
+    if has_pending_receipts:
+        rcpt_header = (
+            'DELIVERED JOB RECEIPTS: First harvest the delivered results with their conditions. '
+            'Then keep or rewrite your proposed next_task within scope. Follow current user guidance and assigned replications. '
+            'In guided mode, return the proposed next move to the user. Full records in %s/work-unit.json (delivered_receipts).'
+            % td
+        )
+        if continuing_impl and independent_delivery:
+            rcpt_header = ('DELIVERED JOB RECEIPTS: First harvest the independent results with their conditions. '
+                           'Continue the assigned implementation. Keep comparisons local to the affected work. '
+                           'Originals in %s/work-unit.json (delivered_receipts).' % td)
+        rcpt_blocks = [rcpt_header]
+        if comp_lines:
+            rcpt_blocks.append('Comparable observations (consistent columns; explicit references only):\n- ' + '\n- '.join(comp_lines))
+        rcpt_blocks.append(_receipt_preview(delivery['receipts']))
+        parts.insert(1, '\n'.join(rcpt_blocks))
+    if local_lookup:
+        focus = ['NEW EVIDENCE: Advance the original project goal within its constraints using the measured results. '
+                 'Use the observations to build on what works or separate competing explanations. '
+                 'Check that a prediction is still possible given the numbers. Aggregate differences alone do not reveal individual transitions or uncertainty. '
+                 'A null narrows only the tested case.']
+        prior_note = _prior_carryover_note('.', last, commitment, strategy, delivery=delivery)
+        if prior_note and prior_note.get('text'):
+            focus.append('Prior carryover: ' + prior_note['text'])
+        if research_view['review']:
+            focus.append('Revisit the current approach against the strongest alternative. Retain what still works.')
+        if active_job_running:
+            parallel_notice_emitted = True
+            focus.append(
+                'PARALLEL DAG HANDOFF RULE: Sibling job(s) remain running in the background. '
+                'Reason and prepare now even with unknown dependencies; withhold comparisons missing a required arm. '
+                'Protect live siblings and uncertain queues; keep healthy running siblings undisturbed and change only authorized, unstarted downstream work with explicit dependencies resolved by this result. '
+                'Wait (status="waiting") only if the next decision strictly requires pairing with a still-running sibling.'
+            )
+            if research_view.get('outstanding_comparisons'):
+                focus.append('Pending arms or prerequisites: ' + _ev.canonical(research_view['outstanding_comparisons']))
+        if task['mode'] == 'guided' or task['current_input_kind'] == 'user':
+            focus.append('Follow the current user instruction and mode before any suggested action.')
+        focus.append('If a mechanism or a fair control is missing, search from THIS finding using public terms only: '
+                     'python3 %s/lemvo-lens.py collide --anomaly "..." or python3 %s/lemvo-peers.py search "...". '
+                     'Read the relevant method before borrowing it. Skip redundant searches. '
+                     'You may save fresh public terms in work-result.json public_query.' % (tools_dir, tools_dir))
+        if pivot_prefetched_lit and not direction_pivot_suggested and pivot_public_queries:
+            titles = [str(hit.get('title') or '')[:155] for hit in pivot_prefetched_lit.get('peer_hits', [])[:3]]
+            if any(titles):
+                focus.append('Local title matches only (not read): ' + ' | '.join(titles))
+        parts.insert(1, '\n'.join(focus))
+    if has_pending_receipts or has_strategy_data:
+        parts.insert(1, 'One read for jobs, comparable evidence and first errors: python3 %s/research-brief.py '
+                     '[--run ID] [--compare CANDIDATE BASELINE] [--log logs/train.log] [--gpu]. '
+                     'For newly finished jobs handled within this turn, return their exact event_key values in '
+                     'work-result.json handled_events only after recording the outcome.' % tools_dir)
+    if open_handoff and not local_lookup:
         parts.append(research_handoff(brief, pending_receipts))
     if strategy_issue:
         parts.append('Strategy summary unavailable (%s). Use the original ledger and receipts. '
@@ -4688,8 +5418,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'No need for another status report or to repeat setup. This is not a negative finding.' % empty_count)
     if not fixed_protocol_task and not ideation_checkpoint_triggered:
         local = [v for v in ((commitment or {}).get('reported_work') or []) if isinstance(v, dict)][-4:]
-        can_design = not active_job_running and not (isinstance(supervisor_verdict, dict)
-                                                    and supervisor_verdict.get('action') == 'REQUEST_AUTHORIZATION')
+        can_design = not single_decision_locked and (not active_job_running or local_lookup)
         if can_design and not brief.get('series'):
             parts.append(
                 'For an open method question, start with the failures that account for most of the gap. '
@@ -4721,15 +5450,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if brief.get('series') or brief.get('latest_qualitative') or brief.get('implementation_issues'):
             parts.append(
                 'MEASURED EVIDENCE (scope = contract, split, metric, direction). Observations and confirmed claims are separate. '
-                'Check newly delivered results before following an older suggestion. Preserve useful effects and localize failures. '
-                'Choose the action that best changes what we know or improves the method. A repeat diagnostic should distinguish live alternatives. '
-                'For open work, weigh the strongest supporting evidence against the strongest competing explanation or closest accepted peer before choosing the next experiment. '
-                'If another parameter tweak would not explain or close that gap, use what the strongest nearby method does differently '
-                'to construct an alternative. A simple causal change can be sufficient. Similarity alone calls for a fair comparison. '
-                'When the mechanism already works, resolve the evidence most material to a credible claim rather than chasing another best score. '
-                'Execute in this turn when able. No separate review document is required.\n'
-                + _ev.canonical({k: v for k, v in brief.items() if k not in ('evidence_id', 'unassigned_reports')}))
-        if completed_exps_cnt and not has_directions and not active_job_running:
+                'Each scope stands alone. An observation is a measurement, not an example. A run name or another scope cannot '
+                'establish current settings. Read this run’s config if needed, otherwise mark assumptions as proposed. '
+                'Which result would change your action? Use a close peer or local finding to construct a discriminating change, '
+                'or build on what works. Execute in this turn when able.\n'
+                + _ev.canonical(_prompt_evidence(brief)))
+        if completed_exps_cnt and not has_directions and can_design and not local_lookup:
             parts.append('Resume from actual comparisons and remaining uncertainties. This older project has no direction register. '
                          'Recover the useful alternatives from notes or nearby work as needed, without repeating setup, inventing past assignments or delaying execution. '
                          'If current alternatives no longer address the problem, use lemvo-lens.py scout on the observed bottleneck '
@@ -4832,10 +5558,6 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             sv_lines.append('- RATIONALE: ' + str(supervisor_verdict['rationale']))
         parts.append('\n'.join(sv_lines))
     if has_pending_receipts:
-        parts.append('DELIVERED JOB RECEIPTS: First harvest the measured outcomes with their conditions. '
-                     'Then keep or rewrite your proposed next_task according to what the results changed for the project objective. '
-                     'Follow current user guidance and assigned replications. In guided mode, return the proposed next move to the user.\n' +
-                     json.dumps(pending_receipts, ensure_ascii=False)[:6000])
         if any(
             str(r.get('trigger') or '').lower() == 'job-milestone' or str(r.get('status') or '').lower() == 'milestone'
             for r in pending_receipts
@@ -4843,13 +5565,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             parts.append(
                 'DECISION-POINT MILESTONE RULE: A still-running wrapper/batch job emitted completed logical arm receipt(s). '
                 'Harvest the finished arm metric(s) right now, keep healthy running work undisturbed unless authorized to stop, '
-                'and update or cancel any unstarted downstream arms/waiters BEFORE they launch if this evidence settles or pivots the branch.'
+                'and revise only authorized, unstarted work explicitly dependent on this result. Leave uncertain jobs intact.'
             )
-    if active_job_running and has_pending_receipts:
+    if active_job_running and has_pending_receipts and not parallel_notice_emitted:
         parts.append(
             'PARALLEL DAG HANDOFF RULE: Sibling job(s) remain running in the background. Keep healthy running siblings '
-            'undisturbed; immediately update or cancel any unstarted queued downstream runs whose prerequisite or viability '
-            'was resolved by the delivered receipt above, and wait (status="waiting") only if the decision strictly requires '
+            'undisturbed; change only authorized, unstarted downstream work with explicit dependencies resolved by this result. '
+            'Wait (status="waiting") only if the decision strictly requires '
             'pairing with a still-running sibling.'
         )
     if isinstance(strategy, dict):
@@ -4942,6 +5664,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         for f in files:
             if lean_handoff and f['path'] in represented:
                 continue
+            if delivery['invalid_ids'] and f['path'] in ('logs/experiments.jsonl', 'results.tsv'):
+                parts.append('Historical source %s contains raw versions. Use the current ledger view for '
+                             'comparisons and inspect originals for provenance.' % f['path'])
+                continue
+            if f['path'] == '.lemvo-active-blueprint.json' and (not active_bp or suppress_bp_prompt):
+                continue
             parts.append('PROJECT SOURCE %s [fingerprint %s; %s; %s]\n%s' %
                          (f['path'], f['fingerprint'], f['fingerprint_basis'],
                           'EXCERPT ONLY; omitted text remains authoritative, consult source for relevant permissions/evidence' if f['excerpt_truncated'] else 'complete',
@@ -4953,7 +5681,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'Use current relevant sections; avoid rereading unchanged whole papers, logs and role guides merely to resume.' %
                      (', '.join(changed) or '(none among tracked memory files)'))
     if isinstance(last, dict) and last:
-        parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(last))
+        prior = {k: v for k, v in last.items() if not use_open_packet or k != 'next_task'}
+        prior = _current_handoff(prior, delivery['invalid_ids'])
+        if set(prior) - {'status', 'turn_id', 'schema', 'schema_version'}:
+            parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(prior, lean_handoff or local_lookup))
     if open_choice:
         observation = first(fields, ['prep.last_informative_observation', 'last_informative_observation'])
         obs_text = str(observation).strip() if observation is not None else ''
@@ -5132,7 +5863,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     lbl, ', '.join(sat_explore)
                 )
             )
-        parts.append(smod.render_ledger_text(strategy))
+        if local_lookup and lean_handoff:
+            parts.append('RESEARCH STRATEGY LEDGER: %d completed. See %s/strategy-snapshot.json for branch history.' %
+                         (completed_exps_cnt, td))
+        else:
+            parts.append(smod.render_ledger_text(strategy))
     if bootstrap_scout_suggested:
         base_dir = Path(__file__).resolve().parent
         ip_tool = base_dir / 'lemvo-lens.py'
@@ -5160,7 +5895,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 'OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers -> Candidate Frontier -> Probe-First):\n'
                 '- For an open question, scout recent papers, Lemvo Lens mechanism/pitfall cards, and accepted papers via Lemvo Peers (when a local catalog is present) using clean public English academic terms. '
                 'Use a supplied concrete approach directly, and continue with available sources if offline.\n'
-                '  1. Joint scout: `%s scout "<public english topic or bottleneck>" --papers 6 --collisions 6 --peers 5 --save literature/scout-initial.md`\n'
+                '  1. Joint scout: `%s scout "<public english topic or bottleneck>" --save literature/scout-initial.md`\n'
                 '  2. Read full method sections of key hits (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
                 '  3. Turn the evidence into genuinely different candidates as useful. Save promising alternatives with their distinguishing predictions and safe public keywords:\n'
                 '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
@@ -5251,20 +5986,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         piv_lines.extend([
             '- Choose the highest-EV scientific move:',
             '  A) Keep the current direction when its evidence merits a new test, stronger comparison or a better mechanism.',
-            '  B) If the evidence favors a different premise, adapt a candidate to the observed failure and switch via:',
-            '     `%s direction-pivot --root . --from %s --to %s --from-status exhausted --to-status probing --reason "<why pivoted>" --lesson "<scoped failure/mechanism>"%s`' % (strat_cmd, from_id_hint, next_id_hint, ip_flag_hint),
-            '     (or run `lemvo-run.sh fork-branch . --name %s` when switching requires a clean code/env directory), then execute its cheap `entry_probe`;' % next_id_hint,
+            '  B) If the evidence favors a different premise, adapt a candidate to the observed failure and switch via:\n'
+            '     `%s direction-pivot --root . --from %s --to %s --from-status parked --to-status probing --reason "<why pivoted>" --lesson "<scoped failure/mechanism>"%s`, then execute its cheap `entry_probe`;' % (strat_cmd, from_id_hint, next_id_hint, ip_flag_hint),
             '  C) If all remaining directions are blocked by the same flaw, re-scout fresh angles via `%s scout "<new angle>" --save literature/scout-rescout.md`.' % ip_cmd,
         ])
         parts.append('\n'.join(piv_lines))
-    if literature_trigger and not bootstrap_scout_suggested and not direction_pivot_suggested:
+    if literature_trigger and not local_lookup and not bootstrap_scout_suggested and not direction_pivot_suggested:
         paper_tool = Path(__file__).resolve().with_name('paper-search.py')
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         ip_tool = Path(__file__).resolve().with_name('lemvo-lens.py')
         ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
         parts.append(
             'CONSTRUCTIVE LITERATURE INSPIRATION (mechanism borrowing ONLY — NO post-breakthrough check, NO novelty-veto):\n'
-            '- When diagnosing a bottleneck, designing a T2/T3 explore candidate, or needing external mechanism ideas, retrieve 2-4 relevant papers per bottleneck.\n'
+            '- When diagnosing a bottleneck, designing a T2/T3 explore candidate, or needing external mechanism ideas, retrieve relevant papers or mechanism cards as needed.\n'
             '- Use Lemvo Lens cross-domain knowledge cards OR alphaxiv/arxiv CLI (zero API key):\n'
             '  * Lemvo Lens domains/collide: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<bottleneck>" --exclude-domain "<same_domain>" --limit 10` | `%s entry <entry_id>`\n'
             '  * ArXiv Search: `%s search "<bottleneck keywords>" --limit 5`\n'
@@ -5275,9 +6009,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             % (ip_cmd, ip_cmd, ip_cmd, tool_cmd, tool_cmd, tool_cmd)
         )
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
-        parts.append('NEW CURRENT GUIDANCE: the preserved input below takes priority over the suggested objective/previous next_task. '
+        parts.append('NEW CURRENT GUIDANCE: the preserved input takes priority over the suggested objective/previous next_task. '
                      'Apply it to current work without reviving superseded tasks or inventing extra resource permission.')
-    parts.append('PRESERVED CURRENT INPUT AND RUNTIME INSTRUCTIONS (verbatim; do not discard or replace with the packet):\n' + text(source))
+    current = _source_without_receipt_copy(td, source, pending_receipts)
+    parts.insert(1 if task['current_input_kind'] == 'user' else len(parts),
+                 'PRESERVED CURRENT INPUT AND RUNTIME INSTRUCTIONS (verbatim; do not discard or replace with the packet):\n' + current)
     atomic(td/'work-unit.json', task)
     plan['prompt_chars'] = sum(len(p) for p in parts) + 2 * (len(parts) - 1)
     plan['evidence_summary_instead_of_raw_tables'] = lean_handoff
@@ -5356,10 +6092,18 @@ def clean_result(obj, td, rc):
         r['invalid_observation'] = True
         r['excluded_metrics'] = obj.get('excluded_metrics', metrics)
         r['metrics'] = []
+    if isinstance(obj.get('public_query'), str) and obj['public_query'].strip():
+        r['public_query'] = obj['public_query'].strip()[:240]
+    if rc == 0 and status in ('completed', 'waiting', 'partial') and isinstance(obj.get('handled_events'), list):
+        r['handled_events'] = sorted({k for k in obj['handled_events']
+                                      if isinstance(k, str) and re.fullmatch('[0-9a-f]{64}', k)})
     nxt = obj.get('next_task')
     if isinstance(nxt, dict) and nxt.get('objective'):
-        r['next_task'] = {k: nxt[k] for k in ('kind', 'objective', 'method_branch', 'expected_evidence', 'due_work_turns') if k in nxt}
-    for opt_k in ('intervention_tier', 'family_id'):
+        r['next_task'] = {k: nxt[k] for k in (
+            'kind', 'objective', 'expected_evidence', 'due_work_turns', 'method_branch',
+            'branch', 'branch_id', 'comparison_group', 'depends_on', 'dag_independent',
+            'run_id', 'run_uid', 'job_id', 'arm_id') if k in nxt}
+    for opt_k in ('intervention_tier', 'family_id', 'experiment_ids', 'run_ids', 'observation_uids', 'source_observation_ids'):
         if obj.get(opt_k):
             r[opt_k] = obj[opt_k]
     return r
@@ -5798,21 +6542,30 @@ def _update_commitment_state(td, plan, result, runtime, smod):
                 blocker_stmt = str(prev.get('missing_answer') or matched_blk.get('statement') or '')
         blocker_fp = str((matched_blk or {}).get('fingerprint') or _blocker_fp_text(smod, blocker_stmt) or (prev.get('last_blocker_fp') if (not is_work_turn and matched_blk) else ''))
 
+        turn_task = load(td / 'work-unit.json', {}) or {}
+        if not isinstance(turn_task, dict):
+            turn_task = {}
+        turn_input_kind = str(turn_task.get('current_input_kind') or os.environ.get('LEMVO_MESSAGE_KIND') or 'runtime')
+        snapshot_goal = str(turn_task.get('project_objective') or '').strip()
+        live_goal = _read_project_goal(fields)
+
         nxt_d = result.get('next_task') if isinstance(result.get('next_task'), dict) else {}
         explicit_worker_next = str(nxt_d.get('objective') or '').strip()
         proposed_next = str(explicit_worker_next or first(fields, ['prep.next_min_probe', 'next_action']) or '').strip()
         active_bp = load(ACTIVE_BLUEPRINT, None)
-        if isinstance(active_bp, dict) and active_bp.get('status') in ACTIVE_BLUEPRINT_OPEN_STATUSES:
-            active_question = str(active_bp.get('derived_next_task') or '')[:240]
-            if not proposed_next:
-                proposed_next = str(active_bp.get('derived_next_task') or '')
-        else:
-            active_question = str(proposed_next or sum_txt)[:240]
+        turn_obj_raw = str(turn_task.get('objective') or plan.get('resolved_objective') or '').strip()
+        turn_answered_hint = str(result.get('answered_question') or '').strip()
+        # Keep what THIS turn actually addressed distinct from next_task suggestions or stale blueprints.
+        active_question = str(
+            turn_answered_hint
+            or turn_obj_raw
+            or sum_txt
+        )[:240]
         branch_question = str(
             first(fields, ['research_plan.branch_question', 'research_plan.question', 'project.question'])
-            or (active_bp.get('summary') if isinstance(active_bp, dict) and active_bp.get('status') in ACTIVE_BLUEPRINT_OPEN_STATUSES else '')
             or prev.get('branch_question')
-            or _read_project_goal(fields)
+            or snapshot_goal
+            or live_goal
         )[:240]
 
         if metrics:
@@ -5859,8 +6612,15 @@ def _update_commitment_state(td, plan, result, runtime, smod):
         new_job_launched = bool((matching_active_ids - prev_bound) - pre_turn_active) and is_work_turn and (not blocker_fp)
         row_keys = [_ev.row_key(r) for r in completed_exps]
         if 'observed_row_keys' in prev or plan.get('initial_rows'):
-            old_keys = set(prev.get('observed_row_keys') or plan.get('initial_rows') or [])
-            new_completed_exps = [r for r, key in zip(completed_exps, row_keys) if key not in old_keys]
+            # Never compare a pre-upgrade digest directly to a new observation key.
+            if prev.get('observed_row_key_version') == 2:
+                old_keys = set(prev.get('observed_row_keys') or ())
+                new_completed_exps = [r for r, key in zip(completed_exps, row_keys) if key not in old_keys]
+            else:
+                old_keys = set(prev.get('observed_row_keys') or plan.get('initial_rows') or ())
+                old_key = (_ev.legacy_row_key if prev.get('observed_row_keys')
+                           or plan.get('initial_row_key_version') != 2 else _ev.row_key)
+                new_completed_exps = [r for r in completed_exps if old_key(r) not in old_keys]
         else:
             new_completed_exps = completed_exps[prev_exp_cnt:] if exp_cnt > prev_exp_cnt else []
         new_outcome_evidence = bool(new_completed_exps) or job_hist_lines > prev_job_hist
@@ -5925,11 +6685,15 @@ def _update_commitment_state(td, plan, result, runtime, smod):
                 )
 
         impl_files_now = [ap for ap in non_rt_artifacts if not _is_audit_or_prep_artifact(ap)]
-        # Preserve local progress, but another shard label on the same number is
-        # not fresh scientific information for a different parent question.
-        parent_goal = str(prev.get('goal') or _read_project_goal(fields) or branch_question)
-        if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
-            parent_goal = _read_project_goal(fields) or parent_goal
+        # Preserve local progress, and during recovery/replay evaluate against THIS turn's frozen
+        # goal snapshot instead of overwriting yesterday's turn with today's research-state.yaml.
+        parent_goal = str(snapshot_goal or prev.get('goal') or live_goal or branch_question)
+        persisted_goal = parent_goal
+        if turn_input_kind == 'user' and live_goal:
+            parent_goal = live_goal
+            persisted_goal = live_goal
+        elif live_goal and not snapshot_goal and not prev.get('goal'):
+            persisted_goal = live_goal
         parent = _ev.project_progress(prev, parent_goal, plan.get('target_metric'), new_completed_exps,
                                       metrics, is_work_turn, new_job_launched, attributed_scientific_evidence,
                                       bool(impl_files_now), td.name)
@@ -6049,21 +6813,54 @@ def _update_commitment_state(td, plan, result, runtime, smod):
             else:
                 ans_outcome = 'observed'
             needs_pair = ans_outcome == 'awaiting_comparator'
-            oqc_doc = {
-                'question': prev_oqc_q or active_question or branch_question,
-                'expected_evidence': prev_oqc_ev if needs_pair and prev_oqc_ev else exp_ev_val,
-                'due_work_turns': prev_oqc.get('due_work_turns') if needs_pair else None,
-                'opened_turn_id': prev_oqc.get('opened_turn_id') or td.name,
-                'answered_turn_id': None if needs_pair else td.name,
-                'status': 'open' if needs_pair else 'answered',
-                'execution_state': 'awaiting_comparator' if needs_pair else 'completed',
-                'answer_outcome': None if needs_pair else ans_outcome,
-            }
+            prev_open = bool(prev_oqc_q and str(prev_oqc.get('status') or 'open') == 'open')
+            answers_prev_oqc = True
+            if prev_open and active_question and prev_oqc_q.strip().lower() != active_question.strip().lower():
+                if new_completed_exps or effective_metrics_evidence:
+                    answers_prev_oqc = _evidence_answers_target(
+                        [prev_oqc_q, prev_oqc_ev],
+                        cur_branch,
+                        prev_bound | matching_succeeded_ids,
+                        new_completed_exps,
+                        metrics if effective_metrics_evidence else [],
+                        sum_txt,
+                        lim_txt,
+                        require_strict=bool(prev_oqc_ev),
+                    )
+            answered_this_turn = (
+                (prev_oqc_q if (prev_open and answers_prev_oqc) else (active_question or branch_question))
+            )[:240]
+            if prev_open and not answers_prev_oqc:
+                # Keep the unanswered prior question open; record what this turn actually answered separately.
+                oqc_doc = {
+                    'question': prev_oqc_q[:240],
+                    'expected_evidence': prev_oqc_ev or exp_ev_val,
+                    'due_work_turns': prev_oqc.get('due_work_turns'),
+                    'opened_turn_id': prev_oqc.get('opened_turn_id') or td.name,
+                    'answered_turn_id': None,
+                    'status': 'open',
+                    'execution_state': 'in_flight' if (new_job_launched or bool(matching_active_ids)) else str(prev_oqc.get('execution_state') or 'pending'),
+                    'answer_outcome': None,
+                    'last_turn_answered_question': answered_this_turn,
+                    'last_turn_answered_turn_id': td.name,
+                    'last_turn_answer_outcome': None if needs_pair else ans_outcome,
+                }
+            else:
+                oqc_doc = {
+                    'question': answered_this_turn,
+                    'expected_evidence': prev_oqc_ev if needs_pair and prev_oqc_ev else exp_ev_val,
+                    'due_work_turns': prev_oqc.get('due_work_turns') if needs_pair else None,
+                    'opened_turn_id': prev_oqc.get('opened_turn_id') or td.name,
+                    'answered_turn_id': None if needs_pair else td.name,
+                    'status': 'open' if needs_pair else 'answered',
+                    'execution_state': 'awaiting_comparator' if needs_pair else 'completed',
+                    'answer_outcome': None if needs_pair else ans_outcome,
+                }
         else:
             if due_val is None and str(prev_oqc.get('status') or 'open') == 'open':
                 due_val = prev_oqc.get('due_work_turns')
             cur_q = (
-                active_question or branch_question
+                proposed_next or active_question or branch_question
                 if str(prev_oqc.get('status') or 'open') == 'answered'
                 else (prev_oqc_q or active_question or branch_question)
             )
@@ -6176,9 +6973,10 @@ def _update_commitment_state(td, plan, result, runtime, smod):
             'schema_version': VERSION,
             'state_version': new_ver,
             'stall_version': stall_ver,
-            'goal': parent_goal,
+            'goal': persisted_goal,
             'project_progress': parent,
             'reported_work': _ev.reported_work(prev, result, metrics, new_completed_exps, is_work_turn),
+            'observed_row_key_version': 2,
             'observed_row_keys': sorted(set(row_keys)),
             'branch_question': branch_question,
             'active_question': active_question,
@@ -6285,6 +7083,12 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                                         'dispatch_order': order, 'recorded_utc': now()})
         return result
     if rc == 0:
+        if isinstance(result.get('next_task'), dict):
+            if plan.get('plan_version') and not result.get('next_task_plan_version'):
+                result['next_task_plan_version'] = plan['plan_version']
+            if plan.get('guidance_version') and not result.get('next_task_guidance_version'):
+                result['next_task_guidance_version'] = plan['guidance_version']
+            atomic(td/'work-result.json', result)
         atomic(LAST_RESULT, result)
         if context.get('last_settled_turn') != td.name:
             sid = text(session_file).strip()
@@ -6296,6 +7100,7 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                        'phase': plan.get('phase'), 'branch': plan.get('branch'),
                        'successful_turns': (int(context.get('successful_turns', 0)) + 1) if same else 1,
                        'last_settled_turn': td.name, 'files': plan.get('files', []),
+                       'evidence_id': (plan.get('research_view') or {}).get('evidence_id'),
                        'dispatch_order': order,
                        'ended_epoch': time.time(),
                        'updated_utc': now()}
@@ -6368,6 +7173,7 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                         cur_sv = int(cur_com.get('state_version') or 1) if isinstance(cur_com, dict) else 1
                         bp_doc = _blueprint_payload(td.name, gate_res.get('decision'), norm, smod=smod, state_version=cur_sv)
                         if bp_doc is not None:
+                            bp_doc.update({k: plan[k] for k in ('plan_version', 'guidance_version') if plan.get(k)})
                             atomic(ACTIVE_BLUEPRINT, bp_doc)
                     else:
                         smod.record_idea_gate_rejection(

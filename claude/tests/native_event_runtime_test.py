@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 test_parent = Path(__file__).resolve().parent
 default_templates = test_parent if (test_parent / 'native-event-owner.py').exists() else test_parent.parent / 'skills' / 'research-orchestrator' / 'templates'
@@ -91,6 +92,74 @@ class RuntimeTests(unittest.TestCase):
         producer.terminate(); producer.wait(timeout=2)
         self.assertEqual('producer_exited', self.runtime.event(job)['state'])
         self.assertEqual('producer_exited', owner_mod.terminal(job)['observation'])
+
+    def test_v371_owner_delayed_marker_restart_corrections_and_shared_consumption(self):
+        child = self.sleeper()
+        marker = self.root / 'result.json'
+        job = self.register(child, job_id='test371', done=[str(marker)])
+        child.terminate()
+        child.wait(timeout=2)
+        owner = owner_mod.Owner(self.root)
+        t0 = time.time()
+        with patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='20'):
+            with patch.object(time, 'time', return_value=t0):
+                self.assertEqual(owner.pending_terminals([job]), [])
+                self.assertTrue(owner._active_registered_job)
+            owner = owner_mod.Owner(self.root)
+            with patch.object(time, 'time', return_value=t0 + 10):
+                self.assertEqual(owner.pending_terminals([job]), [])
+            marker.write_text('{"status":"succeeded","metrics":{"score":0}}')
+            ready = owner.pending_terminals([job])
+            self.assertEqual([r['observation'] for r in ready], ['done_marker'])
+            owner.state['pending_delivery'] = dict(events=ready)
+            owner.acknowledge_delivery()
+            marker.touch()
+            self.assertEqual(owner.pending_terminals([job]), [])
+            je = owner._load_job_events()
+            je.reconcile(self.root / '.lemvo-jobs.json', self.root / 'states', self.root / '.lemvo-receipts')
+            self.assertFalse(je.pending(self.root / '.lemvo-receipts'))
+            marker.unlink()
+            with patch.object(time, 'time', return_value=t0 + 317):
+                self.assertEqual(owner.pending_terminals([job]), [])
+            marker.write_text('{"status":"failed","exit_code":2}')
+            corrected = owner.pending_terminals([job])
+            self.assertEqual(corrected[0]['observation'], 'failed_marker')
+            self.assertEqual(corrected[0]['supersedes'], ready[0]['signature'])
+            self.assertTrue(je.pending(self.root / '.lemvo-receipts'))
+
+    def test_v371_native_consumed_legacy_signature_is_not_replayed(self):
+        child = self.sleeper()
+        job = self.register(child, job_id='old', done=['DONE'])
+        (self.root / 'DONE').write_text('done')
+        owner = owner_mod.Owner(self.root)
+        owner.state['consumed']['old'] = owner_mod.terminal(job)['signature']
+        self.assertEqual([], owner.pending_terminals([job]))
+        (self.root / 'DONE').touch()
+        self.assertEqual([], owner.pending_terminals([job]))
+
+    def test_v371_wait_hook_matches_owner_and_records_without_consuming(self):
+        producer = self.sleeper()
+        job = self.register(producer, job_id='handoff', done=['done.json'])
+        owner = owner_mod.Owner(self.root)
+        je = owner._load_job_events()
+        td = self.root / 'turn'
+        td.mkdir()
+        marker = self.root / 'done.json'
+        marker.write_text('{"status":"succeeded", "metrics":{"score":0}}')
+        with patch.dict(os.environ, LEMVO_TURN_DIR=str(td)):
+            first = self.runtime.wait({}, [job], 'pretool')
+        key = first['event_key']
+        self.assertIn(key, je.load(td / 'observed-terminals.json'))
+        self.assertEqual(owner.pending_terminals([job])[0]['signature'], key)
+        marker.touch()
+        self.assertEqual('already_delivered', self.runtime.wait({}, [job], 'pretool')['state'])
+        je.atomic(td / 'work-result.json', dict(status='completed', handled_events=[key]))
+        self.assertEqual(je.confirm_observed(td, self.root / '.lemvo-receipts'), 1)
+        self.assertEqual([], owner.pending_terminals([job]))
+        marker.write_text('{"status":"succeeded", "metrics":{"score":1}}')
+        second = self.runtime.wait({}, [job], 'pretool')
+        self.assertNotEqual(second['event_key'], key)
+        self.assertEqual(owner.pending_terminals([job])[0]['signature'], second['event_key'])
 
     def test_valid_intermediate_json_is_not_completion(self):
         producer = self.sleeper()
@@ -724,6 +793,60 @@ else:
         self.assertFalse((nr_root / '.lemvo-jobs.json').exists())
         nr_comp.write_text('{"baseline": 0.5}\n{"cand": 0.6}\n', encoding='utf-8')
         self.assertNotEqual(nr_owner.science_fingerprint(), fp1)
+
+    def test_native_spawn_reuses_readonly_task_summary_without_prepare_side_effects(self):
+        ro_root = self.root / 'ro_summary'
+        ro_root.mkdir()
+        (ro_root / '.lemvo-receipts').mkdir()
+        (ro_root / 'research-state.yaml').write_text(
+            'project:\n  objective: Compare cache eviction policies\nresearch_plan:\n  stage: exploration\n',
+            encoding='utf-8',
+        )
+        rp = ro_root / '.lemvo-receipts' / 'job-event-r1.json'
+        rp.write_text(json.dumps({
+            'schema': 'lemvo-job-receipt',
+            'trigger': 'job-terminal',
+            'status': 'succeeded',
+            'run_id': 'cmp-1',
+            'event_key': 'ek-ro-1',
+            'consumed': False,
+            'result': [
+                {'exp_id': 'lru', 'eval_contract': 'trace-a', 'split': 'dev', 'metric_name': 'hit_rate',
+                 'n': 500, 'status': 'completed', 'metrics': {'hit_rate': 0.71, 'latency_ms': 2.0}},
+                {'exp_id': 's3fifo', 'eval_contract': 'trace-a', 'split': 'dev', 'metric_name': 'hit_rate',
+                 'n': 500, 'status': 'completed', 'baseline_exp_id': 'lru',
+                 'metrics': {'hit_rate': 0.76, 'latency_ms': 1.8}},
+            ],
+        }), encoding='utf-8')
+        fake_cli = ro_root / 'fake-cli.py'
+        fake_cli.write_text(
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'out_path = sys.argv[1]\n'
+            'prompt = sys.argv[sys.argv.index("-p") + 1]\n'
+            'sid = sys.argv[sys.argv.index("--resume") + 1]\n'
+            'Path(out_path).write_text(json.dumps({"prompt": prompt}), encoding="utf-8")\n'
+            'print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": sid}))\n',
+            encoding='utf-8',
+        )
+        captured = ro_root / 'captured.json'
+        owner = owner_mod.Owner(ro_root, launcher=[sys.executable, str(fake_cli), str(captured)], engine='claude', session_id=SID)
+        # Terminal deliveries arrive as event references. The receipts argument is for milestones.
+        event = dict(job_id='cmp-1', receipt_file=rp.name, signature='ek-ro-1', status='succeeded')
+        self.assertEqual([], owner._summary_receipts([dict(event, signature='old')], []))
+        self.assertEqual(1, len(owner._summary_receipts([event, event], [])))
+        self.assertFalse(json.loads(rp.read_text(encoding='utf-8'))['consumed'])
+        owner.spawn('lemvo_job_terminal', events=[event])
+        owner.child.wait(timeout=12)
+        owner.consume_stream()
+        self.assertTrue(owner.settle_exit())
+        prompt_txt = json.loads(captured.read_text(encoding='utf-8'))['prompt']
+        self.assertIn('Read-only task & evidence summary:', prompt_txt)
+        self.assertIn('Compare cache eviction policies', prompt_txt)
+        self.assertIn('s3fifo minus lru: hit_rate +0.05', prompt_txt)
+        self.assertTrue(json.loads(rp.read_text(encoding='utf-8'))['consumed'])
+        self.assertFalse((ro_root / 'turns').exists())
+        self.assertFalse((ro_root / '.lemvo-context-state.json').exists())
 
 
 def read_calls(root):

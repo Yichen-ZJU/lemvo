@@ -30,12 +30,20 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as _lc
 _SUPPORT_MOD_CACHE = {}
+_WORK_UNIT_MOD_CACHE = {}
 
 
 def _load_runtime_support():
     try:
         return _lc.load_sibling(__file__, 'runtime-support.py', _SUPPORT_MOD_CACHE)
     except OSError:
+        return None
+
+
+def _load_work_unit():
+    try:
+        return _lc.load_sibling(__file__, 'work-unit.py', _WORK_UNIT_MOD_CACHE)
+    except (OSError, ImportError):
         return None
 
 
@@ -257,6 +265,7 @@ class Owner:
         self.state['engine'] = engine
         self.child = None
         self.cli = None
+        self._active_registered_job = False
         self.partial = b''
         self.tools = {}
         self.useful = False
@@ -445,6 +454,8 @@ class Owner:
             return None
         rid = nj.get('run_id') or nj.get('job_id') or nj.get('label') or nj.get('name')
         out = dict(nj)
+        if nj.get('source_job_id'):
+            out['job_id'] = nj['source_job_id']
         if rid and not out.get('run_id'):
             out['run_id'] = rid
         if nj.get('label') and not out.get('name'):
@@ -669,8 +680,22 @@ class Owner:
                 f_files = _resolve_marker_list(j, 'failed_files', ('failed_file', 'failed_path'))
                 raw_jid = str(j.get('job_id') or '').strip()
                 raw_rid = str(j.get('run_id') or '').strip()
+                binding = {k: j[k] for k in ('project_uid', 'run_uid', 'attempt_uid', 'attempt_id', 'arm_id',
+                                             'requested_config', 'auto_job_id') if j.get(k) is not None}
+                binding.update({k: j[k] for k in _lc.JOB_ROUTING_KEYS if j.get(k) is not None})
+                if raw_jid and raw_rid and raw_jid != raw_rid:
+                    binding.update(source_job_id=raw_jid, run_id=raw_rid)
+                if str(x['pid']) == str(j.get('resume_pid')):
+                    for key in ('attempt_id', 'attempt_uid'):
+                        if j.get('resume_' + key):
+                            binding[key] = j['resume_' + key]
                 existing_key = raw_jid if raw_jid in merged else (raw_rid if raw_rid in merged else None)
                 if existing_key:
+                    if (str(merged[existing_key].get('pid')) == str(x['pid']) and
+                            str(merged[existing_key].get('start')) == str(x['start']) and
+                            any(merged[existing_key].get(k) != v for k, v in binding.items())):
+                        merged[existing_key].update(binding)
+                        changed = True
                     cur_rf = merged[existing_key].get('result_files') or []
                     if cur_rf != r_files:
                         upd = dict(merged[existing_key])
@@ -687,6 +712,9 @@ class Owner:
                     done_files=d_files,
                     failed_files=f_files,
                     source_path=str(self.root / '.lemvo-jobs.json'))
+                cand.update(binding)
+                if j.get('arm_id') is not None:
+                    cand['job_id'] += ':' + str(j['arm_id'])
                 if raw_rid or raw_jid:
                     cand['run_id'] = raw_rid or raw_jid
                 if r_files:
@@ -705,12 +733,81 @@ class Owner:
             return [j for j in merged.values() if not j.get('verification_only')]
 
     def pending_terminals(self, jobs):
+        je = self._load_job_events()
+        if je is not None and hasattr(je, 'terminal_identity'):
+            entries = [self._to_job_event_entry(j) for j in jobs]
+            for entry in entries:
+                entry.setdefault('source', 'event-wait')
+            rows = [je.classify(entry) for entry in entries]
+            rdir = self.root / '.lemvo-receipts'
+            versions = je.publish(rows, rdir, entries)
+            self._active_registered_job = any(
+                r.get('producer_alive') or r['status'] in ('running', 'exit_pending') for r in rows)
+            out = []
+            for job, row in zip(jobs, rows):
+                pair = versions.pop(je.terminal_identity(row), None)
+                if not pair:
+                    continue
+                path, rec = pair
+                if rec.get('consumed'):
+                    continue
+                key = rec['event_key']
+                last = self.state['consumed'].get(job['job_id'])
+                # Old signatures used path + mtime. Honor a prior successful
+                # dispatch only if its original marker signature still matches.
+                if last == key or (last and rec.get('terminal_revision', 1) == 1
+                                   and (terminal(job) or {}).get('signature') == last):
+                    self._ack_terminal(path.name, key)
+                    continue
+                kind = ('done_marker' if rec['status'] == 'succeeded' else
+                        'failed_marker' if rec['status'] == 'failed' and je.confirmable(rec) else
+                        'producer_exited')
+                event = dict(job_id=job['job_id'], observation=kind, signature=key,
+                             producer=dict(pid=row.get('pid'), start=row.get('pid_start')),
+                             receipt_file=path.name, status=rec['status'])
+                if rec.get('supersedes_event_key'):
+                    event['supersedes'] = rec['supersedes_event_key']
+                out.append(event)
+            return out
         out = []
+        self._active_registered_job = False
         for job in jobs:
             event = terminal(job)
+            if not event:
+                self._active_registered_job = True
             if event and self.state['consumed'].get(job['job_id']) != event['signature']:
                 out.append(event)
         return out
+
+    def _summary_receipts(self, events, receipt_items):
+        """Read only the terminal revisions being delivered, without altering acknowledgement."""
+        rows = [r for _, r in receipt_items if isinstance(r, dict)]
+        seen = {r.get('event_key') for r in rows}
+        for event in events or ():
+            if not isinstance(event, dict):
+                continue
+            name, key = event.get('receipt_file'), event.get('signature')
+            if (not isinstance(name, str) or Path(name).name != name
+                    or not name.startswith('job-event-') or not key or key in seen):
+                continue
+            path = self.root / '.lemvo-receipts' / name
+            rec = None if path.is_symlink() else read(path, None)
+            if (isinstance(rec, dict) and rec.get('event_key') == key
+                    and rec.get('trigger') == 'job-terminal' and not rec.get('consumed')):
+                rows.append(rec)
+                seen.add(key)
+        return rows
+
+    def _ack_terminal(self, name, key):
+        if not name or Path(name).name != name or not name.startswith('job-event-'):
+            return
+        directory = self.root / '.lemvo-receipts'
+        with _lc.locked_file(directory / '.events.lock'):
+            path = directory / name
+            rec = read(path, None)
+            if isinstance(rec, dict) and rec.get('event_key') == key and not rec.get('consumed'):
+                rec['consumed'] = True
+                save(path, rec)
 
     def pending_wake(self):
         event = read(self.runtime / 'wake.json')
@@ -873,6 +970,7 @@ class Owner:
                 archive.mkdir(exist_ok=True)
                 path.replace(archive / name)
         for event in delivery.get('events', []):
+            self._ack_terminal(event.get('receipt_file'), event['signature'])
             self.state['consumed'][event['job_id']] = event['signature']
         if delivery.get('wake'):
             self.state.setdefault('consumed_wakes', []).append(delivery['wake']['event_id'])
@@ -1145,6 +1243,17 @@ class Owner:
         if self.adopt():
             return
         sid = valid_session_id(self.state.get('session_id'))
+        # Never acknowledge a terminal that was cut off while rendering the
+        # prompt. Undelivered versions remain visible on the next owner pass.
+        if events:
+            batch, total = [], 2
+            for ev in events:
+                size = len(json.dumps(ev, ensure_ascii=False)) + 2
+                if batch and total + size > 10000:
+                    break
+                batch.append(ev)
+                total += size
+            events = batch
         receipt_items = list(receipts or [])
         receipt_summary_text = ''
         delivery_plan = {'fully_delivered_keys': [], 'fully_delivered_paths': [], 'partial_ids': {}}
@@ -1170,12 +1279,25 @@ class Owner:
                 at=time.time(),
             )
             save(self.path, self.state)
-        brief = json.dumps(events or [], ensure_ascii=False)[:10000]
+        brief = json.dumps(events or [], ensure_ascii=False)
+        wu_summary_text = ''
+        wu = _load_work_unit()
+        if wu is not None and hasattr(wu, 'readonly_task_summary'):
+            try:
+                ro = wu.readonly_task_summary(
+                    self.root,
+                    pending_receipts=self._summary_receipts(events, receipt_items),
+                    user_guidance=selected,
+                )
+                if isinstance(ro, dict) and ro.get('summary_text'):
+                    wu_summary_text = str(ro['summary_text']).strip()
+            except Exception:
+                wu_summary_text = ''
         prompt = (
             'Runtime event continuation, SAME original research workspace/session. '
             'Reason: ' + reason + '. Event observations: ' + brief + '. '
             'A producer exit or marker is not proof of scientific success: inspect actual '
-            'result/failed receipts once, preserve completed stages and adopt live work. '
+            'result/failed receipts in .lemvo-receipts once, preserve completed stages and adopt live work. '
             'Follow the user’s objective, instructions and assigned work. For open research, '
             'use the result to choose the next action: carry forward a useful approach or '
             'replace it when it cannot address the observed problem. The last suggested '
@@ -1183,6 +1305,8 @@ class Owner:
             'register real producer identities/DONE/FAILED using the runtime wait tools '
             'and park without timed model polling. Do not terminate other jobs. '
             'Runtime owner—not the model—will wake this same session on the next event.')
+        if wu_summary_text:
+            prompt += '\nRead-only task & evidence summary:\n' + wu_summary_text
         if receipt_items:
             prompt += '\nRuntime milestone/advisory receipts: ' + receipt_summary_text
         if wake:
@@ -1358,7 +1482,7 @@ class Owner:
                             continue
                         # Only an actual repair dispatch spends the one repair.
                         # A watch-only job turn parks without a second model call.
-                        if any(terminal(j) is None for j in jobs):
+                        if self._active_registered_job:
                             self.state['handoff_repair_used'] = False
                     idle_fp = self.science_fingerprint()
                     self.status('waiting_event', idle_fingerprint=idle_fp)
@@ -1427,7 +1551,7 @@ class Owner:
                     self.status('cpu_backoff')
                 else:
                     current = self.science_fingerprint()
-                    active = any(terminal(j) is None for j in jobs)
+                    active = self._active_registered_job
                     if current != idle_fp:
                         idle_fp = current
                         self.state['handoff_repair_used'] = False

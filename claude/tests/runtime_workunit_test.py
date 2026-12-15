@@ -180,7 +180,11 @@ class WorkUnits(unittest.TestCase):
         self.assertIn('Run pre-run planned crop tweak', r_packet['previously_suggested_next_task']['suggestion'])
         self.assertNotIn('objective', r_packet)
         self.assertIn('First harvest the delivered results with their conditions.', r_prompt)
-        self.assertIn('Run pre-run planned crop tweak', work.load(Path('turns/t_receipt')/'work-unit.json')['objective'])
+        self.assertEqual(r_prompt.count('First harvest'), 1)
+        r_unit = work.load(Path('turns/t_receipt')/'work-unit.json')
+        self.assertEqual(r_unit['objective_source'], 'open-evidence-handoff')
+        self.assertIn('Solve long-chain visual drift', r_unit['objective'])
+        self.assertIn('Run pre-run planned crop tweak', r_unit['previously_suggested_next_task']['suggestion'])
 
         # autoloop-reference.sh cold-start summary has no leftover n<=64 / FakePolicy mandate
         auto_sh = MODULE.with_name('autoloop-reference.sh')
@@ -617,13 +621,16 @@ class WorkUnits(unittest.TestCase):
                 os.environ['LEMVO_RESOURCE_WAKE'] = old_wake
         unit = work.load(self.td / 'work-unit.json')
         self.assertEqual(unit['kind'], 'experiment')
-        self.assertIn('Run seed-42 eval of fixed paircon', unit['objective'])
+        self.assertEqual(unit['objective_source'], 'open-evidence-handoff')
+        self.assertIn('Top objective', unit['objective'])
+        self.assertIn('Run seed-42 eval of fixed paircon', unit['previously_suggested_next_task']['suggestion'])
         self.assertEqual(len(unit['delivered_receipts']), 1)
         self.assertEqual(unit['delivered_receipts'][0]['result_file'], 'metrics.json')
         prompt = self.output.read_text(encoding='utf-8')
         self.assertIn('DELIVERED JOB RECEIPTS', prompt)
         self.assertIn('0.78', prompt)
-        self.assertIn('First harvest the measured outcomes with their conditions', prompt)
+        self.assertIn('First harvest the delivered results with their conditions', prompt)
+        self.assertEqual(prompt.count('First harvest'), 1)
         self.assertIn('keep or rewrite your proposed next_task', prompt)
         self.assertIn('Follow current user guidance and assigned replications', prompt)
         self.assertIn('In guided mode, return the proposed next move to the user', prompt)
@@ -668,6 +675,177 @@ class WorkUnits(unittest.TestCase):
         self.previous(successful_turns=3, ended_epoch=time.time() - 7200)
         self.assertEqual(self.prepare(Path('turns/t6'))['session_action'], 'resume')
 
+
+    def test_multiline_plain_scalar_quote_roundtrip_and_monotonic_accounting(self):
+        import shutil, subprocess, sys
+        helper_src = HERE.parent / 'skills/research-orchestrator/templates/autoloop-helper.py'
+        if not helper_src.is_file():
+            helper_src = HERE / 'autoloop-helper.py'
+        Path('research-state.yaml').write_text((
+            "campaign_status: ACTIVE\n"
+            "project:\n"
+            "  status: ACTIVE\n"
+            "  objective: Improve Qwen3-VL-8B-Instruct's selective response\n"
+            "    across paired images\n"
+            "prep:\n"
+            "  prep_turns: 2\n"
+            "  last_artifact_sha: sha_keep_1\n"
+            "  last_informative_observation: Seed-2 baseline: 260/299/221\n"
+            "    legs: CV-Bench 86.24%\n"
+            "  last_seen_observation: prev\n"
+            "total:\n"
+            "  total_turns: 4\n"
+            "  total_wall_time_min: 10.5\n"
+            "  total_tokens_in: 500\n"
+            "  total_tokens_out: 80\n"
+            "budget:\n"
+            "  unit: usd\n"
+            "  used: 1.25\n"
+            "  total_cap: 10.0\n"
+        ), encoding='utf-8')
+        fields = work.state_fields()
+        self.assertIn("Qwen3-VL-8B-Instruct's", fields['project.objective'])
+        self.assertIn('across paired images', fields['project.objective'])
+        self.assertIn('legs: CV-Bench 86.24%', fields['prep.last_informative_observation'])
+
+        td = Path('turns/t_mono')
+        td.mkdir(parents=True)
+        env = dict(os.environ, LEMVO_TURN_DIR=str(td), LEMVO_PROGRESS_RECORD=str(td / 'prog.json'))
+        (td / 'prog.json').write_text(json.dumps({'progress': False, 'neutral': False}), encoding='utf-8')
+        subprocess.run([sys.executable, str(helper_src), 'prepare'], env=env, check=True, stdout=subprocess.PIPE)
+        self.assertTrue((td / '.pre-turn-accounting.json').is_file())
+
+        # Simulate stale state overwrite + colon-rich multiline scalar during turn
+        Path('research-state.yaml').write_text((
+            "campaign_status: ACTIVE\n"
+            "project:\n"
+            "  status: ACTIVE\n"
+            "prep:\n"
+            "  prep_turns: 2\n"
+            "  last_artifact_sha: none\n"
+            "  last_informative_observation: >-\n"
+            "    Harvest: 260/299/221\n"
+            "    legs: CV-Bench 86.24%\n"
+            "  last_seen_observation: stale unquoted line\n"
+            "    orphan_continuation_line\n"
+            "total:\n"
+            "  total_turns: 1\n"
+            "  total_wall_time_min: 1.0\n"
+            "  total_tokens_in: 50\n"
+            "  total_tokens_out: 10\n"
+            "budget:\n"
+            "  unit: usd\n"
+            "  used: 0.25\n"
+            "  total_cap: 10.0\n"
+        ), encoding='utf-8')
+        (td / 'prog.json').write_text(json.dumps({'progress': True, 'neutral': False}), encoding='utf-8')
+        subprocess.run([sys.executable, str(helper_src), 'settle'], env=env, check=True, stdout=subprocess.PIPE)
+        subprocess.run([sys.executable, str(helper_src), 'account', '60', '100', '20'], env=env, check=True, stdout=subprocess.PIPE)
+        subprocess.run([sys.executable, str(helper_src), 'budget-add', '0.5'], env=env, check=True, stdout=subprocess.PIPE)
+
+        out_text = Path('research-state.yaml').read_text(encoding='utf-8')
+        self.assertNotIn('orphan_continuation_line', out_text)
+        try:
+            import yaml
+            parsed = yaml.safe_load(out_text)
+            self.assertEqual(parsed['total']['total_turns'], 5)
+            self.assertAlmostEqual(parsed['total']['total_wall_time_min'], 11.5)
+            self.assertEqual(parsed['total']['total_tokens_in'], 600)
+            self.assertEqual(parsed['total']['total_tokens_out'], 100)
+            self.assertAlmostEqual(parsed['budget']['used'], 1.75)
+            self.assertEqual(parsed['prep']['last_artifact_sha'], 'sha_keep_1')
+            self.assertIn('legs: CV-Bench 86.24%', parsed['prep']['last_seen_observation'])
+        except ImportError:
+            self.assertIn('total_turns: 5', out_text)
+            self.assertIn('total_tokens_in: 600', out_text)
+            self.assertIn('used: 1.75', out_text)
+            self.assertIn('last_artifact_sha: sha_keep_1', out_text)
+
+    def test_glm54_zero_stream_assistant_with_result_fallback_context_observation(self):
+        p = self.td / 'engine-stdout.jsonl'
+        events = [
+            {'type': 'assistant', 'message': {'usage': {'input_tokens': 0, 'output_tokens': 0}}},
+            {'type': 'assistant', 'message': {'usage': {'input_tokens': 0, 'output_tokens': 0}}},
+            {'type': 'result', 'num_turns': 23, 'usage': {
+                'input_tokens': 265861,
+                'cache_read_input_tokens': 3566912,
+                'cache_creation_input_tokens': 0,
+                'output_tokens': 17535,
+            }},
+        ]
+        p.write_text('\n'.join(json.dumps(e) for e in events), encoding='utf-8')
+        obs = work.observe_request_context(p)
+        self.assertIsNotNone(obs)
+        self.assertEqual(obs['scope'], 'per_request')
+        self.assertEqual(obs['basis'], 'claude-result-zero-stream-fallback')
+        self.assertEqual(obs['input_tokens'], (265861 + 3566912) // 23)
+
+    @unittest.skipIf(os.name == "nt", "requires Linux release symlinks, Bash, and a simulated GPU pool")
+    def test_lemvo_run_auto_forward_doctor_and_gpu_pool_sync(self):
+        import hashlib, shutil, subprocess, sys
+        tpl_dir = HERE.parent / 'skills/research-orchestrator/templates'
+        if not (tpl_dir / 'lemvo-run.sh').is_file():
+            return
+        fake_home = Path(self.tmp.name) / 'fake_home'
+        lemvo_home = fake_home / '.lemvo'
+        old_tpl = lemvo_home / 'releases/rel-old/templates'
+        cur_tpl = lemvo_home / 'releases/rel-cur/templates'
+        shutil.copytree(tpl_dir, old_tpl)
+        shutil.copytree(tpl_dir, cur_tpl)
+        with (old_tpl / 'lemvo-run.sh').open('a', encoding='utf-8') as fh:
+            fh.write('\n# old-release-marker\n')
+        (lemvo_home / 'current').symlink_to(lemvo_home / 'releases/rel-cur')
+        (lemvo_home / 'lemvo-run.sh').symlink_to(lemvo_home / 'current/templates/lemvo-run.sh')
+        proj = Path(self.tmp.name) / 'proj_doc'
+        proj.mkdir()
+
+        env = dict(os.environ, HOME=str(fake_home), LEMVO_HOME=str(lemvo_home))
+        env.pop('LEMVO_AUTO_FORWARDED', None)
+        env.pop('LEMVO_PIN_RELEASE', None)
+        r_fwd = subprocess.run(
+            ['bash', str(old_tpl / 'lemvo-run.sh'), 'doctor', str(proj)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        doc_fwd = json.loads(r_fwd.stdout)
+        cur_sha = hashlib.sha256((cur_tpl / 'lemvo-run.sh').read_bytes()).hexdigest()
+        self.assertEqual(doc_fwd['sha256'], cur_sha)
+        self.assertEqual(Path(doc_fwd['resolved_controller']).resolve(), (cur_tpl / 'lemvo-run.sh').resolve())
+        self.assertEqual(doc_fwd['invoked_controller'], str(lemvo_home / 'lemvo-run.sh'))
+
+        env_pin = dict(env, LEMVO_PIN_RELEASE='1')
+        r_pin = subprocess.run(
+            ['bash', str(old_tpl / 'lemvo-run.sh'), 'doctor', str(proj)],
+            env=env_pin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        doc_pin = json.loads(r_pin.stdout)
+        old_sha = hashlib.sha256((old_tpl / 'lemvo-run.sh').read_bytes()).hexdigest()
+        self.assertEqual(doc_pin['sha256'], old_sha)
+        self.assertEqual(Path(doc_pin['resolved_controller']).resolve(), (old_tpl / 'lemvo-run.sh').resolve())
+
+        pool_dir = fake_home / '.local/state/lemvo/gpu-pool'
+        pool_dir.mkdir(parents=True)
+        pstat = Path('/proc/%d/stat' % os.getpid()).read_text()
+        pstart = pstat[pstat.rfind(')') + 2:].split()[19]
+        (pool_dir / 'daemon.json').write_text(json.dumps({'pid': os.getpid(), 'start': pstart}), encoding='utf-8')
+        # Active external consumer via own_active must prevent idle pause
+        (pool_dir / 'status.json').write_text(json.dumps({'held': ['GPU-0'], 'own_active': ['GPU-0'], 'waiting_requests': 0}), encoding='utf-8')
+        env_pool = dict(env, LEMVO_GPU_POOL_STATE=str(pool_dir))
+        r_busy = subprocess.run(
+            [sys.executable, str(cur_tpl / 'runtime-support.py'), 'gpu-pool-sync', 'idle'],
+            cwd=str(proj), env=env_pool, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        self.assertNotIn('gpu-pool-auto-paused', r_busy.stdout)
+        self.assertFalse((pool_dir / 'stop').exists())
+        # Idle pool with held GPUs must auto-pause cleanly
+        (pool_dir / 'status.json').write_text(json.dumps({'held': ['GPU-0'], 'own_active': [], 'assigned': [], 'starting': [], 'waiting_requests': 0}), encoding='utf-8')
+        r_idle = subprocess.run(
+            [sys.executable, str(cur_tpl / 'runtime-support.py'), 'gpu-pool-sync', 'idle'],
+            cwd=str(proj), env=env_pool, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+        )
+        self.assertIn('gpu-pool-auto-paused', r_idle.stdout)
+        self.assertTrue((pool_dir / 'stop').is_file())
+        self.assertTrue((pool_dir / 'auto-paused.json').is_file())
+
     def test_resume_open_choice_without_next_task_still_surfaces_recorded_observation(self):
         Path('research-state.yaml').write_text(
             'project:\n  objective: Improve writeback behavior\n'
@@ -693,7 +871,7 @@ class WorkUnits(unittest.TestCase):
         work.prepare(t2, self.input, t2 / 'context-prompt.md', 'codex', '.autoloop-session-id')
         self.assertNotIn('Recorded observation', (t2 / 'context-prompt.md').read_text(encoding='utf-8'))
 
-    def test_live_sibling_job_without_status_field_keeps_assignment_bound_on_receipt(self):
+    def test_live_sibling_without_status_protects_job_but_allows_interpretation(self):
         proc_stat = Path('/proc/%d/stat' % os.getpid())
         if not proc_stat.is_file():
             self.skipTest('requires /proc for live sibling PID check')
@@ -723,17 +901,22 @@ class WorkUnits(unittest.TestCase):
 
         # 1) Direct check without .lemvo-job-states.json (uses job-events.classify)
         d1 = _prep('t_direct')
-        self.assertNotIn('previously_suggested_next_task', (d1 / 'context-prompt.md').read_text(encoding='utf-8'))
-        self.assertEqual(work.load(d1 / 'work-unit.json')['objective'], 'Harvest A while monitoring live B')
+        self.assertIn('previously_suggested_next_task', (d1 / 'context-prompt.md').read_text(encoding='utf-8'))
+        self.assertIn('Protect live siblings', (d1 / 'context-prompt.md').read_text(encoding='utf-8'))
+        u1 = work.load(d1 / 'work-unit.json')
+        self.assertEqual(u1['objective_source'], 'open-evidence-handoff')
+        self.assertEqual(u1['previously_suggested_next_task']['suggestion'], 'Harvest A while monitoring live B')
 
         # 2) Formal reconciliation check with .lemvo-job-states.json
         je_mod = work._load_job_events_module()
         self.assertIsNotNone(je_mod)
         je_mod.reconcile('.lemvo-jobs.json', '.lemvo-job-states.json', '.lemvo-receipts')
         d2 = _prep('t_reconciled')
-        self.assertNotIn('previously_suggested_next_task', (d2 / 'context-prompt.md').read_text(encoding='utf-8'))
+        self.assertIn('previously_suggested_next_task', (d2 / 'context-prompt.md').read_text(encoding='utf-8'))
+        self.assertEqual(work.load('.lemvo-jobs.json'), [job_a, job_b])
+        self.assertTrue(proc_stat.is_file())
 
-        # 3) Once live sibling B finishes/leaves registry, receipt opens free next-task choice
+        # 3) Finishing B removes the parallel caution without changing A's eligibility.
         self.write('.lemvo-jobs.json', [job_a])
         je_mod.reconcile('.lemvo-jobs.json', '.lemvo-job-states.json', '.lemvo-receipts')
         d3 = _prep('t_all_done')
@@ -882,7 +1065,6 @@ class WorkUnits(unittest.TestCase):
         )
         calls2 = [json.loads(line)['message'] for line in (proj / '.test-calls.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertIn('Custom caller guidance must remain verbatim.', calls2[-1])
-
 
     def test_v308_partial_dag_handoff_and_on_demand_pi_arbiter(self):
         Path('.lemvo-strategy-policy.json').write_text(json.dumps({'pi_arbiter_mode': 'on_demand'}), encoding='utf-8')
@@ -1096,7 +1278,6 @@ class WorkUnits(unittest.TestCase):
         self.assertIn('previously_suggested_next_task', pkt)
         self.assertIn('DECISION-POINT MILESTONE RULE', prompt_txt)
         self.assertIn('PARALLEL DAG HANDOFF RULE', prompt_txt)
-
 
     def test_v3010_pi_cache_full_objective_and_reconciled_terminal_invalidation(self):
         Path('logs').mkdir(parents=True, exist_ok=True)

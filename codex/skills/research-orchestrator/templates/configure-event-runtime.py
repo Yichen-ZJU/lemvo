@@ -166,26 +166,41 @@ def install_runtime(root, engine, templates, disabled=False, enable=False):
         return finish('helper_missing', 'event-wait.py unavailable; settings were not changed.')
     try:
         payload = source.read_bytes()
-        digest = hashlib.sha256(payload).hexdigest()
+        # Install a complete immutable hook. The CLI can be launched with an
+        # unrelated cwd and no template directory on PYTHONPATH.
+        files = {source.name: payload}
+        if b'import lemvo_common' in payload:
+            for name in ('lemvo_common.py', 'job-events.py', 'research-evidence.py'):
+                dep = templates / name
+                if not dep.is_file():
+                    return finish('helper_missing', name + ' unavailable; settings were not changed.')
+                files[name] = dep.read_bytes()
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
         result['source_path'] = str(source)
-        result['source_sha256'] = digest
+        result['source_sha256'] = hashes[source.name]
         versions = runtime_root / 'runtime'
         versions.mkdir(parents=True, exist_ok=True)
         version = versions / digest
         script = version / 'event-wait.py'
+        def matches():
+            return all((version / name).is_file() and not (version / name).is_symlink()
+                       and (version / name).read_bytes() == data for name, data in files.items())
         if version.exists():
-            if not script.is_file() or hashlib.sha256(script.read_bytes()).hexdigest() != digest:
+            if not matches():
                 return finish('version_mismatch', 'Existing immutable runtime version differs; not overwritten.')
         else:
             staging = Path(tempfile.mkdtemp(prefix='.stage-', dir=str(versions)))
             try:
-                (staging / 'event-wait.py').write_bytes(payload)
+                for name, data in files.items():
+                    (staging / name).write_bytes(data)
                 atomic_json(staging / 'version.json', {'source_path': str(source),
-                            'sha256': digest, 'created_utc': utc_now()})
+                            'sha256': hashes[source.name], 'files': hashes,
+                            'bundle_sha256': digest, 'created_utc': utc_now()})
                 try:
                     os.rename(str(staging), str(version))
                 except OSError:
-                    if not script.is_file() or hashlib.sha256(script.read_bytes()).hexdigest() != digest:
+                    if not matches():
                         raise
             finally:
                 if staging.exists():

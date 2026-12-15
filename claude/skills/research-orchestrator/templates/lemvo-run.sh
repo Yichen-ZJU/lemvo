@@ -321,17 +321,29 @@ pending_receipt_paths() {  # Read only; also used to wake a settled idle worker.
 }
 consume_receipts_snapshot() {  # 未消费回执 → 合并消息路径；只取前 20 且只确认这 20
   local f out
-  f=$(pending_receipt_paths)
-  [ -z "$f" ] && return 1
-  out=$(mktemp)
-  echo "$f" > "$out.list"
-  python3 "$RUNTIME_SUPPORT" receipts-format "$out" $f || { rm -f "$out" "$out.list"; return 1; }
+  local -a paths
+  f=$(pending_receipt_paths) || return 1
+  [ -n "$f" ] || return 0
+  out=$(mktemp) || return 1
+  printf '%s\n' "$f" > "$out.list" || return 1
+  mapfile -t paths < "$out.list" || return 1
+  python3 "$RUNTIME_SUPPORT" receipts-format "$out" "${paths[@]}" || { rm -f "$out" "$out.list"; return 1; }
   echo "$out"
 }
 mark_receipts_consumed() {  # 只确认 $1 清单内的（本批成功后才确认）
   local listf="${1:-}"
   [ -z "$listf" ] && return 0
   python3 "$RUNTIME_SUPPORT" receipts-consume "$listf"
+}
+confirm_receipt_batch() {
+  local turn_dir="$1"
+  if [ -s "$turn_dir/job-batch.list" ]; then
+    mark_receipts_consumed "$turn_dir/job-batch.list" || return 1
+  fi
+  if [ -s "$turn_dir/work-result.json" ] && grep -q '"handled_events"' "$turn_dir/work-result.json"; then
+    python3 "$JOB_EVENTS" confirm-observed "$turn_dir" "$RECEIPTS" >/dev/null || return 1
+  fi
+  return 0
 }
 
 # ── steer 队列快照（只扫已原子发布的不可变文件）──
@@ -396,7 +408,7 @@ recover_turns() {
         python3 "$RUNTIME_SUPPORT" delivery superseded "$td/steer-superseded.list" "$(basename "$td")"
         steer_archive_consumed "$td/steer-superseded.list"
       }
-    [ -f "$td/job-batch.list" ] && mark_receipts_consumed "$td/job-batch.list"
+    confirm_receipt_batch "$td" || { rm -f "$plan"; return 1; }
     python3 "$RUNTIME_SUPPORT" recovery-mark "$td" settled confirmed || { rm -f "$plan"; return 1; }
   done < "$plan"
   rm -f "$plan"
@@ -422,7 +434,8 @@ confirm_turn() {  # 本批成功后：归档 steer、确认回执、合并 job/s
   # Use the same order as recovery. Commit the wait before the settled marker.
   python3 "$RUNTIME_IDLE" settle "$TD" >/dev/null || return 1
   [ -n "${MSG_FILE:-}" ] && python3 "$RUNTIME_SUPPORT" delivery delivered "$MSG_FILE.slist" "${TURN_ID:-}"
-  [ -n "${MSG_FILE:-}" ] && { steer_archive_consumed "$MSG_FILE.slist"; mark_receipts_consumed "$MSG_FILE.rlist"; }
+  [ -n "${MSG_FILE:-}" ] && steer_archive_consumed "$MSG_FILE.slist"
+  confirm_receipt_batch "$TD" || return 1
   if [ -n "${TD:-}" ] && [ -f "$TD/steer-superseded.list" ]; then
     python3 "$RUNTIME_SUPPORT" delivery superseded "$TD/steer-superseded.list" "${TURN_ID:-}"
     steer_archive_consumed "$TD/steer-superseded.list"
@@ -436,22 +449,29 @@ assemble_step_message() {  # 设置 MSG_FILE（可空）与 TD 引用清单
   USER_MSG_SOURCE=""
   local SNAP RCPT
   SNAP=$(steer_snapshot) || return 4
-  RCPT=$(consume_receipts_snapshot || true)
+  RCPT=$(consume_receipts_snapshot) || return 4
+  if [ -n "${TD:-}" ]; then
+    : > "$TD/job-batch.list" || return 4
+    if [ -n "$RCPT" ]; then
+      cp "$RCPT" "$TD/receipt-input.md" || return 4
+      cp "$RCPT.list" "$TD/job-batch.list" || return 4
+    fi
+  fi
   if [ -n "$SNAP" ] && [ -n "$RCPT" ]; then
-    MSG_FILE=$(mktemp); cat "$RCPT" "$SNAP" > "$MSG_FILE"
-    cp "$RCPT.list" "$MSG_FILE.rlist"; cp "$SNAP.list" "$MSG_FILE.slist"
+    MSG_FILE=$(mktemp) || return 4
+    cat "$RCPT" "$SNAP" > "$MSG_FILE" || return 4
+    cp "$RCPT.list" "$MSG_FILE.rlist" && cp "$SNAP.list" "$MSG_FILE.slist" || return 4
   elif [ -n "$SNAP" ]; then
-    MSG_FILE="$SNAP"; cp "$SNAP.list" "$MSG_FILE.slist"; : > "$MSG_FILE.rlist"
+    MSG_FILE="$SNAP"; cp "$SNAP.list" "$MSG_FILE.slist" && : > "$MSG_FILE.rlist" || return 4
   elif [ -n "$RCPT" ]; then
-    MSG_FILE="$RCPT"; cp "$RCPT.list" "$MSG_FILE.rlist"; : > "$MSG_FILE.slist"
+    MSG_FILE="$RCPT"; cp "$RCPT.list" "$MSG_FILE.rlist" && : > "$MSG_FILE.slist" || return 4
   fi
   if [ -n "$TD" ] && [ -n "$MSG_FILE" ]; then
-    cp "$MSG_FILE" "$TD/input.md"
+    cp "$MSG_FILE" "$TD/input.md" || return 4
     if [ -n "$SNAP" ]; then
-      cp "$SNAP" "$TD/steer-message.md"
+      cp "$SNAP" "$TD/steer-message.md" || return 4
       USER_MSG_SOURCE="$TD/steer-message.md"
     fi
-    [ -s "$MSG_FILE.rlist" ] && cp "$MSG_FILE.rlist" "$TD/job-batch.list"
     [ -s "$MSG_FILE.slist" ] && cp "$MSG_FILE.slist" "$TD/steer-published.list"
     [ -n "$SNAP" ] && [ -s "$SNAP.superseded.list" ] && cp "$SNAP.superseded.list" "$TD/steer-superseded.list"
     python3 "$RUNTIME_SUPPORT" delivery submitted "$MSG_FILE.slist" "${TURN_ID:-}"

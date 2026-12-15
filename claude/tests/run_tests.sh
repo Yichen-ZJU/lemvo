@@ -19,6 +19,12 @@ fi
 
 TESTS=(
   tests/lemvo_v37_test.py
+  tests/lemvo_v371_identity_test.py
+  tests/lemvo_v371_events_test.py
+  tests/lemvo_v371_handoff_test.py
+  tests/lemvo_v371_parallel_delivery_test.py
+  tests/lemvo_v371_evidence_delivery_test.py
+  tests/lemvo_v371_brief_test.py
   tests/ideation_blindtest_fixture_test.py
   tests/construction_context_test.py
   tests/runtime_policy_test.py

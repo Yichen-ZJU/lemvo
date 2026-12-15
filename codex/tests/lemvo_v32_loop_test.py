@@ -2124,7 +2124,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '3.7.0')
+        self.assertEqual(snap['strategy_version'], '3.7.1')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])
@@ -2951,8 +2951,12 @@ class LemvoV32LoopTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '1', 'LEMVO_SUPERVISOR_MOCK_JSON': sup_mock, 'LEMVO_MESSAGE_KIND': 'runtime'}):
                 td_r = d_rcpt / 'turns/t_rcpt'
                 plan_r = work.prepare(td_r, Path('input.md'), td_r / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
-            self.assertTrue(plan_r['direction_pivot_suggested'])
-            self.assertIn('DIRECTION FRONTIER & PIVOT CHECK', (td_r / 'prompt.md').read_text(encoding='utf-8'))
+            # The supervisor has already adjudicated this batch. Its trigger and
+            # specific recommendation survive, without a second competing pivot.
+            self.assertFalse(plan_r['direction_pivot_suggested'])
+            prompt_r = (td_r / 'prompt.md').read_text(encoding='utf-8')
+            self.assertNotIn('DIRECTION FRONTIER & PIVOT CHECK', prompt_r)
+            self.assertIn('Pivot A to B via direction-pivot', prompt_r)
             self.assertTrue(plan_r['supervisor_invoked'])
             pkt_r = json.loads((td_r / 'supervisor-packet.json').read_text(encoding='utf-8'))
             self.assertIn('direction_pivot_review', pkt_r['triggers'])
@@ -3115,7 +3119,7 @@ class LemvoV32LoopTests(unittest.TestCase):
                     encoding='utf-8',
                 )
                 ip_hits.clear()
-                with mock.patch.dict(os.environ, {'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost', 'INSIGHTPRO_API_BASE_URL': burl2}):
+                with mock.patch.dict(os.environ, {'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost', 'INSIGHTPRO_API_BASE_URL': burl2, 'LEMVO_DISABLE_PREFETCH_INSIGHTPRO': '0'}):
                     td_o1 = d_out / 'turns/to1'
                     work.prepare(td_o1, Path('input.md'), td_o1 / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
                     calls_after_o1 = len(ip_hits)

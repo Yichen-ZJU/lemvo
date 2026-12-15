@@ -231,43 +231,19 @@ def _inspect_efficiency_delta(rec):
 
 
 def _load_exp_ledger_state(root):
-    exp_path = Path(root) / 'logs' / 'experiments.jsonl'
-    if not exp_path.is_file():
-        return {}, False
-    records = {}
-    # Apply exactly the same dispatch/final and erratum semantics as the
-    # strategy engine, while restricting a paper claim to the primary ledger.
     strategy = _lc.load_sibling(__file__, 'research-strategy.py')
-    rows = strategy._consolidate_records(strategy._parse_jsonl_records(exp_path))
-    for row in rows:
-        row_keys = []
-        for k in ('exp_id', 'run_id', 'name'):
-            v = str(row.get(k) or '').strip().lower()
-            if v and v not in row_keys:
-                row_keys.append(v)
-        if not row_keys:
-            continue
-        raw_st = str(row.get('status') or '').strip().lower()
-        is_ret = _is_truthy(row.get('retracted')) or raw_st in ('retracted', 'invalidated', 'superseded', 'withdrawn')
-        # Aliases share a lifecycle. A later withdrawal by run_id also retracts
-        # the matching exp_id, without merging unrelated runs by display name.
-        if row.get('run_id') or row.get('exp_id'):
-            row_keys = [str(row[k]).strip().lower() for k in ('exp_id', 'run_id') if row.get(k)]
-        merged = dict(row)
-        for rk in row_keys:
-            prev = records.get(rk)
-            if prev is not None:
-                is_ret = is_ret or bool(prev.get('_retracted'))
-        if is_ret:
-            merged['_retracted'] = True
-        for rk in row_keys + [str(merged[k]).strip().lower() for k in ('exp_id', 'run_id') if merged.get(k)]:
-            records[rk] = merged
+    rows = strategy.load_experiments(root)
+    index = _ev.index_records(rows)
+    # Preserve the historical API for unique aliases. Conflicts stay visible.
+    records = {k: group[0] if len(group) == 1 else group for k, group in index.items()}
     return records, bool(rows)
 
 
 def _validate_winning_comparator_run(run_id, ledger_records):
     key = str(run_id or '').strip().lower()
-    rec = ledger_records.get(key)
+    rec, reason = _ev.resolve_record(ledger_records, key)
+    if reason == 'ambiguous_reference':
+        return '%s: cite a unique observation for %s' % (reason, run_id)
     if rec is None:
         return 'paper_matrix.winning_comparator_runs cites unknown run absent from logs/experiments.jsonl: %s' % run_id
     if rec.get('_retracted') or _ev.invalid(rec):
@@ -280,10 +256,12 @@ def _validate_winning_comparator_run(run_id, ledger_records):
         return 'paper_matrix.winning_comparator_runs run %s has negative/discarded outcome (%r)' % (run_id, outcome)
     m_val = _ev.primary_value(rec)
     b_val = _ev.finite(_ev.field(rec, 'baseline_metric', 'comparator_metric'))
-    r_dir = str(_ev.field(rec, 'direction') or 'maximize').strip().lower()
+    r_dir = str(_ev.field(rec, 'direction') or ('minimize' if rec.get('higher_is_better') is False else 'maximize')).strip().lower()
     ref_id = _ev.reference_id(rec).lower()
     if ref_id:
-        ref = ledger_records.get(ref_id)
+        ref, reason = _ev.resolve_record(ledger_records, ref_id, rec)
+        if reason == 'ambiguous_reference':
+            return '%s: cite a unique baseline for %s' % (reason, run_id)
         if (not _ev.reference_matches(rec, ref)
                 or str(ref.get('status') or '').strip().lower() in _BAD_WINNING_RUN_STATUSES):
             return 'run %s cites a missing, withdrawn, incomplete or incompatible comparator' % run_id

@@ -92,11 +92,29 @@ def classify_marker_json(obj, expected_run_id=None, expected_pid=None, expected_
     return 'unknown'
 
 
+JOB_BINDING_KEYS = ('project_uid', 'run_uid', 'attempt_uid', 'arm_id')
+# Routing links can be shared across jobs. They never establish ownership.
+JOB_ROUTING_KEYS = ('comparison_group', 'depends_on', 'branch', 'branch_id',
+                    'method_branch', 'family_id', 'dag_independent')
+
+
 def apply_runtime_job_fields(target, rj, source_label):
     """Project an authoritative .runtime-events job record onto a .lemvo-jobs entry."""
     jid = str(rj['job_id'])
     pid = int(rj['pid'])
     pstart = str(rj['start'])
+    same_process = (str(target.get('pid') or pid) == str(pid)
+                    and str(target.get('pid_start') or target.get('start') or pstart) == pstart)
+    for key in JOB_BINDING_KEYS:
+        if not same_process:
+            target.pop(key, None)
+        if not target.get(key) and rj.get(key):
+            target[key] = rj[key]
+    for key in JOB_ROUTING_KEYS:
+        if not same_process:
+            target.pop(key, None)
+        if rj.get(key) is not None:
+            target[key] = rj[key]
     prev_id = str(target.get('job_id') or target.get('run_id') or target.get('name') or '')
     if (not prev_id or target.get('auto_adopted')
             or (prev_id.startswith(('auto-adopted-', 'visible-pid-'))
@@ -108,9 +126,11 @@ def apply_runtime_job_fields(target, rj, source_label):
         target.setdefault('name', jid)
         target.setdefault('run_id', jid)
     target['job_id'] = jid
+    if 'auto_job_id' in rj:
+        target['auto_job_id'] = rj['auto_job_id']
     target['pid'] = pid
     target['pid_start'] = pstart
-    if not target.get('started_epoch'):
+    if not same_process or not target.get('started_epoch'):
         target['started_epoch'] = rj.get('registered_at') or proc_start_epoch(pstart) or time.time()
     if rj.get('registered_at') is not None:
         target['registered_at'] = rj['registered_at']

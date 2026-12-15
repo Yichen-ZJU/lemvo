@@ -92,6 +92,22 @@ class EventInstall(unittest.TestCase):
         self.assertTrue(all(shlex.split(c,comments=True)[1]==second['runtime_script']
                             for c in self.commands()))
 
+    def test_real_hook_staged_with_its_dependencies_outside_source_tree(self):
+        for name in ('event-wait.py', 'lemvo_common.py', 'job-events.py', 'research-evidence.py'):
+            (self.templates / name).write_bytes((INSTALLER.parent / name).read_bytes())
+        first = self.install()
+        self.assertTrue(first['active'], first)
+        staged = Path(first['runtime_script'])
+        probe = ("import runpy,sys; ctx=runpy.run_path(sys.argv[1]); "
+                 "ctx['_lc'].load_sibling(sys.argv[1], 'job-events.py')")
+        subprocess.run([sys.executable, '-I', '-c', probe, str(staged)],
+                       cwd=str(self.base), timeout=10, check=True)
+        common = self.templates / 'lemvo_common.py'
+        common.write_bytes(common.read_bytes() + b'\n# new helper\n')
+        second = self.install()
+        self.assertNotEqual(first['runtime_version'], second['runtime_version'])
+        self.assertNotEqual(staged.with_name(common.name).read_bytes(), common.read_bytes())
+
     def test_bad_settings_json_preserved_and_inactive(self):
         self.settings.parent.mkdir();self.settings.write_text('{"hooks":')
         before=self.settings.read_bytes();result=self.install()

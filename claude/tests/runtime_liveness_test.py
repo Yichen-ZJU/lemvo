@@ -294,8 +294,11 @@ class Liveness(unittest.TestCase):
         self.state()
         (self.p/'.lemvo-jobs.json').write_text(json.dumps([{'name':'dead-worker','run_id':'r1',
             'pid':99999999,'done_file':'missing.json'}]))
+        # A producer can exit before its wrapper publishes the actual result.
+        began=time.monotonic()
         proc=self.start('--engine','claude','--mode','unattended',FAKE_DONE='1')
-        self.assertTrue(self.until(lambda:proc.poll() is not None))
+        self.assertTrue(self.until(lambda:proc.poll() is not None,timeout=45))
+        self.assertGreaterEqual(time.monotonic()-began,20)
         receipts=[json.loads(p.read_text()) for p in (self.p/'.lemvo-receipts').glob('*.json')]
         self.assertEqual(receipts[0]['status'],'ended')
         self.assertEqual(len(self.calls()),1)
@@ -304,7 +307,7 @@ class Liveness(unittest.TestCase):
         self.state()
         (self.p/'.lemvo-jobs.json').write_text(json.dumps([{'name':'wrong-identity','run_id':'r1',
             'pid':os.getpid(),'pid_start':'impossible','done_file':'missing.json'}]))
-        proc=self.start('--engine','claude','--mode','unattended',FAKE_DONE='1')
+        proc=self.start('--engine','claude','--mode','unattended',FAKE_DONE='1',LEMVO_EXIT_GRACE_SEC='1')
         # Bound recognition itself. Settling the CLI response and final accounting
         # after the event can legitimately take longer on a shared CPU.
         paths = lambda: list((self.p/'.lemvo-receipts').glob('*.json'))

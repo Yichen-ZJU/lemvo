@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runtime_liveness_test as base
@@ -140,6 +141,7 @@ class JobEvents(unittest.TestCase):
         self.journal([live]); self.assertEqual(self.reconcile(), 'PENDING worker')
         self.assertFalse(self.receipts())
 
+    @patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='0')
     def test_partial_json_waits_then_died_producer_is_execution_failure(self):
         proc, live = self.worker()
         Path(live['done_file']).write_text('{"run_id": "r1", "status": "succ')
@@ -183,6 +185,7 @@ class JobEvents(unittest.TestCase):
         self.assertIsNone(proc.poll())
         self.assertEqual(len(self.receipts()),1)
 
+    @patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='0')
     def test_unknown_and_malformed_dead_events_do_not_repeat_each_poll(self):
         _, live=self.worker()
         malformed=self.p/'malformed.json'; malformed.write_text('{"status":')
@@ -212,7 +215,11 @@ class JobEvents(unittest.TestCase):
         result=self.call('advance', FAKE_KIND='construct')
         self.assertEqual(result.returncode,0,result.stdout)
         self.assertEqual(len(self.calls()),1)
-        self.assertIn('status=failed',self.calls()[0]['message'])
+        message = self.calls()[0]['message']
+        self.assertEqual(message.count('DELIVERED JOB RECEIPTS:'), 1)
+        packet = json.loads(message.split('DELIVERED JOB RECEIPTS:', 1)[1].splitlines()[1])
+        self.assertEqual([(r['run_id'], r['status'], r['exit_code']) for r in packet],
+                         [('r2', 'failed', 2)])
         self.assertEqual(jobs.read_bytes(),before)
         self.assertIsNone(worker.poll())
         result=self.call('advance', FAKE_KIND='construct')
@@ -367,6 +374,7 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(recs[0][1]['metrics'], {'accuracy': 0.78})
         self.assertEqual(recs[0][1]['result'].get('split'), 'val')
 
+    @patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='0')
     def test_done_sentinel_does_not_mask_incomplete_missing_or_failed_result_file(self):
         cases = [
             ('incomplete', '{"metrics":', 'ENDED', 'failed', 'corrupt_result'),
@@ -492,13 +500,15 @@ class JobEvents(unittest.TestCase):
         (p_inc / 'ONE').write_text('done\n', encoding='utf-8')
         proc3.terminate()
         proc3.wait(timeout=5)
-        tag3 = events.reconcile(p_inc / '.lemvo-jobs.json', p_inc / 'states.json', p_inc / '.lemvo-receipts')
+        with patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='0'):
+            tag3 = events.reconcile(p_inc / '.lemvo-jobs.json', p_inc / 'states.json', p_inc / '.lemvo-receipts')
         self.assertEqual(tag3, 'ENDED')
         recs3 = [json.loads(x.read_text(encoding='utf-8')) for x in (p_inc / '.lemvo-receipts').glob('*.json')]
         self.assertEqual(len(recs3), 1)
         self.assertEqual(recs3[0]['status'], 'ended')
         self.assertEqual((recs3[0].get('result') or {}).get('reason'), 'incomplete_done_files_group')
 
+    @patch.dict(os.environ, LEMVO_EXIT_GRACE_SEC='0')
     def test_crash_before_mirror_dead_markerless_producer_emits_ended_once(self):
         spec_ew = importlib.util.spec_from_file_location('ew_crash', str(base.TEMPLATES / 'event-wait.py'))
         ew_mod = importlib.util.module_from_spec(spec_ew)
@@ -677,6 +687,32 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(ret_rec['milestones'][0]['milestone_id'], 'arm2_seed42')
         self.assertTrue(ret_rec['milestones'][0]['retracted'])
         self.assertTrue(ret_rec['milestones'][0].get('supersedes_fingerprint'))
+
+    def test_v371_milestone_batch_shows_late_retraction_before_confirmation(self):
+        support = events._lc.load_sibling(events.__file__, 'runtime-support.py')
+        arms = [dict(milestone_id='arm-%02d' % i, fingerprint=str(i), status='completed',
+                     result_path='results/%02d.json' % i, metrics={'score': i})
+                for i in range(1, 11)]
+        arms[8].update(status='retracted', retracted=True, metrics={'detail': 'x' * 5000})
+        job = dict(run_id='sweep', name='wrapper')
+        row = dict(job, producer_alive=True, _extracted_milestones=arms)
+        self.assertEqual(events.publish_milestones([job], [row], self.p / '.lemvo-receipts', self.p), 1)
+        (path, receipt), = self.receipts()
+        out = self.p / 'receipt-input.md'
+        support.receipts_format(out, [path])
+        rendered = out.read_text(encoding='utf-8')
+        self.assertEqual(rendered.count('arm='), len(arms))
+        self.assertIn('arm=arm-09 status=retracted retracted=True', rendered)
+        self.assertIn('results/09.json', rendered)
+        self.assertIn('arm=arm-10 status=completed', rendered)
+        self.assertIn(str(path), rendered)
+        self.assertIn('milestones[8]', rendered)
+        self.assertNotIn('x' * 400, rendered)
+        self.assertFalse(events.load(path)['consumed'])
+        batch = self.p / 'job-batch.list'
+        batch.write_text(str(path) + '\n', encoding='utf-8')
+        support.receipts_consume(batch)
+        self.assertEqual(events.load(path), dict(receipt, consumed=True))
 
     def test_v309_decoding_executable_alternative_one_shot_advisory_no_autokill(self):
         (self.p / 'scripts').mkdir()

@@ -39,11 +39,30 @@ _GENERIC_DIR_NAMES = frozenset((
     'tmp', 'temp', 'work', 'workspace', 'sub', 'logs', 'log', 'outputs', 'output',
     'data', 'home', 'root', 'runs', 'run', 'test', 'tests', 'agents',
 ))
+# Results and milestone observations carry the same explicit comparison context.
+# Keep metrics in the existing sibling field and never copy an entire launcher.
+_EVAL_KEYS = tuple(k for axis in _ev.AXES for k in axis) + (
+    'n', 'n_samples', 'sample_count', 'sample_range', 'eval_seed', 'higher_is_better',
+    'eval_protocol', 'eval_budget', 'training_budget', 'label_access', 'eval_contract',
+    'metric_name', 'direction', 'units', 'split', 'seed')
+_OBSERVATION_KEYS = _EVAL_KEYS + _lc.JOB_BINDING_KEYS + (
+    'observation_uid', 'exp_id', 'experiment_id', 'direction_id', 'role', 'arm_role',
+    'comparator', 'reference_exp_id', 'baseline_metric', 'checkpoint', 'checkpoint_id',
+    'eval_settings', 'retracts', 'replaces') + tuple(
+        prefix + suffix for prefix in ('baseline_', 'comparator_') for suffix in (
+            'exp_id', 'run_id', 'run_uid', 'attempt_uid', 'observation_uid', 'arm_id', 'revision'))
+# Extra context that the v3 terminal result whitelist omitted. Never project
+# away retractions, actual revisions, or any fields available to the old reader.
+_NEW_CONTEXT_KEYS = frozenset(_OBSERVATION_KEYS + ('effective_config',)) - frozenset((
+    'exp_id', 'direction_id', 'dataset', 'metric_name', 'direction', 'baseline_metric',
+    'split', 'seed', 'eval_contract', 'checkpoint', 'checkpoint_id', 'eval_version',
+    'sample_range', 'sample_count', 'eval_settings', 'units', 'unit', 'retracts', 'replaces'))
 _SENTINEL_META_KEYS = frozenset((
     'run_id', 'job_id', 'status', 'state', 'exit_code', 'pid', 'pid_start', 'attempt_id',
     'resume_pid', 'resume_pid_start', 'resume_attempt_id',
     'settings', 'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract',
-))
+    'attempt_uid', 'run_uid', 'arm_id',
+)) | frozenset(_OBSERVATION_KEYS + _lc.JOB_ROUTING_KEYS)
 _MILESTONE_META_KEYS = _SENTINEL_META_KEYS | frozenset((
     'milestone_id', 'arm_id', 'exp_id', 'id', 'name', 'attempt',
     'retracted', 'invalidated', 'result_path', 'result_file',
@@ -360,9 +379,18 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p)}}
 
     rid = job.get('run_id')
-    if rid and obj.get('run_id') and str(rid) != str(obj['run_id']):
+    # Automatic registry labels describe the process, not the producer's run.
+    # Still verify all supplied attempt, pid, start and binding fields below.
+    auto_label = (rid == job.get('job_id') and str(rid).startswith(_lc.AUTO_JOB_ID_PREFIXES)
+                  and job.get('source') in ('event-wait', 'runtime-events-sync')
+                  and job.get('auto_job_id') is not False)
+    if rid and not auto_label and obj.get('run_id') and str(rid) != str(obj['run_id']):
         return {'state': 'stale', 'result': {'run_id': obj.get('run_id'),
                                             'status': obj.get('status')}}
+    for k in _lc.JOB_BINDING_KEYS:
+        expected = job.get('resume_attempt_uid') if k == 'attempt_uid' and attempt.get('resumed') else job.get(k)
+        if expected is not None and obj.get(k) is not None and str(expected) != str(obj[k]):
+            return {'state': 'stale', 'result': {k: obj[k], 'status': obj.get('status')}}
 
     obj_pid = obj.get('pid') if obj.get('pid') is not None else obj.get('resume_pid')
     obj_pstart = obj.get('pid_start') if obj.get('pid_start') is not None else obj.get('resume_pid_start')
@@ -391,12 +419,28 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         has_metrics_payload=bool(metrics_payload),
     )
 
-    result = {k: obj[k] for k in ('run_id', 'job_id', 'status', 'state', 'exit_code', 'settings',
-                                  'exp_id', 'direction_id', 'dataset', 'metric_name', 'direction', 'baseline_metric',
-                                  'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract') if k in obj}
+    result = {k: obj[k] for k in _OBSERVATION_KEYS + _lc.JOB_ROUTING_KEYS + (
+        'run_id', 'job_id', 'status', 'state', 'exit_code', 'settings',
+        'comparison', 'evidence_scope', 'metric', 'value', 'revision', 'retracted', 'invalidated')
+              if k in obj}
+    # A completed producer can still report a pending or invalid evaluation.
+    # Preserve that distinction without copying arbitrary verdict prose.
+    if state == 'succeeded':
+        if _ev.pending(obj):
+            result['evaluation_pending'] = True
+        if _ev.invalid(obj):
+            result['invalidated'] = True
+    if (obj.get('retracted') is True or obj.get('invalidated') is True or
+            str(obj.get('status') or obj.get('state') or '').lower() in ('retracted', 'invalidated', 'withdrawn')):
+        state = 'failed'
+        result['retracted'] = True
+        metrics_payload = {}
     effective = _ev.field(obj, 'effective_config', 'resolved_config', 'observed_config')
     if isinstance(effective, dict):
         result['config_sha256'] = _ev.digest(effective)
+        scope = {k: effective[k] for k in _EVAL_KEYS if k in effective}
+        if scope:
+            result['effective_config'] = scope
     requested = _ev.field(job, 'requested_config', 'planned_config')
     observed_config = dict(obj, requested_config=requested) if isinstance(requested, dict) else obj
     check = _ev.config_check(observed_config)
@@ -837,8 +881,7 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     }
     facts = {}
     for source in (src_dict, res_obj or {}):
-        for key in ('effective_config', 'arm_id', 'regime', 'protocol_id', 'role',
-                    'n_examples', 'dataset', 'checkpoint', 'sample_fingerprint'):
+        for key in _OBSERVATION_KEYS + ('effective_config', 'metric', 'value'):
             if key in source:
                 facts[key] = source[key]
     if facts:
@@ -848,6 +891,8 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     ).hexdigest()
     out = {'milestone_id': mid, 'status': status, 'retracted': retracted, 'fingerprint': fp}
     out.update(facts)
+    for src in (src_dict, res_obj or {}):
+        out.update({k: src[k] for k in _lc.JOB_ROUTING_KEYS if src.get(k) is not None})
     if attempt_val is not None:
         out['attempt'] = attempt_val
     if ref_str:
@@ -1426,6 +1471,16 @@ def _job_scope_id(job, row):
     return '%s:%s' % (row.get('pid'), row.get('pid_start'))
 
 
+def _legacy_milestone_digest(m):
+    # Only used while reading a pre-upgrade entry in the existing state file.
+    fields = {k: m.get(k) for k in ('milestone_id', 'attempt', 'status', 'retracted',
+                                     'result_path', 'condition', 'split', 'metrics')}
+    fields.update({k: m[k] for k in ('effective_config', 'arm_id', 'regime', 'protocol_id',
+                                      'role', 'n_examples', 'dataset', 'checkpoint',
+                                      'sample_fingerprint') if k in m})
+    return _ev.digest(fields)
+
+
 def publish_milestones(jobs, rows, directory, root):
     """Emit coalesced, deduplicated, restart-safe milestone receipts for logical arm completions/retractions."""
     directory = Path(directory)
@@ -1469,6 +1524,12 @@ def publish_milestones(jobs, rows, directory, root):
                 else:
                     prev_fp = None
                     prev_rev = 0
+                if (prev_fp and _ev.obj(raw_prev).get('schema_version') != 4
+                        and not m.get('retracts') and not m.get('replaces')
+                        and (prev_fp == fp or prev_fp == _legacy_milestone_digest(m))):
+                    seen[mid] = {'fp': fp, 'rev': prev_rev, 'schema_version': 4}
+                    changed = True
+                    continue
                 if prev_fp != fp:
                     m_rec = dict(m)
                     new_rev = (prev_rev + 1) if prev_fp is not None else 1
@@ -1494,7 +1555,7 @@ def publish_milestones(jobs, rows, directory, root):
             unstarted = (row.get('progress') or {}).get('unstarted_remaining') or []
             if not rpath.exists():
                 rec = {
-                    'schema_version': 3,
+                    'schema_version': 4,
                     'schema': 'lemvo-job-receipt',
                     'trigger': 'job-milestone',
                     'status': 'milestone',
@@ -1517,6 +1578,14 @@ def publish_milestones(jobs, rows, directory, root):
                     rec['job_id'] = row.get('job_id')
                 if row.get('attempt_id') is not None:
                     rec['attempt_id'] = row.get('attempt_id')
+                rec.update({k: row[k] for k in _lc.JOB_BINDING_KEYS + _lc.JOB_ROUTING_KEYS
+                            if row.get(k) is not None})
+                # A batch may contain several independent branches. Promote a
+                # link only if every child declares it and they agree.
+                for k in _lc.JOB_ROUTING_KEYS:
+                    if k not in rec and delta[0].get(k) is not None and all(
+                            d.get(k) == delta[0][k] for d in delta):
+                        rec[k] = delta[0][k]
                 atomic(rpath, rec)
                 with history.open('a', encoding='utf-8') as stream:
                     stream.write(json.dumps({
@@ -1536,7 +1605,8 @@ def publish_milestones(jobs, rows, directory, root):
                     }) + '\n')
                 emitted += 1
             for d in delta:
-                seen[d['milestone_id']] = {'fp': d['fingerprint'], 'rev': int(d.get('revision') or 1)}
+                seen[d['milestone_id']] = {'fp': d['fingerprint'], 'rev': int(d.get('revision') or 1),
+                                           'schema_version': 4}
             changed = True
         if changed:
             atomic(state_path, state)
@@ -2053,7 +2123,8 @@ def classify(job, now=None):
     else:
         sp = _select_path(job, SENTINEL_KEYS)
         sentinel_paths = [sp] if sp is not None else []
-    result_path = _select_path(job, RESULT_KEYS)
+    results = _collect_paths(job, 'result_files', RESULT_KEYS)
+    result_path = results[0] if results else None
     if sentinel_paths:
         done_path = sentinel_paths[0]
         allow_plain_sentinel = (str(job.get('done_format') or 'auto').lower() != 'json')
@@ -2074,11 +2145,18 @@ def classify(job, now=None):
         row['job_id'] = job.get('job_id')
     if attempt.get('attempt_id') is not None:
         row['attempt_id'] = attempt.get('attempt_id')
+    for k in _lc.JOB_BINDING_KEYS:
+        value = job.get('resume_attempt_uid') if k == 'attempt_uid' and attempt.get('resumed') else job.get(k)
+        if value is not None:
+            row[k] = value
+    row.update({k: job[k] for k in _lc.JOB_ROUTING_KEYS if job.get(k) is not None})
     if attempt.get('resumed') and job.get('pid') is not None:
         row['original_pid'] = job.get('pid')
     if attempt.get('unbound_resume_pid'):
         row['unbound_resume_pid'] = True
     row.update(done_file=done_path, result_file=result_path, external=external, producer_alive=running)
+    if len(results) > 1:
+        row['result_files'] = results
     if len(sentinel_paths) > 1:
         row['done_files'] = sentinel_paths
 
@@ -2160,6 +2238,7 @@ def classify(job, now=None):
         done_obs = marker(
             done_path, job, running,
             allow_plain_text_sentinel=False, is_failed_marker=False, attempt=attempt,
+            default_succeeded_without_status=default_done_ok,
         )
 
     observed = None
@@ -2177,12 +2256,19 @@ def classify(job, now=None):
 
     # Separate declared result_file must confirm scientific outcome; a DONE sentinel
     # cannot mask a missing, half-written, or explicitly failed result_file.
-    if observed and observed.get('state') == 'succeeded' and result_path and result_path not in (sentinel_paths or [done_path]):
+    for result_path in results:
+        if result_path in (sentinel_paths or [done_path]):
+            continue
         res_obs = marker(
             result_path, job, running,
             allow_plain_text_sentinel=False, is_failed_marker=False,
             attempt=attempt, default_succeeded_without_status=True,
         )
+        if res_obs and res_obs.get('state') == 'failed':
+            observed = dict(res_obs)
+            break
+        if not observed or observed.get('state') != 'succeeded':
+            continue
         if res_obs is None:
             if running:
                 observed = {'state': 'running'}
@@ -2196,18 +2282,28 @@ def classify(job, now=None):
                     },
                 }
         elif res_obs.get('state') == 'succeeded':
-            if not observed.get('metrics') and res_obs.get('metrics'):
-                observed['metrics'] = res_obs['metrics']
+            extra = res_obs.get('metrics')
+            if not observed.get('metrics') and extra:
+                observed['metrics'] = extra
+            elif isinstance(observed.get('metrics'), dict) and isinstance(extra, dict):
+                # Retain the marker's original values when fields collide.
+                # The sidecar digest below also records corrections to those fields.
+                observed['metrics'] = dict(extra, **observed['metrics'])
             if isinstance(res_obs.get('result'), dict):
                 merged_res = dict(res_obs['result'])
                 if isinstance(observed.get('result'), dict):
                     merged_res.update(observed['result'])
                 observed['result'] = merged_res
+            # A single fully represented result must retain its legacy key.
+            # Preserve provenance for additional files or shadowed fields.
+            source = _scientific_payload(res_obs, 'succeeded')
+            merged = _scientific_payload(observed, 'succeeded')
+            if len(results) > 1 or any(not _payload_contains(m, s) for m, s in zip(merged, source)):
+                files = observed.setdefault('result', {}).setdefault('result_versions', [])
+                files.append(_ev.digest(source))
             observed['fingerprint'] = hashlib.sha256(
                 (str(observed.get('fingerprint') or '') + ':' + str(res_obs.get('fingerprint') or '')).encode()
             ).hexdigest()
-        elif res_obs.get('state') == 'failed':
-            observed = dict(res_obs)
         else:
             if running:
                 observed = {'state': 'running'}
@@ -2239,6 +2335,8 @@ def classify(job, now=None):
 
     if observed:
         state = observed['state']
+        if state in ('incomplete', 'non-terminal', 'stale', 'old-marker', 'unknown') and not running:
+            row['unverified_exit'] = True
         if state in ('old-marker', 'stale', 'incomplete', 'unknown', 'non-terminal') and running:
             state = 'running'
         elif state == 'old-marker':
@@ -2254,10 +2352,19 @@ def classify(job, now=None):
                 state = 'failed'
         row.update({k: v for k, v in observed.items() if k not in ('state', 'attributed')})
         row['status'] = state
+        # A producer can supply links absent from its registration. A stale
+        # marker never changes the routing of a different live attempt.
+        if observed['state'] in ('succeeded', 'failed'):
+            result = _ev.obj(observed.get('result'))
+            for k in _lc.JOB_ROUTING_KEYS:
+                if result.get(k) is not None:
+                    row.setdefault(k, result[k])
     elif running:
         row['status'] = 'running'
     elif attempt.get('pid') and not external:
         row['status'] = 'ended'
+        if failed_paths:
+            row['failed_file'] = failed_paths[0]
     elif harvested and raw_status in _lc.SUCCEEDED_MARKER_STATES:
         row['status'] = 'succeeded'
     elif harvested and raw_status in _lc.FAILED_MARKER_STATES:
@@ -2289,55 +2396,372 @@ def classify(job, now=None):
     return row
 
 
+def terminal_identity(row):
+    """Process/attempt scope; PID is a fallback, not a terminal status."""
+    run = row.get('run_uid') or row.get('run_id') or row.get('job_id')
+    job_id = row.get('job_id') or run
+    if row.get('run_uid') or str(job_id).startswith('lemvo:'):
+        job_id = run
+    attempt = row.get('attempt_uid') or [str(row.get(k) or '') for k in ('attempt_id', 'pid', 'pid_start')]
+    # Legacy wrappers may share a PID and have no IDs. Preserve their separate arms.
+    if not run:
+        path = row.get('done_file') or row.get('result_file') or row.get('failed_file')
+        run = os.path.normpath(str(path)) if path else row.get('name')
+    identity = [str(run), str(job_id), attempt, row.get('arm_id')]
+    if row.get('project_uid'):
+        identity.insert(0, row['project_uid'])
+    return _ev.digest(identity)
+
+
+def _payload_contains(merged, source):
+    if isinstance(source, dict) and isinstance(merged, dict):
+        return all(k in merged and merged[k] == v for k, v in source.items())
+    return source is None or merged == source
+
+
+def _scientific_payload(row, status):
+    metrics = row.get('metrics')
+    if isinstance(metrics, dict):
+        metrics = {k: v for k, v in metrics.items() if k not in (
+            'timestamp', 'recorded_utc', 'updated_at', 'ts', 'name', 'notes', 'progress', 'heartbeat')}
+    result = row.get('result')
+    if isinstance(result, dict):
+        result = {k: v for k, v in result.items() if k not in _lc.JOB_ROUTING_KEYS}
+        if status == 'succeeded':
+            # A wrapper may write success first and backfill exit_code=0 later.
+            for key in ('status', 'state', 'run_id', 'job_id'):
+                result.pop(key, None)
+            if result.get('exit_code') in (None, 0):
+                result.pop('exit_code', None)
+    return [result or None, metrics or None]
+
+
 def event_key(row):
-    value = {k: row.get(k) for k in ('run_id', 'name', 'pid', 'pid_start', 'done_file',
-                                    'result_file', 'failed_file', 'status', 'fingerprint', 'external')}
-    if row.get('done_files') is not None:
-        value['done_files'] = row.get('done_files')
-    if row.get('attempt_id') is not None:
-        value['attempt_id'] = row.get('attempt_id')
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    """Stable content key, independent of file mtime, display name and path spelling."""
+    code = row.get('exit_code')
+    if row.get('status') == 'succeeded' and code == 0:
+        code = None
+    return _ev.digest([terminal_identity(row), row.get('status'), code]
+                      + _scientific_payload(row, row.get('status')))
 
 
-def publish(rows, directory):
+def current_history(records):
+    """Fold obsolete versions without deleting history or guessing from a display name."""
+    rows = [r for r in records if isinstance(r, dict)]
+    superseded = {r['supersedes_event_key'] for r in rows if isinstance(r.get('supersedes_event_key'), str)}
+    def known_attempt(r):
+        return bool(r.get('attempt_uid') or (r.get('pid') and r.get('pid_start')))
+    confirmed = {terminal_identity(r) for r in rows if known_attempt(r) and confirmable(r)}
+    return [r for r in rows if str(r.get('event_key') or '') not in superseded
+            and not (r.get('status') == 'ended' and known_attempt(r) and terminal_identity(r) in confirmed)]
+
+
+def confirmable(row):
+    return (row.get('status') in ('succeeded', 'failed') and not row.get('unverified_exit')
+            and not row.get('already_harvested'))
+
+
+def _awaiting_marker(row, directory, scope):
+    """One durable deadline, no sleep, no delay for a known failure or a PID-only job."""
+    if not (row.get('pid') and not row.get('external') and
+            (row.get('status') == 'ended' or row.get('unverified_exit')) and
+            any(row.get(k) for k in ('done_file', 'result_file', 'failed_file'))):
+        return False
+    grace = _to_float_opt(os.environ.get('LEMVO_EXIT_GRACE_SEC'))
+    if grace is None or not math.isfinite(grace):
+        grace = 20.0
+    if grace <= 0:
+        return False
+    path = directory / '.exit-grace' / scope
+    now = time.time()
+    first = _to_float_opt(load(path))
+    if first is None or not math.isfinite(first) or first > now:
+        first = now
+        atomic(path, first)
+    row['first_exit_epoch'] = first
+    if now - first >= grace:
+        return False
+    row.update(status='exit_pending', producer_alive=False)
+    return True
+
+
+def _terminal_records(directory, wanted):
+    """Recover from the receipts themselves, including pre-3.7.1 receipts."""
+    groups = {}
+    if wanted:
+        for p in directory.glob('job-event-*.json'):
+            rec = load(p)
+            if (not isinstance(rec, dict) or rec.get('trigger') != 'job-terminal'
+                    or not rec.get('event_key')):
+                continue
+            key = terminal_identity(rec)
+            if key in wanted:
+                groups.setdefault(key, []).append((p, rec))
+    return groups
+
+
+def _latest_terminal(past):
+    return max(past, default=(None, {}), key=lambda item: (
+        confirmable(item[1]), item[1].get('terminal_revision') or 0, item[1].get('ended_epoch') or 0))
+
+
+def _same_terminal(row, prev, content):
+    # Recompute from stored evidence so a legacy exit_code=0 hash still matches.
+    previous = prev.get('terminal_content') if prev.get('schema_version') == 4 else None
+    previous = previous or event_key(prev)
+    if previous == content:
+        return True
+    if (prev.get('schema_version') not in (None, 1, 2, 3)
+            or prev.get('status') != 'succeeded' or row.get('status') != 'succeeded'):
+        return False
+    # Upgrade once when the old representation agrees exactly. A conflict
+    # with a binding that was already present is a new observation.
+    details = _ev.obj(row.get('result'))
+    old = _ev.obj(prev.get('result'))
+    if any(prev.get(k) is not None and details.get(k) is not None and prev[k] != details[k]
+           for k in _lc.JOB_BINDING_KEYS + ('observation_uid',)):
+        return False
+    projected = {k: v for k, v in details.items() if k in old or k not in _NEW_CONTEXT_KEYS}
+    return previous == event_key(dict(row, result=projected))
+
+
+def _versioned_key(row, prev):
+    content = event_key(row)
+    if not prev:
+        return content
+    if _same_terminal(row, prev, content):
+        return prev['event_key']
+    return _ev.digest([content, int(prev.get('terminal_revision') or 0) + 1])
+
+
+def _loses_measurement(row, prev):
+    # Some wrappers replace an already measured DONE.json with a bare final
+    # sentinel. It carries no new result and cannot erase the earlier values.
+    result = _ev.obj(row.get('result'))
+    return (prev.get('status') == row.get('status') == 'succeeded'
+            and bool(prev.get('metrics')) and not row.get('metrics')
+            and 'revision' not in result and not any(result.get(k) for k in (
+                'retracts', 'replaces', 'invalidated', 'retracted')))
+
+
+def terminal_keys(rows, directory='.lemvo-receipts'):
+    """Read-only distinct version keys for complete, attributable observations."""
+    groups = _terminal_records(Path(directory), {terminal_identity(r) for r in rows if confirmable(r)})
+    keys = []
+    for row in rows:
+        prev = _latest_terminal(groups.get(terminal_identity(row), []))[1]
+        keys.append(_versioned_key(row, prev) if confirmable(row) and not _loses_measurement(row, prev)
+                    else None)
+    return keys
+
+
+def _publish_terminal(row, directory, past, confirm=False):
+    scope = terminal_identity(row)
+    # A marker can disappear after its wrapper rotates files. Keep the measured
+    # outcome; the subsequent PID exit never invalidates it.
+    prev_path, prev = _latest_terminal(past)
+    if prev and confirmable(prev) and (not confirmable(row) or _loses_measurement(row, prev)):
+        row.update(status=prev['status'], result=prev.get('result'), metrics=prev.get('metrics'),
+                   exit_code=prev.get('exit_code'))
+        row.pop('unverified_exit', None)
+    if not prev and _awaiting_marker(row, directory, scope):
+        return 0
+
+    content = event_key(row)
+    same = bool(prev and _same_terminal(row, prev, content))
+    # An unresolved exit is reported once, not once per malformed partial file.
+    if prev and not confirmable(prev) and not confirmable(row):
+        return 0
+    if same:
+        path, rec = prev_path, prev
+        if rec.get('schema_version') in (None, 1, 2, 3) and row.get('fingerprint'):
+            # Preserve original delivery identity, revision and consumption.
+            # Pin the expanded context so a later scope change is detectable.
+            rec.update(schema_version=4, terminal_content=content, result=row.get('result'))
+            rec.update({k: row[k] for k in _lc.JOB_ROUTING_KEYS if k in row})
+            atomic(path, rec)
+    else:
+        rev = int(prev.get('terminal_revision') or 0) + 1
+        key = _versioned_key(row, prev)
+        path = directory / ('job-event-' + key + '.json')
+        rec = {k: row[k] for k in _lc.JOB_ROUTING_KEYS + (
+            'name', 'run_id', 'job_id', 'attempt_id', 'project_uid', 'run_uid', 'attempt_uid', 'arm_id',
+            'status', 'pid', 'pid_start', 'done_file', 'done_files', 'result_file', 'result_files', 'failed_file',
+            'exit_code', 'external', 'metrics', 'result', 'unverified_exit', 'first_exit_epoch'
+        ) if k in row}
+        rec.update(schema_version=4, schema='lemvo-job-receipt', event_key=key,
+                   trigger='job-terminal', host=socket.gethostname(), terminal_content=content,
+                   terminal_revision=rev, ended_epoch=time.time(), consumed=bool(confirm),
+                   interpretation='Execution observation only; preserve tested conditions and live jobs.')
+        if prev:
+            rec['supersedes_event_key'] = prev.get('event_key')
+        atomic(path, rec)
+        with (directory.parent / '.lemvo-jobs-history.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(
+                {k: rec.get(k) for k in ('name', 'status', 'run_id', 'job_id', 'pid', 'pid_start',
+                                         'attempt_id', 'attempt_uid', 'arm_id', 'project_uid', 'run_uid', 'trigger', 'event_key',
+                                         'terminal_revision', 'supersedes_event_key', 'unverified_exit')},
+                event='terminal', ts=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))) + '\n')
+        past.append((path, rec))
+    # Write the replacement first. A restart also repairs a torn supersession.
+    for p, other in past:
+        if p != path and not other.get('consumed') and confirmable(rec):
+            other.update(consumed=True, superseded_by=rec['event_key'])
+            atomic(p, other)
+    if confirm and not rec.get('consumed'):
+        rec['consumed'] = True
+        atomic(path, rec)
+        return 1
+    return int(confirm and not same)
+
+
+def publish(rows, directory, jobs=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    sources = {terminal_identity(r): j for r, j in zip(rows, jobs or [])}
+    rows = [row for row in rows if row['status'] not in ('running', 'exit_pending') and
+            not row.get('already_harvested')]
+    if not rows:
+        return {}
     with locked(directory / '.events.lock'):
+        groups = _terminal_records(directory, {terminal_identity(r) for r in rows})
         for row in rows:
-            if row['status'] == 'running' or row.get('already_harvested'):
-                continue
-            key = event_key(row)
-            p = directory / ('job-event-' + key + '.json')
-            if p.exists():
-                continue
-            rec = {k: row.get(k) for k in ('name', 'run_id', 'status', 'pid', 'pid_start',
-                                          'done_file', 'result_file', 'failed_file', 'exit_code', 'external',
-                                          'metrics', 'result')}
-            if row.get('job_id') is not None:
-                rec['job_id'] = row.get('job_id')
-            if row.get('attempt_id') is not None:
-                rec['attempt_id'] = row.get('attempt_id')
-            rec.update(schema_version=3, schema='lemvo-job-receipt', event_key=key,
-                       trigger='job-terminal', host=socket.gethostname(),
-                       ended_epoch=time.time(), consumed=False,
-                       interpretation='Execution observation only; preserve tested conditions and live jobs.')
-            atomic(p, rec)
-            history = directory.parent / '.lemvo-jobs-history.jsonl'
-            with history.open('a', encoding='utf-8') as stream:
-                stream.write(json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                                         'event': 'terminal', 'name': row.get('name'),
-                                         'status': row['status'], 'run_id': row.get('run_id'),
-                                         'job_id': row.get('job_id'),
-                                         'pid': row.get('pid'), 'pid_start': row.get('pid_start'),
-                                         'trigger': 'job-terminal', 'event_key': key}) + '\n')
+            scope = terminal_identity(row)
+            _publish_terminal(row, directory, groups.setdefault(scope, []))
+            # A batch may be archived as soon as its last producer exits. Retain
+            # only the unresolved marker bindings, never an executable command.
+            watch = directory / '.late-markers' / scope
+            if confirmable(row):
+                if watch.is_file():
+                    watch.unlink()
+            elif (scope in sources and row.get('pid') and row.get('status') != 'exit_pending'
+                  and not row.get('external') and not watch.exists()
+                  and (row.get('status') == 'ended' or row.get('unverified_exit'))
+                  and any(row.get(k) for k in ('done_file', 'result_file', 'failed_file'))):
+                fields = (SENTINEL_KEYS + RESULT_KEYS + FAILED_KEYS + _lc.JOB_ROUTING_KEYS + (
+                    'name', 'run_id', 'job_id', 'attempt_id', 'pid', 'pid_start', 'start', 'project_uid', 'run_uid',
+                    'attempt_uid', 'arm_id', 'done_format', 'done_files', 'failed_files', 'result_files', 'source',
+                    'resume_pid', 'resume_pid_start', 'resume_attempt_id', 'resume_attempt_uid',
+                    'started_epoch', 'resume_started_epoch', 'accept_cached_markers', 'requested_config'))
+                atomic(watch, {k: sources[scope][k] for k in fields if k in sources[scope]})
+        return {scope: _latest_terminal(past) for scope, past in groups.items() if past}
 
 
-def pending(directory):
+def _check_late_markers(directory, rows):
+    folder = Path(directory) / '.late-markers'
+    if not folder.is_dir():
+        return
+    def paths(r):
+        return {os.path.abspath(p) for p in [r.get(k) for k in ('done_file', 'result_file', 'failed_file')]
+                + list(r.get('done_files') or []) if p}
+    active = {terminal_identity(r) for r in rows}
+    bound = set().union(*(paths(r) for r in rows))
+    for watch in folder.glob('*'):
+        if watch.name in active:
+            continue
+        job = load(watch)
+        if not isinstance(job, dict):
+            continue
+        row = classify(job)
+        if paths(row) & bound:
+            # This file now belongs to a different attempt.
+            with locked(Path(directory) / '.events.lock'):
+                if watch.exists():
+                    watch.unlink()
+        elif confirmable(row) and terminal_identity(row) == watch.name:
+            publish([row], directory)
+
+
+def observe_in_turn(td, job, directory='.lemvo-receipts'):
+    """Record availability only. Explicit disposition and successful settlement are separate."""
+    row = classify(job)
+    if not confirmable(row):
+        return None
+    key = terminal_keys([row], directory)[0]
+    if key is None:
+        return None
+    record_observed(td, row, key)
+    return key
+
+
+def record_observed(td, row, key):
+    """Bind the delivered version without re-reading a possibly revised marker."""
+    path = Path(td) / 'observed-terminals.json'
+    with locked(Path(td) / '.observations.lock'):
+        seen = load(path, {})
+        if not isinstance(seen, dict):
+            seen = {}
+        seen[key] = row
+        atomic(path, seen)
+
+
+def confirm_observed(td, directory='.lemvo-receipts'):
+    """Called only on successful settlement or replay of that same commit."""
+    td, directory = Path(td), Path(directory)
+    result = load(td / 'work-result.json')
+    if not isinstance(result, dict) or result.get('status') in ('failed', 'error'):
+        return 0
+    handled = result.get('handled_events')
+    if not isinstance(handled, list) or not handled:
+        return 0
+    keys = {x for x in handled if isinstance(x, str)}
+    seen = load(td / 'observed-terminals.json', {})
+    if not isinstance(seen, dict):
+        seen = {}
+    observed = {k: v for k, v in seen.items() if k in keys and isinstance(v, dict) and confirmable(v)}
+    jobs = load(directory.parent / '.lemvo-jobs.json')
+    current = [classify(job) for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
+    count = 0
+    with locked(directory / '.events.lock'):
+        groups = _terminal_records(directory, {terminal_identity(r) for r in current + list(observed.values())})
+        for row in current:
+            if confirmable(row):
+                prev = _latest_terminal(groups.get(terminal_identity(row), []))[1]
+                if _loses_measurement(row, prev):
+                    continue
+                key = _versioned_key(row, prev)
+                if key in keys:
+                    observed[key] = row
+        for key, row in observed.items():
+            past = groups.setdefault(terminal_identity(row), [])
+            prev = _latest_terminal(past)[1]
+            if _loses_measurement(row, prev) or _versioned_key(row, prev) != key:
+                # Never re-publish a stale in-turn snapshot on top of a correction.
+                for p, rec in past:
+                    if rec.get('event_key') == key and event_key(rec) == event_key(row) and not rec.get('consumed'):
+                        rec['consumed'] = True
+                        atomic(p, rec)
+                        count += 1
+            else:
+                count += _publish_terminal(row, directory, past, confirm=True)
+    return count
+
+
+def pending(directory, merge_legacy=False):
+    # An upgrade can find an archived batch with both a completed marker and
+    # an unconsumed PID-only exit from older releases. No live job is needed.
+    weak = set()
+    found = False
     for p in Path(directory).glob('*.json'):
         r = load(p)
         if isinstance(r, dict) and not r.get('consumed', True):
-            return True
-    return False
+            if not merge_legacy:
+                return True
+            found = True
+            if (r.get('trigger') == 'job-terminal' and r.get('status') == 'ended' and
+                    (r.get('attempt_uid') or (r.get('pid') and r.get('pid_start')))):
+                weak.add(terminal_identity(r))
+    if weak:
+        with locked(Path(directory) / '.events.lock'):
+            for group in _terminal_records(Path(directory), weak).values():
+                prev = _latest_terminal(group)[1]
+                if confirmable(prev):
+                    for p, other in group:
+                        if other.get('status') == 'ended' and not other.get('consumed'):
+                            other.update(consumed=True, superseded_by=prev['event_key'])
+                            atomic(p, other)
+        return pending(directory)
+    return found
 
 
 def stamp_started(jobs_file):
@@ -2392,12 +2816,12 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
         receipted_anon_pids = set()
         def _record_receipt_identity(item):
             has_id = False
+            ip, ist = item.get('pid'), item.get('pid_start')
             for k in ('run_id', 'job_id', 'name'):
                 v = item.get(k)
                 if v:
-                    receipted_ids.add(str(v))
+                    receipted_ids.add((str(v), str(ip or ''), str(ist or '')))
                     has_id = True
-            ip, ist = item.get('pid'), item.get('pid_start')
             if ip is not None and ist is not None:
                 pair = (str(ip), str(ist))
                 receipted_all_pids.add(pair)
@@ -2461,7 +2885,8 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                     cur[idx] = updated
                     changed = True
                 continue
-            if jid_s in receipted_ids:
+            if ((jid_s, str(pid_i), pstart_s) in receipted_ids or
+                    (jid_s, str(pid_i), '') in receipted_ids or (jid_s, '', '') in receipted_ids):
                 continue
             if jid_s.startswith(('visible-pid-', 'auto-adopted-')) and (str(pid_i), pstart_s) in receipted_all_pids:
                 continue
@@ -2514,15 +2939,16 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
         with locked(Path(receipts) / '.events.lock'):
             atomic(hist_path, prog_hist)
     public_rows = [{k: v for k, v in r.items() if k != '_extracted_milestones'} for r in rows]
+    publish(public_rows, receipts, jobs)
+    _check_late_markers(receipts, public_rows)
     atomic(states_file, public_rows)
-    publish(public_rows, receipts)
     publish_milestones(jobs, rows, receipts, root)
     publish_telemetry_advisories(jobs, public_rows, receipts, root)
     active = [r['name'] or '?' for r in public_rows
-              if r['status'] == 'running' or r.get('producer_alive')]
+              if r['status'] in ('running', 'exit_pending') or r.get('producer_alive')]
     if active:
-        return 'EVENTS' if pending(receipts) else 'PENDING ' + ','.join(active)
-    if not public_rows and pending(receipts):
+        return 'EVENTS' if pending(receipts, merge_legacy=True) else 'PENDING ' + ','.join(active)
+    if not public_rows and pending(receipts, merge_legacy=True):
         return 'EVENTS'
     if any(r['status'] == 'timed_out' for r in public_rows):
         return 'TIMEOUT'
@@ -2589,6 +3015,9 @@ def main():
     p.add_argument('receipts')
     p = sub.add_parser('stamp-started')
     p.add_argument('jobs')
+    p = sub.add_parser('confirm-observed')
+    p.add_argument('td')
+    p.add_argument('receipts', nargs='?', default='.lemvo-receipts')
     p = sub.add_parser('emit-milestone')
     p.add_argument('--file', required=True)
     p.add_argument('--milestone-id', required=True)
@@ -2608,6 +3037,8 @@ def main():
         publish(rows if isinstance(rows, list) else [], args.receipts)
     elif args.command == 'stamp-started':
         stamp_started(args.jobs)
+    elif args.command == 'confirm-observed':
+        print(confirm_observed(args.td, args.receipts))
     elif args.command == 'emit-milestone':
         doc = emit_milestone(
             args.file, args.milestone_id, attempt=args.attempt, status=args.status,

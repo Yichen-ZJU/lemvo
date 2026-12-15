@@ -1,3 +1,12 @@
+# 3.7.1 · 2026-12-15
+
+- Use the latest valid observations in both worker and native summaries. Carry comparison groups and independent work across settlement. Late confirmation of a successful zero exit does not redispatch the result.
+- Detect edits to the body of a referenced research goal, resolve Unicode headings, and keep distinct versions of operator guidance across turns.
+- Reconcile late results and versioned corrections across controller and native event waits. Persist the first unconfirmed exit for a default 20-second grace interval. Acknowledge only the delivered batch and explicitly handled revisions on successful settlement.
+- Keep ambiguous references out of automatic comparisons. Distinguish attempts, arms, evaluation scopes and revisions while reading legacy records in place.
+- Revisit new findings while independent branches run. Keep fixed protocols, guided handoffs, and operator guidance in charge. Unify turn task resolution across prompt, `work-unit.json`, and commitment settlement; resolve `goal_ref` consistently; display delivered comparable observations in order-invariant, column-consistent tables (explicit references only) with single-pass harvest and parallel handoff rules; share read-only task summaries with `native-event-owner.py`. Prefer local retrieval by default and preserve the full receipt packet on disk.
+- Use research-brief.py to inspect comparisons, job results, changes in logs, code and usage in one request. No additional model loop or research approval step.
+
 # 3.7.0 · 2026-12-15
 
 Group repeated observations within direction windows, separate baseline evidence and evaluation conditions, preserve stage and receipt identities, support cooperative dispatch pause and scope research decisions to new evidence. Preserve retrieval status and redact malformed proxy credentials.

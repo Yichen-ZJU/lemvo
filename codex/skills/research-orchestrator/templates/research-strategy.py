@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import uuid
 
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -34,7 +35,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
-VERSION = '3.7.0'
+VERSION = '3.7.1'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -298,12 +299,15 @@ def locked_append_jsonl(path, obj):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     lock_path = p.parent / ('.' + p.name + '.lock')
-    line = json.dumps(obj, ensure_ascii=False) + '\n'
     with _locked_path(lock_path):
-        with open(str(p), 'a', encoding='utf-8') as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_jsonl_unlocked(p, obj)
+
+
+def _append_jsonl_unlocked(path, obj):
+    with open(str(path), 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False, allow_nan=False) + '\n')
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 @contextmanager
@@ -744,7 +748,8 @@ def load_policy(root=Path('.')):
     return pol
 
 
-_TSV_NAMED_ID_COLS = ('run_id', 'exp_id', 'experiment', 'id', 'name', 'trial_id')
+_TSV_NAMED_ID_COLS = ('run_id', 'exp_id', 'experiment', 'id', 'name', 'trial_id',
+                      'project_uid', 'run_uid', 'attempt_uid', 'observation_uid')
 _TSV_AUX_NUMERIC_COLS = frozenset((
     'captions_at_cap', 'cap', 'caps', 'seed', 'step', 'steps',
     'iteration', 'cycle', 'n', 'n_eval', 'total', 'aux_count',
@@ -800,6 +805,15 @@ def _parse_tsv_records(tp, source_label='results.tsv'):
             }
             if row_map.get('run_id'):
                 rec['run_id'] = row_map['run_id']
+            for key in ('exp_id', 'project_uid', 'run_uid', 'attempt_uid', 'observation_uid', 'attempt_id',
+                        'arm_id', 'checkpoint', 'metric_name', 'direction', 'baseline_exp_id',
+                        'baseline_run_uid', 'baseline_run_id', 'baseline_observation_uid',
+                        'dataset', 'eval_version', 'metric_unit'):
+                if row_map.get(key):
+                    rec[key] = row_map[key]
+            for key in ('metric', 'value', 'seed', 'eval_seed', 'revision', 'eval_size', 'baseline_metric'):
+                if _to_float(row_map.get(key)) is not None:
+                    rec[key] = _to_float(row_map[key])
             if row_map.get('split'):
                 rec['split'] = row_map['split']
             if row_map.get('eval_contract'):
@@ -835,7 +849,7 @@ def _parse_tsv_records(tp, source_label='results.tsv'):
             cfg_map = {}
             for i, col_name in enumerate(headers):
                 hl = h0_norm[i]
-                if hl in reserved or i >= len(cols):
+                if hl in reserved or hl in rec or i >= len(cols):
                     continue
                 v_str = cols[i].strip()
                 if not v_str:
@@ -849,6 +863,8 @@ def _parse_tsv_records(tp, source_label='results.tsv'):
             if metrics_map:
                 rec['metrics'] = metrics_map
                 for pk in _PRIORITY_METRIC_KEYS:
+                    if 'metric_name' in rec:
+                        break
                     if pk in metrics_map:
                         rec['metric_name'] = pk
                         break
@@ -979,6 +995,8 @@ def _merge_lifecycle_pair(older, newer):
     # update had a score, significance flag, or favorable confidence interval.
     merged = {k: v for k, v in older.items() if k in (
         '_source', 'exp_id', 'run_id', 'job_id', 'name', 'experiment_id', 'prediction_id',
+        'project_uid', 'run_uid', 'attempt_uid', 'observation_uid', 'attempt_id', 'arm_id', 'checkpoint',
+        'baseline_observation_uid', 'baseline_run_uid', 'baseline_attempt_uid',
         'family_id', 'direction_id', 'activation_epoch', 'direction_epoch', 'branch',
         'prediction_group', 'shared_assumption', 'hypothesis_id', 'logical_run_id',
         'tier', 'intervention_tier', 'purpose', 'move', 'experiment_role', 'role',
@@ -998,172 +1016,166 @@ def _merge_lifecycle_pair(older, newer):
     return merged
 
 
-def _retraction_targets(record):
-    targets = []
-    for k in ('retracts', 'retracted_exp_id', 'retracted_exp_ids', 'invalidates'):
-        v = record.get(k)
-        if isinstance(v, str) and v.strip():
-            targets.append(v.strip())
-        elif isinstance(v, (list, tuple)):
-            for item in v:
-                if isinstance(item, str) and item.strip():
-                    targets.append(item.strip())
-    if not targets:
-        ident = _exp_identifier(record)
-        if ident and ident != 'unnamed':
-            targets.append(ident)
-        rid = str(record.get('run_id') or '').strip()
-        if rid and rid not in targets:
-            targets.append(rid)
-    return targets
+def _aliases(rec):
+    aliases = _ev.run_ids(rec)
+    name = _exp_identifier(rec)
+    if name != 'unnamed':
+        aliases.add(name)
+    return aliases
+
+
+def _same_execution(a, b):
+    """A matching display name is insufficient when producer or scope IDs disagree."""
+    for key in ('project_uid', 'run_uid', 'attempt_uid', 'observation_uid', 'run_id',
+                'job_id', 'attempt_id', 'arm_id', 'checkpoint', 'checkpoint_id'):
+        if a.get(key) and b.get(key) and a[key] != b[key]:
+            return False
+    return _ev.compatible(a, b)
+
+
+def _apply_retractions(rows, corrections):
+    # Index *all* sources before resolving a correction. An alias must not change
+    # meaning when a second log is loaded, nor retract a different run on replay.
+    by_alias = {}
+    for i, row in enumerate(rows):
+        for alias in _aliases(row):
+            by_alias.setdefault(alias, []).append(i)
+    for rec in corrections:
+        targets = []
+        for key in ('retracts', 'retracted_exp_id', 'retracted_exp_ids', 'invalidates'):
+            value = rec.get(key)
+            for alias in value if isinstance(value, (tuple, list)) else [value]:
+                if isinstance(alias, str) and alias.strip():
+                    targets.append(alias.strip())
+        explicit = bool(targets)
+        if not targets:
+            targets = [str(_ev.field(rec, 'observation_uid', 'attempt_uid', 'run_uid',
+                                     'run_id', 'job_id') or _exp_identifier(rec))]
+        unresolved = []
+        for alias in targets:
+            scope = ({k: v for k, v in rec.items() if k not in ('run_id', 'job_id', 'run_uid',
+                      'attempt_uid', 'attempt_id', 'observation_uid')} if explicit else rec)
+            matches = [i for i in by_alias.get(alias, ()) if _same_execution(scope, rows[i])]
+            # A run-level correction may invalidate its own metrics, never
+            # unrelated attempts/arms that happen to share a legacy label.
+            whole_run = any(all(rows[i].get(k) == alias for i in matches)
+                            for k in ('run_uid', 'attempt_uid'))
+            if not matches and not explicit:
+                rows.append(dict(rec, retracted=True))
+                continue
+            if not matches or (len(matches) != 1 and not whole_run):
+                unresolved.append(alias)
+                continue
+            for i in matches:
+                if ((_ev.finite(rec.get('revision')) or 0) < (_ev.finite(rows[i].get('revision')) or 0)
+                        and rec.get('revision') is not None):
+                    continue
+                updated = dict(rows[i], retracted=True)
+                for key in ('retraction_reason', 'retracted_by', 'retracted_utc', 'verdict', 'detail'):
+                    if rec.get(key):
+                        target = 'retraction_detail' if key == 'detail' and updated.get(key) else key
+                        updated[target] = rec[key]
+                rows[i] = updated
+        if unresolved:
+            rows.append(dict(rec, _unresolved_retraction=unresolved, retracted=True))
+    return rows
+
+
+def _collapse_mirrors(rows):
+    """Collapse explicit mirrors only, preserving divergent measurements."""
+    jsonl = {}
+    for r in rows:
+        if r.get('_source') == 'experiments.jsonl':
+            for alias in _aliases(r):
+                jsonl.setdefault(alias, []).append(r)
+    final = []
+    for r in rows:
+        if r.get('_source') == 'results.tsv':
+            desc = str(r.get('detail') or r.get('description') or '')
+            labels = _aliases(r)
+            labels.update(token for token in re.findall(r'[A-Za-z0-9_.|-]{12,}', desc) if token in jsonl)
+            value = _extract_metric(r)
+            candidates = {id(other): other for label in labels for other in jsonl.get(label, ())
+                          if _same_execution(r, other)}
+            if len(candidates) == 1 and value is not None:
+                other = next(iter(candidates.values()))
+                metric = _extract_metric(other)
+                if metric is not None and abs(value - metric) <= 1e-5:
+                    continue
+        final.append(r)
+    return final
 
 
 def _consolidate_records(records):
-    """Merge in-progress dispatch rows, apply retroactive retractions, and dedup cross-source mirrors."""
-    out = []
-    pending_by_key = {}
-    prior_by_key = {}
-
-    def _register_prior(idx, rec):
-        src = rec.get('_source', '')
-        ident = _exp_identifier(rec)
-        rid = str(rec.get('run_id') or '').strip()
-        if ident and ident != 'unnamed':
-            prior_by_key.setdefault((src, 'id', ident), []).append(idx)
-            prior_by_key.setdefault(('any', 'id', ident), []).append(idx)
-        if rid:
-            prior_by_key.setdefault((src, 'run', rid), []).append(idx)
-            prior_by_key.setdefault(('any', 'run', rid), []).append(idx)
-
+    """Resolve lifecycle rows without confusing a display name with a run."""
+    out, corrections, pending = [], [], {}
+    seen = set()
+    revisions = {}
     for rec in records:
+        if _is_retracted(rec):
+            corrections.append(rec)
+            continue
+        aliases = _aliases(rec)
         src = rec.get('_source', '')
-        ident = _exp_identifier(rec)
-        rid = str(rec.get('run_id') or '').strip()
-        is_pend = _is_lifecycle_pending(rec)
-        is_diag = _is_diagnostic_or_smoke(rec)
-        is_ret = _is_retracted(rec)
-        key_id = (src, 'id', ident) if ident and ident != 'unnamed' else None
-        key_run = (src, 'run', rid) if rid else None
-
-        if is_ret:
-            targets = _retraction_targets(rec)
-            matched_indices = []
-            seen_idx = set()
-            for t in targets:
-                for k in ((src, 'id', t), (src, 'run', t), ('any', 'id', t), ('any', 'run', t)):
-                    for idx in prior_by_key.get(k, ()):
-                        if idx not in seen_idx and out[idx] is not None:
-                            seen_idx.add(idx)
-                            matched_indices.append(idx)
-            if matched_indices:
-                for idx in matched_indices:
-                    if _is_lifecycle_pending(out[idx]):
-                        merged = _merge_lifecycle_pair(out[idx], rec)
-                        merged['retracted'] = True
-                        out[idx] = merged
-                    else:
-                        updated = dict(out[idx])
-                        updated['retracted'] = True
-                        for meta_k in ('retraction_reason', 'retracted_by', 'retracted_utc', 'verdict', 'detail'):
-                            if rec.get(meta_k) and (meta_k != 'verdict' or rec.get(meta_k)):
-                                if meta_k == 'detail' and updated.get('detail'):
-                                    updated['retraction_detail'] = rec[meta_k]
-                                else:
-                                    updated[meta_k] = rec[meta_k]
-                        out[idx] = updated
-                if key_id:
-                    pending_by_key.pop(key_id, None)
-                if key_run:
-                    pending_by_key.pop(key_run, None)
-                # Suppress follow-up retraction-only shell if it only references already matched runs
-                if ident in targets or (rid and rid in targets) or _extract_metric(rec) is None:
+        if _is_lifecycle_pending(rec):
+            for alias in aliases:
+                pending.setdefault((src, alias), []).append(len(out))
+            out.append(rec)
+            continue
+        if pending and not _is_diagnostic_or_smoke(rec):
+            matches = {i for alias in aliases for i in pending.get((src, alias), ())
+                       if out[i] is not None and _same_execution(out[i], rec)}
+            if len(matches) == 1:
+                idx = matches.pop()
+                rec = _merge_lifecycle_pair(out[idx], rec)
+                out[idx] = None
+        # A versioned observation is immutable unless explicitly revised. Never
+        # infer replacement by file position or by exp_id alone.
+        identity = rec.get('observation_uid')
+        if identity:
+            rid = (str(rec.get('project_uid') or ''), str(identity))
+            rev = _ev.finite(rec.get('revision', 0))
+            if rev is not None:
+                prior = revisions.get(rid)
+                if prior and prior[0] > rev:
                     continue
-
-        if is_pend:
-            idx = len(out)
-            out.append(rec)
-            _register_prior(idx, rec)
-            if key_id:
-                pending_by_key[key_id] = idx
-            if key_run:
-                pending_by_key[key_run] = idx
-            continue
-
-        if is_diag:
-            idx = len(out)
-            out.append(rec)
-            _register_prior(idx, rec)
-            continue
-
-        matched_idx = None
-        if key_run and key_run in pending_by_key:
-            matched_idx = pending_by_key[key_run]
-        elif key_id and key_id in pending_by_key:
-            matched_idx = pending_by_key[key_id]
-
-        if matched_idx is not None and out[matched_idx] is not None:
-            moved = _merge_lifecycle_pair(out[matched_idx], rec)
-            if is_ret:
-                moved['retracted'] = True
-            pending_by_key.pop(key_id, None)
-            pending_by_key.pop(key_run, None)
-            out[matched_idx] = None
-            idx = len(out)
-            out.append(moved)
-            _register_prior(idx, moved)
-        else:
-            idx = len(out)
-            out.append(rec)
-            _register_prior(idx, rec)
-
-    consolidated = [r for r in out if r is not None]
-    jsonl_ids = set()
-    jsonl_rids = set()
-    jsonl_by_tok = {}
-    for r in consolidated:
-        if 'experiments.jsonl' in str(r.get('_source', '')):
-            eid = _exp_identifier(r)
-            if eid != 'unnamed':
-                jsonl_ids.add(eid)
-                if len(eid) >= 12:
-                    jsonl_by_tok.setdefault(eid, []).append(r)
-            if r.get('run_id'):
-                rid_s = str(r['run_id'])
-                jsonl_rids.add(rid_s)
-                if len(rid_s) >= 12:
-                    jsonl_by_tok.setdefault(rid_s, []).append(r)
-    long_toks = sorted(jsonl_by_tok.keys(), key=len, reverse=True)
-    final = []
-    for r in consolidated:
-        if r.get('_source') == 'results.tsv':
-            eid = _exp_identifier(r)
-            rid = str(r.get('run_id') or '')
-            if (eid != 'unnamed' and eid in jsonl_ids) or (rid and rid in jsonl_rids):
+                if prior and prior[0] < rev:
+                    for idx in prior[1]:
+                        out[idx] = None
+                    prior = None
+                if not prior:
+                    revisions[rid] = (rev, [])
+        if identity or rec.get('attempt_uid') or rec.get('run_uid'):
+            fingerprint = _ev.digest({k: v for k, v in rec.items()
+                                      if k not in ('_source', 'recorded_utc', 'timestamp', 'note', 'notes')})
+            if fingerprint in seen:
                 continue
-            desc = str(r.get('detail') or r.get('description') or '')
-            matched_mirror = False
-            if desc and long_toks:
-                tsv_ts = str(r.get('timestamp') or '').strip()
-                tsv_m = _extract_metric(r)
-                for tok in long_toks:
-                    if tok not in desc:
-                        continue
-                    if not re.search(r'(?:^|[^A-Za-z0-9_])' + re.escape(tok) + r'(?:$|[^A-Za-z0-9_])', desc):
-                        continue
-                    for jrec in jsonl_by_tok[tok]:
-                        jts = str(jrec.get('recorded_utc') or jrec.get('timestamp') or '').strip()
-                        jm = _extract_metric(jrec)
-                        if (tsv_ts and jts and tsv_ts == jts) or (
-                            tsv_m is not None and jm is not None and abs(tsv_m - jm) <= 1e-5
-                        ):
-                            matched_mirror = True
-                            break
-                    if matched_mirror:
-                        break
-            if matched_mirror:
-                continue
-        final.append(r)
-    return final
+            seen.add(fingerprint)
+        if identity and rev is not None:
+            revisions[rid][1].append(len(out))
+        out.append(rec)
+    rows = _collapse_mirrors([row for row in out if row is not None])
+    rows = _apply_retractions(rows, corrections) if corrections else rows
+    index = _ev.index_records(rows)
+    for i, row in enumerate(rows):
+        label = _exp_identifier(row)
+        if len(index.get(label.lower(), ())) > 1:
+            suffix = next((str(row[k]) for k in ('observation_uid', 'attempt_uid', 'run_uid',
+                           'run_id', 'job_id') if row.get(k) and
+                           len(index.get(str(row[k]).lower(), ())) == 1), None) or _ev.row_key(row)
+            rows[i] = dict(row, _display_id=label + '@' + suffix)
+    index = _ev.index_records(rows)
+    for i, row in enumerate(rows):
+        ref = _ev.reference_id(row)
+        if ref:
+            baseline, reason = _ev.resolve_record(index, ref, row)
+            if not reason and not _ev.reference_matches(row, baseline):
+                reason = 'invalid_reference'
+            if reason:
+                rows[i] = dict(row, _reference_error=reason)
+                if reason == 'ambiguous_reference':
+                    rows[i]['_ambiguous_reference'] = ref
+    return rows
 
 
 def _discover_arbor_trees(root):
@@ -1337,39 +1349,25 @@ def load_job_history(root=Path('.')):
     jp = root / JOBS_HISTORY_FILE
     if not jp.is_file():
         return []
-    ordered = []
-    idx_by_key = {}
-    try:
-        with jp.open('r', encoding='utf-8', errors='replace') as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or not s.startswith('{'):
-                    continue
-                try:
-                    obj = json.loads(s)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                if str(obj.get('event') or '').strip().lower() != 'terminal':
-                    continue
-                if str(obj.get('status') or '').strip().lower() != 'succeeded':
-                    continue
-                key = str(obj.get('run_id') or obj.get('name') or '').strip()
-                if not key:
-                    continue
-                if key in idx_by_key:
-                    ordered[idx_by_key[key]] = obj
-                else:
-                    idx_by_key[key] = len(ordered)
-                    ordered.append(obj)
-    except OSError:
-        return []
+    events = _lc.load_sibling(__file__, 'job-events.py')
+    ordered, seen = [], set()
+    # Apply corrections before filtering success. A superseding failure must
+    # retire the old success even if their display names differ.
+    for obj in events.current_history(_parse_jsonl_records(jp, 'job-history')):
+        if (str(obj.get('event') or '').strip().lower() != 'terminal'
+                or str(obj.get('status') or '').strip().lower() != 'succeeded'
+                or not (obj.get('name') or _ev.run_ids(obj))):
+            continue
+        key = events.terminal_identity(obj)
+        if key not in seen:
+            seen.add(key)
+            obj.pop('_source', None)
+            ordered.append(obj)
     return ordered
 
 
 def _job_to_telemetry_record(root, job):
-    rid = str(job.get('run_id') or job.get('name') or 'job').strip()
+    rid = str(job.get('run_id') or job.get('name') or job.get('run_uid') or 'job').strip()
     name = str(job.get('name') or rid).strip()
     cfg = {}
     metrics = {}
@@ -1655,7 +1653,7 @@ def _extract_observations(record, declared_metrics=()):
     if not isinstance(record, dict):
         return None, None, {}
     collected = {}
-    hint_name = str(record.get('metric_name') or '').strip()
+    hint_name = str(_ev.field(record, 'metric_name') or '').strip()
     top_declared = tuple(declared_metrics)
     top_priority = []
     for k in ('metric', 'primary_metric', 'four_grid', 'val_score', 'score', 'value') + top_declared + _PRIORITY_METRIC_KEYS:
@@ -1689,6 +1687,13 @@ def _extract_observations(record, declared_metrics=()):
     if isinstance(record.get('metrics'), dict):
         _extract_from_mapping(record['metrics'], top_declared, collected)
 
+    if _ev.metric_conflict(record):
+        return None, hint_name or None, collected
+    explicit = _ev.primary_value(record)
+    if explicit is not None:
+        primary_val = explicit
+        primary_name = hint_name or ('value' if 'value' in record and 'metric' not in record else 'metric')
+        collected[primary_name] = primary_val
     if primary_name is None and primary_val is not None:
         primary_name = hint_name or 'metric'
     return primary_val, primary_name, collected
@@ -3334,6 +3339,8 @@ def _is_explicit_family_reopen(record):
 
 def _comparator_matches_anchor(ci_comparator, anchor_exp_id, anchor_family, record=None, anchor_row=None):
     """A CI against another run may be useful, but cannot promote this anchor."""
+    if record and record.get('_reference_error'):
+        return False
     if record and _ev.reference_id(record):
         if anchor_row:
             if not _ev.reference_matches(record, anchor_row):
@@ -4936,7 +4943,7 @@ def analyze(root=Path('.')):
         exp_id = _exp_identifier(rec)
         if exp_id and exp_id != 'unnamed':
             logged_job_keys.add(exp_id.lower())
-        for lk in ('run_id', 'name'):
+        for lk in ('run_id', 'name', 'attempt_uid', 'run_uid', 'job_id'):
             lv = str(rec.get(lk) or '').strip().lower()
             if lv:
                 logged_job_keys.add(lv)
@@ -4955,6 +4962,16 @@ def analyze(root=Path('.')):
                     logged_result_stems.add(app.stem.lower())
                     if app.name.lower() == 'summary.json' and app.parent.name:
                         logged_result_stems.add(app.parent.name.lower())
+        if rec.get('_unresolved_retraction'):
+            implementation_issues.append({'exp_id': exp_id, 'reason': 'unresolved_retraction',
+                                          'keys': rec['_unresolved_retraction']})
+            continue
+        if _ev.metric_conflict(rec):
+            implementation_issues.append({'exp_id': exp_id, 'reason': 'conflicting_primary_metric'})
+            continue
+        if rec.get('_reference_error'):
+            implementation_issues.append({'exp_id': exp_id, 'reason': rec['_reference_error'],
+                                          'keys': [_ev.reference_id(rec)]})
         if _ev.disputed(rec):
             implementation_issues.append({'exp_id': exp_id, 'reason': 'effective_config_mismatch',
                                           'keys': _ev.config_check(rec).get('conflicts', [])})
@@ -5068,8 +5085,9 @@ def analyze(root=Path('.')):
         if retracted:
             retracted_experiments += 1
             finfo['retracted_runs'] += 1
-            if exp_id not in retracted_ids:
-                retracted_ids.append(exp_id)
+            withdrawn = rec.get('_display_id') or exp_id
+            if withdrawn not in retracted_ids:
+                retracted_ids.append(withdrawn)
             continue
 
         if _ev.pending(rec):
@@ -5359,7 +5377,7 @@ def analyze(root=Path('.')):
             # An improving measured series can merit another experiment even
             # before a confirmatory claim is warranted. Keep a separate high-water
             # mark so repeating a value cannot reset stagnation indefinitely.
-            comparable = bool(fid_cls == 'real_or_standard' and not diag_rec
+            comparable = bool(not rec.get('_reference_error') and fid_cls == 'real_or_standard' and not diag_rec
                               and not is_dup_rec and not _has_duplicate_marker(rec)
                               and not _is_rejected_or_invalid_baseline(rec)
                               and not _has_null_verdict(rec) and not _ev.invalid(rec))
@@ -5374,7 +5392,8 @@ def analyze(root=Path('.')):
                 observed_marks[scope_key] = metric
             elif prior_mark is not None:
                 observed_marks.setdefault(scope_key, prior_mark)
-            positive = not is_baseline_row and bool(bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos or advanced)
+            positive = not is_baseline_row and not rec.get('_reference_error') and bool(
+                bt or has_efficiency_win or charter_cost['charter_pass'] or row_ci_pos or advanced)
             probe_pos = bool(positive or _is_probe_positive_text(rec, out_low_dir))
             completed_run_events.append({
                 'seq_idx': len(completed_run_events),
@@ -5614,8 +5633,9 @@ def analyze(root=Path('.')):
     job_history_runs = len(job_history)
     unmatched_jobs = [
         j for j in job_history
-        if str(j.get('run_id') or '').strip().lower() not in logged_job_keys
-        and str(j.get('name') or '').strip().lower() not in logged_job_keys
+        if not any(str(j.get(k) or '').strip().lower() in logged_job_keys
+                   for k in (('attempt_uid',) if j.get('attempt_uid') else
+                             ('run_uid',) if j.get('run_uid') else ('run_id', 'job_id', 'name')))
     ]
     if completed_experiments == 0:
         unlogged_job_runs = job_history_runs
@@ -6718,20 +6738,6 @@ def cmd_log_experiment(args):
     if not isinstance(cfg, dict):
         raise ValueError('--config-json must be a JSON object')
     fp = canonical_fingerprint(args.family, cfg) if cfg else None
-    if fp and not args.allow_duplicate:
-        for rec in load_experiments(root):
-            if _is_lifecycle_pending(rec) and _exp_identifier(rec) == args.exp_id:
-                continue
-            rfam, _ = infer_family(rec)
-            rcfg = rec.get('config') if isinstance(rec.get('config'), dict) else rec.get('params')
-            rfp = canonical_fingerprint(rfam, rcfg) if isinstance(rcfg, dict) and rcfg else None
-            if rfp == fp:
-                print(json.dumps({
-                    'error': 'duplicate_config',
-                    'fingerprint': fp,
-                    'matched_exp_id': _exp_identifier(rec),
-                }, ensure_ascii=False), file=sys.stderr)
-                return 2
     rec = {
         'exp_id': args.exp_id,
         'family_id': args.family,
@@ -6757,7 +6763,53 @@ def cmd_log_experiment(args):
         rec['direction_id'] = args.direction_id
     if args.detail is not None:
         rec['detail'] = args.detail
-    locked_append_jsonl(root / EXPERIMENTS_LOG, rec)
+    for key in ('run_uid', 'attempt_uid', 'observation_uid', 'revision', 'arm_id',
+                'checkpoint', 'metric_name', 'eval_contract', 'split', 'seed'):
+        if getattr(args, key, None) is not None:
+            rec[key] = getattr(args, key)
+    _ev.inherit_identity(rec)
+    rec['project_uid'] = _ev.ensure_project_uid(root)
+    if rec.get('attempt_uid') and not rec.get('observation_uid'):
+        # Same attempt, same measured endpoint: replay is idempotent and a
+        # changed outcome needs a revision rather than another apparent run.
+        rec['observation_uid'] = _ev.digest([rec.get(k) for k in (
+            'project_uid', 'attempt_uid', 'exp_id', 'arm_id', 'checkpoint',
+            'metric_name', 'eval_contract', 'split', 'seed')])[:32]
+    p = root / EXPERIMENTS_LOG
+    with _locked_path(p.parent / ('.' + p.name + '.lock')):
+        # A launch may produce more than one observation. A replay of the
+        # same observation gets the original IDs, not another appended row.
+        matched_config = None
+        for old in load_experiments(root):
+            if _is_lifecycle_pending(old) and _exp_identifier(old) == args.exp_id:
+                continue
+            if rec.get('observation_uid') and rec['observation_uid'] == old.get('observation_uid'):
+                for key in ('run_uid', 'attempt_uid'):
+                    if old.get(key):
+                        rec.setdefault(key, old[key])
+                prior_revision = _ev.finite(old.get('revision')) or 0
+                if (not _same_execution(old, rec) or rec.get('revision', 0) < prior_revision):
+                    print(json.dumps({'error': 'conflicting_observation'}), file=sys.stderr)
+                    return 2
+                if rec.get('revision', 0) > prior_revision:
+                    continue
+                if any(old.get(k) != v for k, v in rec.items() if k not in ('recorded_utc', 'revision', 'detail')):
+                    print(json.dumps({'error': 'conflicting_observation'}), file=sys.stderr)
+                    return 2
+                print(json.dumps(old, ensure_ascii=False))
+                return 0
+            if fp and not args.allow_duplicate:
+                rfam, _ = infer_family(old)
+                rcfg = old.get('config') if isinstance(old.get('config'), dict) else old.get('params')
+                if isinstance(rcfg, dict) and rcfg and canonical_fingerprint(rfam, rcfg) == fp:
+                    matched_config = _exp_identifier(old)
+        if matched_config:
+            print(json.dumps({'error': 'duplicate_config', 'fingerprint': fp,
+                              'matched_exp_id': matched_config}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        for key in ('run_uid', 'attempt_uid', 'observation_uid'):
+            rec.setdefault(key, uuid.uuid4().hex)
+        _append_jsonl_unlocked(p, rec)
     print(json.dumps(rec, ensure_ascii=False))
     return 0
 
@@ -6813,9 +6865,24 @@ def main(argv=None):
     p.add_argument('--family', required=True)
     p.add_argument('--config-json', required=True)
 
+    p = sub.add_parser('reserve', help='Reserve one job before submission, reuse its key on recovery')
+    p.add_argument('--root', default='.')
+    p.add_argument('--launch-id', required=True)
+    p.add_argument('--attempt', type=int, default=1)
+
     p = sub.add_parser('log-experiment')
     p.add_argument('--root', default='.')
     p.add_argument('--exp-id', required=True)
+    p.add_argument('--run-uid')
+    p.add_argument('--attempt-uid')
+    p.add_argument('--observation-uid')
+    p.add_argument('--revision', type=int)
+    p.add_argument('--arm-id')
+    p.add_argument('--checkpoint')
+    p.add_argument('--metric-name')
+    p.add_argument('--eval-contract')
+    p.add_argument('--split')
+    p.add_argument('--seed', type=int)
     p.add_argument('--family', required=True)
     p.add_argument('--tier', required=True, choices=VALID_TIERS)
     p.add_argument('--config-json', default='{}')
@@ -6932,6 +6999,11 @@ def main(argv=None):
         return 0
     if a.command == 'check-dup':
         return cmd_check_dup(a.root, a.family, a.config_json)
+    if a.command == 'reserve':
+        entry = _ev.reserve_launch(a.root, a.launch_id, a.attempt)
+        entry['env'] = {'LEMVO_' + k.upper(): entry[k] for k in ('project_uid', 'run_uid', 'attempt_uid')}
+        print(json.dumps(entry, ensure_ascii=False))
+        return 0
     if a.command == 'log-experiment':
         return cmd_log_experiment(a)
     if a.command == 'portfolio-set':
