@@ -352,8 +352,22 @@ def _service_text(message):
         except ValueError:
             event = None
         if isinstance(event, dict):
-            if event.get('type') in ('error', 'turn.failed', 'turn.aborted', 'rate_limit_error') or event.get('is_error') or event.get('error'):
-                lines.append(str(event))
+            ev_type = event.get('type')
+            is_err_ev = bool(
+                ev_type in ('error', 'api_error', 'turn.failed', 'turn.aborted', 'rate_limit_error')
+                or event.get('is_error')
+                or event.get('error')
+            )
+            if not is_err_ev and ev_type is None and any(k in event for k in ('message', 'detail', 'retry_after', 'error_code')):
+                if (event.get('code') is not None or event.get('status') is not None
+                        or event.get('retry_after') is not None
+                        or re.search(
+                            r'(?:429|401|403|rate.?limit|usage.?limit|quota|unauthorized|forbidden|too many|window|限额|额度)',
+                            str(event.get('message') or event.get('detail') or ''), re.I,
+                        )):
+                    is_err_ev = True
+            if is_err_ev:
+                lines.append(json.dumps(event, ensure_ascii=False))
             continue
         lines.append(line)
     return '\n'.join(lines)
@@ -388,9 +402,142 @@ def _quota_reset(message, now):
     return None
 
 
+_PERMANENT_ACCOUNT_RE = re.compile(
+    r'\b(?:unauthorized|forbidden|billing|payment|insufficient_quota)\b'
+    r'|refresh.token|invalid.api.key|credit balance|sign in|log in'
+    r'|account (?:suspended|disabled|banned|closed)',
+    re.I,
+)
+_WINDOW_UNITS_SEC = {
+    's': 1, 'sec': 1, 'secs': 1, 'second': 1, 'seconds': 1,
+    'm': 60, 'min': 60, 'mins': 60, 'minute': 60, 'minutes': 60,
+    'h': 3600, 'hr': 3600, 'hrs': 3600, 'hour': 3600, 'hours': 3600,
+    'd': 86400, 'day': 86400, 'days': 86400,
+}
+
+
+_CN_WINDOW_UNITS_SEC = {
+    '秒': 1,
+    '分钟': 60,
+    '分': 60,
+    '小时': 3600,
+    '时': 3600,
+    '天': 86400,
+}
+
+
+def _quota_window_info(message, now):
+    """Classify recoverable timed or rolling-window quota limits without forging reset times.
+
+    Priority:
+      0. Permanent auth / billing / insufficient_quota errors always return None (classified as 'account')
+      1. Explicit reset timestamp (GLM 1310/1308 or explicit-timezone ISO timestamp on a 429/limit error)
+      2. Explicit Retry-After header/field (seconds or HTTP-date) or explicit relative reset duration
+      3. Rolling window limit (e.g. Kimi 5-hour English/Chinese usage limit) -> mode='window' (no fake reset_epoch)
+    """
+    import datetime
+    import email.utils
+    msg = _service_text(message)
+    if not msg:
+        return None
+    low = msg.lower()
+    http = r'(?m)(?:^\s*|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|api|response|code)\s*[:=]?\s*)'
+    if re.search(http + r'(?:401|403)\b', low) or _PERMANENT_ACCOUNT_RE.search(low):
+        return None
+    reset = _quota_reset(message, now)
+    if reset is not None:
+        return {'mode': 'reset_epoch', 'reset_epoch': int(reset)}
+    has_limit_ctx = bool(
+        re.search(r'(?:429|rate.?limit|usage.?limit|quota|too many requests|limit.*reset|window\s+ends|限额|额度)', low)
+    )
+    if not has_limit_ctx:
+        return None
+    # Explicit Retry-After seconds, JSON numeric retry_after, or RFC 2822 HTTP-date
+    ra = re.search(r'\bretry[-_ ]after["\']?\s*[:=]\s*["\']?([^"\'\r\n;{}]+)', msg, re.I)
+    if ra:
+        raw_ra = ra.group(1).strip()
+        m_num = re.match(r'^(\d+(?:\.\d+)?)(?:\s*(?:,|$|\b))', raw_ra)
+        if m_num:
+            sec = int(float(m_num.group(1)))
+            if 0 < sec <= 32 * 86400:
+                return {'mode': 'reset_epoch', 'reset_epoch': int(now) + sec}
+        else:
+            m_http_dt = re.match(
+                r'^((?:[A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4}))',
+                raw_ra, re.I,
+            )
+            cand_dt = m_http_dt.group(1) if m_http_dt else raw_ra.rstrip('., ')
+            try:
+                parsed = email.utils.parsedate_to_datetime(cand_dt)
+                if parsed is not None:
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                    when = int(parsed.timestamp())
+                    if now < when <= now + 32 * 86400:
+                        return {'mode': 'reset_epoch', 'reset_epoch': when}
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+    # Explicit timezone-aware ISO reset timestamp on a 429/limit error
+    iso_stamp = re.search(
+        r'(?:reset(?:s)?(?:\s+(?:at|on|time|until))?|try again\s+(?:at|after)|available\s+(?:at|after)|重置时间|将在)\s*[:：]?\s*'
+        r'(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|UTC|[+-]\d\d:?\d\d)\b',
+        msg, re.I,
+    )
+    if iso_stamp:
+        zone = iso_stamp.group(3).upper().replace(':', '')
+        if zone in ('Z', 'UTC'):
+            zone = '+0000'
+        try:
+            dt = datetime.datetime.strptime(
+                iso_stamp.group(1) + ' ' + iso_stamp.group(2) + zone,
+                '%Y-%m-%d %H:%M:%S%z',
+            )
+            when = int(dt.timestamp())
+            if now < when <= now + 32 * 86400:
+                return {'mode': 'reset_epoch', 'reset_epoch': when}
+        except (ValueError, OverflowError, OSError):
+            pass
+    # Explicit relative countdown, including compound durations ("resets in 1 hour 40 minutes")
+    rel = re.search(
+        r'(?:reset(?:s)?|try again|retry|available)\s+(?:in|after)\s+'
+        r'((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)',
+        low,
+    )
+    if rel:
+        total_sec = 0
+        for part_m in re.finditer(r'(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b', rel.group(1)):
+            total_sec += int(part_m.group(1)) * _WINDOW_UNITS_SEC.get(part_m.group(2), 0)
+        if 0 < total_sec <= 32 * 86400:
+            return {'mode': 'reset_epoch', 'reset_epoch': int(now) + total_sec}
+    rel_cn = re.search(r'(\d+)\s*(天|小时|分钟|秒)\s*后(?:重置|重试|恢复)', msg)
+    if rel_cn:
+        total_sec = int(rel_cn.group(1)) * _CN_WINDOW_UNITS_SEC.get(rel_cn.group(2), 0)
+        if 0 < total_sec <= 32 * 86400:
+            return {'mode': 'reset_epoch', 'reset_epoch': int(now) + total_sec}
+    # Rolling window limit without exact reset timestamp (English or Chinese, e.g. Kimi 5-hour usage limit)
+    win = re.search(
+        r'(?:current\s+)?(\d+)\s*[- ]?(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\s+'
+        r'(?:usage\s+limit|rate\s+limit|quota(?:\s+limit)?|rolling\s+window|window(?:\s+ends)?)',
+        low,
+    )
+    if win:
+        wsec = int(win.group(1)) * _WINDOW_UNITS_SEC.get(win.group(2), 0)
+        if 60 <= wsec <= 32 * 86400:
+            return {'mode': 'window', 'window_sec': wsec}
+    win_cn = re.search(r'(\d+)\s*(天|小时|分钟|秒)\s*(?:内)?(?:使用)?(?:限额|额度|窗口|限制)', msg)
+    if win_cn:
+        wsec = int(win_cn.group(1)) * _CN_WINDOW_UNITS_SEC.get(win_cn.group(2), 0)
+        if 60 <= wsec <= 32 * 86400:
+            return {'mode': 'window', 'window_sec': wsec}
+    if (re.search(r'(?:usage limit|quota)\b.*(?:window\s+ends|will\s+reset|rolling\s+window)', low, re.S)
+            or re.search(r'(?:使用限额|额度).*(?:窗口结束|重置)', msg, re.S)):
+        return {'mode': 'window', 'window_sec': 18000}
+    return None
+
+
 def service_kind(message):
-    """Only identified transient failures or timed quota errors can self-recover."""
-    if _quota_reset(message, time.time()) is not None:
+    """Only identified transient failures or recoverable quota limits can self-recover."""
+    if _quota_window_info(message, time.time()) is not None:
         return 'quota'
     msg = _service_text(message).lower()
     http = r'(?m)(?:^\s*|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|api|response|code)\s*[:=]?\s*)'
@@ -465,10 +612,34 @@ def _probe_has_response(td):
     return False
 
 
+def _quota_owner_id(pid):
+    """Quota probes also run on Windows desktops without a Linux /proc."""
+    ident = process_identity(pid)
+    if ident or os.name != 'nt':
+        return ident
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, int(pid or 0))  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            if not (times[1].dwHighDateTime or times[1].dwLowDateTime):
+                return 'win:%d' % ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _probe_active(probe):
     if not probe:
         return False
-    if probe.get('start') and process_identity(probe.get('pid')) == probe['start']:
+    if probe.get('start') and _quota_owner_id(probe.get('pid')) == probe['start']:
         return True
     # A controller can die before its active adapter or CLI. Do not issue a second
     # recovery call while that exact invocation is still live.
@@ -480,21 +651,68 @@ def _probe_active(probe):
         for k, s in (('adapter_pid', 'adapter_start'), ('pid_engine', 'pid_engine_start')))
 
 
+def _window_backoff_sec(window_sec, attempts):
+    try:
+        base = float(os.environ.get('LEMVO_QUOTA_WINDOW_BACKOFF_BASE_SEC', '300'))
+    except (ValueError, TypeError):
+        base = 300.0
+    if not (math.isfinite(base) and base > 0):
+        base = 300.0
+    cap = min(1800.0, max(base, float(window_sec or 18000) / 6.0))
+    step_mult = (1, 2, 3, 6)[min(max(int(attempts) - 1, 0), 3)]
+    return int(max(1, min(cap, base * step_mult)))
+
+
+def _window_label(window_sec, next_probe_epoch, now):
+    rem = max(0, int(math.ceil(next_probe_epoch - now)))
+    return 'window-%ds-backoff-%ds' % (int(window_sec or 0), rem)
+
+
 def service_quota(action, arg=None, extra=None):
-    """Persist quota expiry and grant at most one live recovery probe per scope."""
+    """Persist quota cooldown and grant at most one live recovery probe per scope.
+
+    Supports both exact reset_epoch cooldowns and rolling window-only cooldowns
+    (where no exact reset timestamp is invented and peers share stepped probing).
+    """
     path = _quota_file()
-    if action != 'record' and not path.is_file():
+    if action not in ('record', 'record-window') and not path.is_file():
         return ''
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _lc.locked_file(path.with_suffix('.lock')):
         state = load(path, {}) or {}
         now = time.time()
         reset = int(state.get('reset_epoch') or 0)
+        mode = str(state.get('mode') or ('window' if state.get('window_sec') and not reset else 'reset_epoch'))
         probe = state.get('probe') or {}
         if action == 'record':
-            reset = max(reset, int(arg))
-            atomic(path, {'reset_epoch': reset})
-            return _quota_label(reset)
+            if isinstance(arg, str) and arg.startswith('window:'):
+                action = 'record-window'
+                arg = arg.split(':', 1)[1]
+            else:
+                reset = max(reset, int(arg))
+                atomic(path, {'reset_epoch': reset})
+                return _quota_label(reset)
+        if action == 'record-window':
+            wsec = max(60, int(arg or 18000))
+            attempts = int(state.get('probe_attempts') or 0) + 1 if mode == 'window' else 1
+            delay = _window_backoff_sec(wsec, attempts)
+            next_probe = int(now) + delay
+            # Never shorten an existing stronger exact reset_epoch cooldown with a shorter window backoff.
+            if mode != 'window' and reset > now and reset >= next_probe:
+                atomic(path, {'reset_epoch': reset})
+                return _quota_label(reset)
+            if mode == 'window':
+                prev_next = int(state.get('next_probe_epoch') or 0)
+                if prev_next > next_probe:
+                    next_probe = prev_next
+            atomic(path, {
+                'mode': 'window',
+                'window_sec': wsec,
+                'hit_epoch': int(state.get('hit_epoch') or now),
+                'next_probe_epoch': next_probe,
+                'probe_attempts': attempts,
+            })
+            return _window_label(wsec, next_probe, now)
         if not state:
             return ''
         if action in ('bind', 'finish'):
@@ -506,10 +724,27 @@ def service_quota(action, arg=None, extra=None):
             elif int(extra) == 0:
                 path.unlink()
             else:
-                # A transient error on the first attempt should not unleash peers.
-                atomic(path, {'reset_epoch': int(now) + (120 if int(extra) == 8 else 0)})
+                if mode == 'window':
+                    wsec = max(60, int(state.get('window_sec') or 18000))
+                    attempts = int(state.get('probe_attempts') or 1) + 1
+                    delay = _window_backoff_sec(wsec, attempts) if int(extra) == 8 else 60
+                    atomic(path, {
+                        'mode': 'window',
+                        'window_sec': wsec,
+                        'hit_epoch': int(state.get('hit_epoch') or now),
+                        'next_probe_epoch': int(now) + delay,
+                        'probe_attempts': attempts,
+                    })
+                else:
+                    # A transient error on the first attempt should not unleash peers.
+                    atomic(path, {'reset_epoch': int(now) + (120 if int(extra) == 8 else 0)})
             return ''
-        if reset > now:
+        if mode == 'window':
+            next_probe = float(state.get('next_probe_epoch') or 0)
+            wsec = int(state.get('window_sec') or 18000)
+            if next_probe > now:
+                return _window_label(wsec, next_probe, now)
+        elif reset > now:
             return _quota_label(reset)
         if _probe_active(probe):
             if probe.get('turn') and _probe_has_response(probe['turn']):
@@ -520,7 +755,7 @@ def service_quota(action, arg=None, extra=None):
             return 'probe-pending'
         if action != 'acquire':
             raise ValueError('unknown quota action')
-        start = process_identity(arg)
+        start = _quota_owner_id(arg)
         if not start:
             raise ValueError('quota probe owner is unavailable')
         token = uuid.uuid4().hex
@@ -529,12 +764,19 @@ def service_quota(action, arg=None, extra=None):
         return 'probe:' + token
 
 
+def record_service_quota_from_message(message, now=None):
+    info = _quota_window_info(message, time.time() if now is None else now)
+    if not info:
+        return ''
+    if info['mode'] == 'reset_epoch':
+        return service_quota('record', str(info['reset_epoch']))
+    return service_quota('record-window', str(info['window_sec']))
+
+
 def report_service_kind(message):
     kind = service_kind(message)
     if kind == 'quota' and os.environ.get('LEMVO_TURN_DIR'):
-        reset = _quota_reset(message, time.time())
-        if reset:
-            service_quota('record', str(reset))
+        record_service_quota_from_message(message)
     print(kind)
 
 
@@ -1164,7 +1406,7 @@ def doctor(controller, invoked=''):
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
             'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
-            'lemvo-lens.py','lemvo-peers.py',
+            'lemvo-lens.py','lemvo-peers.py','paper-pipeline.py',
             'research-strategy.py','research-evidence.py','research-brief.py','research-colleague.py')
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
@@ -1192,15 +1434,24 @@ def doctor(controller, invoked=''):
                     break
         except (OSError, ValueError):
             peer_cat_usable = False
+    import shutil
+    p_accept_cli = shutil.which('p-accept')
+    tex_tools = {k: bool(shutil.which(k)) for k in ('pdflatex', 'latexmk', 'bibtex')}
+    ext_peer_auth = str(os.environ.get('LEMVO_ALLOW_EXTERNAL_PEER_REVIEW') or '').strip().lower() in ('1', 'true', 'yes')
     report['retrieval_capabilities'] = {
         'paper_search': bool(report['bundle'].get('paper-search.py')),
         'lemvo_lens': bool(report['bundle'].get('lemvo-lens.py') and report['bundle'].get('insightpro-client.py')),
         'lemvo_peers': bool(report['bundle'].get('lemvo-peers.py') and report['bundle'].get('peer-catalog.py')),
+        'fulltext_retrieval': bool(report['bundle'].get('paper-search.py') or report['bundle'].get('lemvo-lens.py')),
         'insightpro_client': bool(report['bundle'].get('insightpro-client.py')),
         'peer_catalog_script': bool(report['bundle'].get('peer-catalog.py')),
         'peer_catalog_dir': peer_cat_dir,
         'peer_catalog_installed': bool(peer_cat_dir),
         'peer_catalog_usable': peer_cat_usable,
+        'p_accept_cli': p_accept_cli,
+        'p_accept_available': bool(p_accept_cli),
+        'external_manuscript_review_authorized': ext_peer_auth,
+        'tex_toolchain': tex_tools,
         'offline_ready_without_catalog': True,
     }
     report['installed_candidates'] = []
@@ -1727,9 +1978,9 @@ if __name__ == '__main__':
     elif cmd == 'service-kind': report_service_kind(sys.stdin.read())
     elif cmd == 'service-quota':
         if sys.argv[2] == 'record':
-            reset = _quota_reset(sys.stdin.read(), time.time())
-            if reset:
-                print(service_quota('record', str(reset)))
+            lbl = record_service_quota_from_message(sys.stdin.read())
+            if lbl:
+                print(lbl)
         else:
             print(service_quota(*sys.argv[2:5]))
     elif cmd == 'service-retry': service_retry(*sys.argv[2:4])

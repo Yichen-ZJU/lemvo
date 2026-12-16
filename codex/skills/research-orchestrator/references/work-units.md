@@ -134,7 +134,13 @@ For controlled comparisons set LEMVO_DISPATCH_STYLE=full or compact and LEMVO_AU
 
 A confirmed periodic quota error records the provider reset time on this host. A single recovery turn tries again after reset. Ordinary transient failures use the normal retry schedule. If a wrapper hides credentials, identify a known shared allowance with the same non-secret LEMVO_QUOTA_ACCOUNT and LEMVO_QUOTA_PROVIDER on the relevant launches. Never put tokens in these labels.
 
-Independent advice is off by default. With LEMVO_COLLEAGUE=claude and an authorized Claude-compatible CLI, a managed unattended worker can ask one neutral question when competing explanations change a decision. This is a separate model request and can consume allowance. The optional adviser receives a bounded evidence packet in an empty working directory, with tools, skills and MCP disabled. The colleague's question and response are cached in .lemvo-colleague. It cannot enter the queue, approve work, control a GPU, or wake a waiting project. No repeated request on the same packet. The primary researcher can proceed without it.
+## 3.8.2 · 结果到达后怎样继续研究
+
+新观测随下一次正常派发交给研究者。优先看目标、有效的正反信号和仍无法解释的差异。可以直接构建方法、改进数据、验证解释或整理结论。做过诊断、改过程序、收到了作业回执都保留各自的进展记录。只有相关测量才更新目标进度，论文证据表单独按实际文档变化交付。局部负结果的适用范围跟随原始测量。
+
+工作单展示当前账本算出的反例。研究者自己提出的解释由可选的 `rival_explanations` 保存，省略则沿用，传空数组可清空。结果被更正或撤回后，相关主张仍保留，旧的支持依据会失效。可在已有的 `contribution_update` 中补充新证据。成功交接只确认派发时看到的版本，执行期间出现的新结果留给下一次派发。
+
+Independent advice is off by default. With `LEMVO_COLLEAGUE=claude` or `codex` and an authorized CLI, a managed unattended worker can consult a tool-free colleague on a new disagreement. This can consume allowance. Manual and automatic requests share the same evidence packet and receipt in `.lemvo-colleague`. A higher score on an unrelated run or a rewritten note does not renew an old disagreement. A failed handoff can reuse a cached reply. Advice cannot approve work, control a GPU or wake a waiting project.
 
 ## 3.8.1 · 批量结果与轮内收割
 

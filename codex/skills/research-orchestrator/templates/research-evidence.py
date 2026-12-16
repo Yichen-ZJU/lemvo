@@ -719,27 +719,103 @@ def brief(events, primary=None, active=None, issues=(), unassigned=()):
         return {k: v for k, v in data.items() if v not in (None, '', {}, [])}
 
     rows = []
+    notable_contrasts = []
     for key in ordered[:4]:
         original = groups[key]['rows']
         regular = [e for e in original if not e.get('diagnostic')]
+        diagnostics = [e for e in original if e.get('diagnostic')]
         series = regular or original
         best = (min if key[-1] == 'minimize' else max)(series, key=lambda ev: ev['metric'])
         first = next((e for e in series if e['is_baseline']), None)
         recent = series[-6:]
-        rows.append(dict(scope=[str(v)[:180] for v in key], n=len(series), observation_count=len(series),
-                         reference=[str(first['exp_id'])[:100], first['metric']] if first else None,
-                         diagnostic_only=not regular, separate_diagnostics=len(original)-len(series),
-                         best_observed=[str(best['exp_id'])[:100], best['metric']],
-                         recent=[ev['metric'] for ev in recent], latest=short(series[-1]),
-                         observed_advances=sum(bool(ev.get('observed_advance')) for ev in series),
-                         noise_band=series[-1].get('noise_band'),
-                         breakthroughs=sum(bool(ev.get('bt')) for ev in series)))
+        entry = dict(scope=[str(v)[:180] for v in key], n=len(series), observation_count=len(series),
+                     reference=[str(first['exp_id'])[:100], first['metric']] if first else None,
+                     diagnostic_only=not regular, separate_diagnostics=len(original)-len(series),
+                     best_observed=[str(best['exp_id'])[:100], best['metric']],
+                     recent=[ev['metric'] for ev in recent], latest=short(series[-1]),
+                     observed_advances=sum(bool(ev.get('observed_advance')) for ev in series),
+                     noise_band=series[-1].get('noise_band'),
+                     breakthroughs=sum(bool(ev.get('bt')) for ev in series))
+        if regular and diagnostics:
+            anchor_val = first['metric'] if first else best['metric']
+            by_contrast = sorted(
+                diagnostics,
+                key=lambda d: abs(float(d['metric']) - float(anchor_val)),
+                reverse=True,
+            )
+            picked = []
+            seen_d = set()
+            for cand in by_contrast[:2] + [diagnostics[-1]]:
+                cid = str(cand.get('display_id') or cand.get('exp_id') or id(cand))
+                if cid in seen_d:
+                    continue
+                seen_d.add(cid)
+                item = short(cand)
+                delta_ref = round(float(cand['metric']) - float(anchor_val), 6)
+                item['delta_vs_reference'] = delta_ref
+                picked.append(item)
+                is_real_contrast = bool(
+                    abs(delta_ref) > 1e-9
+                    or explicit_negative(item.get('outcome'))
+                    or re.search(
+                        r'\b(?:revers\w*|contradict\w*|discrepanc\w*|drop\w*|collaps\w*|diverg\w*)\b',
+                        str(item.get('outcome') or ''), re.I,
+                    )
+                )
+                if is_real_contrast and len(notable_contrasts) < 4:
+                    notable_contrasts.append({
+                        'id': item.get('id'),
+                        'scope': entry['scope'],
+                        'value': item.get('value'),
+                        'delta_vs_reference': delta_ref,
+                        'reference': entry['reference'],
+                        'measurement_key': cand.get('measurement_key'),
+                        'purpose': item.get('purpose') or 'diagnostic',
+                        'outcome': item.get('outcome') or '',
+                    })
+            if picked:
+                entry['diagnostic_highlights'] = picked
+        rows.append(entry)
+    if notable_contrasts or len(groups) > 0:
+        seen_nc = {str(c.get('id') or '') for c in notable_contrasts}
+        # Also retain high-signal diagnostic-only or explicitly negative-outcome observations
+        # from scopes outside the top-4 formal series (bounded to 4 total).
+        for key in ordered:
+            if len(notable_contrasts) >= 4:
+                break
+            grows = groups[key]['rows']
+            if not grows:
+                continue
+            cand = None
+            if all(e.get('diagnostic') for e in grows):
+                cand = grows[-1]
+            else:
+                negs = [e for e in grows if e.get('outcome') and explicit_negative(e.get('outcome'))]
+                if negs:
+                    cand = negs[-1]
+            if cand is None:
+                continue
+            cid = str(cand.get('display_id') or cand.get('exp_id') or '')[:100]
+            if not cid or cid in seen_nc:
+                continue
+            seen_nc.add(cid)
+            notable_contrasts.append({
+                'id': cid,
+                'scope': [str(v)[:100] for v in key],
+                'measurement_key': cand.get('measurement_key'),
+                'value': cand.get('metric'),
+                'purpose': str(cand.get('purpose') or ('diagnostic' if cand.get('diagnostic') else 'observation'))[:40],
+                'outcome': str(cand.get('outcome') or '')[:120],
+            })
     local = list(unassigned[-4:])
-    return {'series': rows, 'other_scopes': max(0, len(groups) - len(rows)),
-            'unassigned_reports': local,
-            'latest_qualitative': [short(e) for e in events if e.get('qualitative')][-2:],
-            'implementation_issues': list(issues)[-3:],
-            'evidence_id': digest([events, issues, local] if local else [events, issues])}
+    out = {'series': rows, 'other_scopes': max(0, len(groups) - len(rows)),
+           'unassigned_reports': local,
+           'latest_qualitative': [short(e) for e in events if e.get('qualitative')][-2:],
+           'implementation_issues': list(issues)[-3:],
+           'evidence_id': digest([events, issues, local] if local else [events, issues])}
+    if notable_contrasts:
+        out['notable_contrasts'] = notable_contrasts[:4]
+    return out
 
 
 def legacy_row_key(row):
@@ -752,10 +828,22 @@ def legacy_row_key(row):
                    field(row, 'effective_config')])[:24]
 
 
-def row_key(row):
+ROW_KEY_VERSION = 3
+
+
+def row_key(row, version=ROW_KEY_VERSION):
     """Reordering, note edits and retractions must not make old results look new."""
+    if version not in (2, ROW_KEY_VERSION):
+        return legacy_row_key(row)
+    scalar = primary_value(row)
+    label = field(row, 'metric_name')
+    if version == ROW_KEY_VERSION and scalar is None:
+        # A score nested in an older result can change independently of its run ID.
+        val, key, _ = extract_observations(row)
+        if val is not None:
+            scalar, label = val, key
     return digest([sorted(run_ids(row)), scope_contract(row), field(row, 'split'),
-                   field(row, 'metric_name'), primary_value(row), field(row, 'metrics'),
+                   label, scalar, field(row, 'metrics'),
                    field(row, 'seed'), field(row, 'baseline_metric'), field(row, 'paired_ci'),
                    field(row, 'effective_config'), field(row, 'attempt_id'), field(row, 'arm_id'),
                    field(row, 'checkpoint', 'checkpoint_id'), field(row, 'eval_seed'),
@@ -835,28 +923,502 @@ def reported_work(previous, result, metrics, new_rows, work):
     return trail[-3:] + [rec]
 
 
-def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
-                     local_change, implementation, current_turn):
-    """A rolling view of the parent question, independent of worker subtask names.
+_DIAGNOSTIC_PURPOSES = frozenset((
+    'diagnostic', 'probe', 'probe_only', 'sanity', 'smoke', 'debug',
+    'engineering_smoke', 'instrumentation', 'audit',
+))
 
-    The classification is a contextual hint to a researcher, never an execution
-    prerequisite. Genuine implementation and negative findings remain visible.
+_GOAL_DATASET_STOPWORDS = frozenset((
+    'a', 'an', 'the', 'real', 'world', 'held', 'out', 'heldout', 'dev', 'val',
+    'validation', 'test', 'train', 'training', 'set', 'split', 'splits', 'score',
+    'scores', 'metric', 'metrics', 'data', 'datasets', 'benchmarks', 'task', 'tasks',
+    'evaluation', 'eval', 'model', 'models', 'method', 'methods', 'for', 'on', 'in',
+    'of', 'and', 'or', 'to', 'with', 'without', 'using', 'under', 'across', 'all',
+))
+
+
+_NON_DATASET_TECH_TERMS = frozenset((
+    'gpu', 'gpus', 'cpu', 'cpus', 'tpu', 'vram', 'ram', 'cuda', 'triton', 'nccl',
+    'llm', 'llms', 'mllm', 'mllms', 'vlm', 'vlms', 'vla', 'vit', 'clip', 'blip',
+    'sft', 'rl', 'rlhf', 'rlvr', 'grpo', 'dpo', 'ppo', 'kto', 'orpo', 'opd', 'kd',
+    'kl', 'rkl', 'fkl', 'js', 'jsd', 'ce', 'mse', 'mae', 'rmse', 'nll', 'ppl',
+    'lora', 'qlora', 'dora', 'peft', 'moe', 'mla', 'gqa', 'mqa', 'mha', 'rope', 'alibi',
+    'cot', 'tot', 'rag', 'kv', 'ema', 'cfg', 'bpe', 'fp32', 'fp16', 'bf16', 'fp8', 'int8', 'int4', 'tf32',
+    'adam', 'adamw', 'sgd', 'rmsprop', 'rmsnorm', 'layernorm', 'swiglu', 'gelu', 'relu', 'silu',
+    'flashattention', 'deepspeed', 'fsdp', 'ddp', 'vllm', 'sglang', 'pytorch', 'torch', 'jax', 'onnx',
+    'qwen', 'qwen2', 'qwen2.5', 'llama', 'llama3', 'mistral', 'gemma', 'deepseek', 'internvl', 'llava',
+    'gpt', 'claude', 'gemini', 'kimi', 'glm', 'resnet', 'bert', 'roberta', 'whisper',
+    'sota', 'auc', 'auroc', 'auprc', 'ece', 'f1', 'em', 'iou', 'map', 'bleu', 'rouge', 'meteor', 'cider',
+    'wer', 'cer', 'fid', 'psnr', 'ssim', 'ci', 'p50', 'p95', 'p99', 'ood', 'iid',
+    'vqa', 'ocr', 'asr', 'tts', 'nlp', 'cv', 'ml', 'ai', 'sl', 'ul',
+    'api', 'cli', 'json', 'jsonl', 'csv', 'yaml', 'tex', 'pdf', 'latex', 'html', 'http', 'https', 'url',
+    'utc', 'aoe', 't0', 't1', 't2', 't3', 'icml', 'iclr', 'neurips', 'cvpr', 'iccv', 'eccv', 'acl', 'emnlp', 'aaai',
+))
+_KNOWN_BENCHMARKS = frozenset((
+    'mathvista', 'mathverse', 'mathvision', 'mmlu', 'mmlu-pro', 'mmlu_pro',
+    'gsm8k', 'pope', 'hallusionbench', 'mmmu', 'mmmu-pro', 'mmmu_pro',
+    'mmbench', 'mmstar', 'mmvet', 'mm-vet', 'seedbench', 'scienceqa',
+    'chartqa', 'docvqa', 'textvqa', 'infovqa', 'ai2d', 'okvqa', 'vqav2',
+    'amber', 'ocrbench', 'realworldqa', 'blink', 'olympiadbench',
+    'humaneval', 'mbpp', 'swe-bench', 'swebench', 'livecodebench', 'gpqa',
+    'aime', 'arc', 'hellaswag', 'winogrande', 'truthfulqa', 'bbh', 'drop',
+    'squad', 'imagenet', 'cifar', 'cifar10', 'cifar100', 'coco', 'ade20k',
+    'longbench', 'ruler', 'niah', 'bfcl', 'tau-bench', 'mt-bench',
+    'alpaca-eval', 'arena-hard', 'wildbench', 'gaia', 'math500', 'math-500',
+))
+_DS_QUALIFIER_RE = re.compile(
+    r'-(?:dev|val|validation|test|testmini|mini|full|all|ood|id|clean|random|popular|adversarial|\d+(?:shot|k|samples?)?)$'
+)
+
+
+def _norm_dataset_name(name):
+    s = re.sub(r'[_\s/]+', '-', str(name or '').strip().lower())
+    return re.sub(r'-+', '-', s).strip('-')
+
+
+def _strip_dataset_qualifiers(norm_name):
+    cur = norm_name
+    for _ in range(3):
+        nxt = _DS_QUALIFIER_RE.sub('', cur).strip('-')
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _dataset_matches_goal(row_ds, goal_ds):
+    """Allow an explicit dataset plus a split/sample qualifier, never two different variants."""
+    r, g = _norm_dataset_name(row_ds), _norm_dataset_name(goal_ds)
+    if not (r and g):
+        return False
+    if r == g:
+        return True
+    # Preserve numeric identities (e.g. CIFAR-10 vs CIFAR-100). A sample
+    # suffix may refine a named dataset, it cannot equate two distinct ones.
+    return (r == _strip_dataset_qualifiers(g) or g == _strip_dataset_qualifiers(r))
+
+
+_BENCHMARK_MENTION = re.compile(
+    r'(?<![a-z0-9_-])(?:' + '|'.join(re.escape(s) for s in sorted(_KNOWN_BENCHMARKS, key=len, reverse=True))
+    + r')(?![a-z0-9_-])', re.I)
+
+
+def _goal_named_datasets(goal):
+    """Extract explicitly named target datasets/benchmarks from a project goal."""
+    text = str(goal or '')
+    # Longest whole name wins even for lower-case or mixed-language goals.
+    found = {m.group(0).lower() for m in _BENCHMARK_MENTION.finditer(text)
+             if m.group(0).isupper() or len(m.group(0)) > 4}
+    for m in re.finditer(
+        r'(?:(?<![A-Za-z0-9_])(?:benchmark|dataset|suite|corpus)(?![A-Za-z0-9_])|基准(?:测试)?|数据集|评测集)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_./-]{0,40})',
+        text, re.I,
+    ):
+        tok = m.group(1).strip('.,;:()[]').lower()
+        if tok and tok not in _GOAL_DATASET_STOPWORDS and tok not in _NON_DATASET_TECH_TERMS:
+            found.add(tok)
+    for m in re.finditer(
+        r'(?<![A-Za-z0-9_])([A-Z][a-z]+[A-Z][A-Za-z0-9_-]*|[A-Z]{2,}[A-Za-z0-9_-]{1,})(?![A-Za-z0-9_])',
+        text,
+    ):
+        tok = m.group(1).strip('.,;:()[]').lower()
+        if not tok or tok in _GOAL_DATASET_STOPWORDS or tok in _NON_DATASET_TECH_TERMS:
+            continue
+        if re.fullmatch(r'\d+(?:\.\d+)?b', tok) or re.match(
+            r'^(?:qwen|llama|mistral|gemma|deepseek|internvl|llava|gpt|claude|gemini|glm|kimi)\d', tok
+        ):
+            continue
+        before = text[max(0, m.start() - 28):m.start()]
+        after = text[m.end():min(len(text), m.end() + 28)]
+        in_eval_ctx = bool(
+            tok in _KNOWN_BENCHMARKS
+            or re.search(
+                r'(?:(?<![A-Za-z0-9_])(?:on|across|for|evaluating|evaluate|eval|benchmark|dataset|suite)\s+$|(?:在|对|针对)\s*$)',
+                before, re.I,
+            )
+            or re.search(
+                r'^(?:\s+(?:dev|val|validation|test|split|benchmark|dataset|suite|leaderboard)(?![A-Za-z0-9_])|\s*(?:上|中|的|评测|测试|基准|数据集))',
+                after, re.I,
+            )
+        )
+        if in_eval_ctx:
+            found.add(tok)
+    return found
+
+
+def _is_diagnostic_observation(row):
+    if not isinstance(row, dict):
+        return False
+    if field(row, 'diagnostic') is True or field(row, 'probe_validated') is True:
+        return True
+    role = str(field(row, 'purpose', 'experiment_role', 'role') or '').strip().lower()
+    if role in _DIAGNOSTIC_PURPOSES or any(role.startswith(p + '_') or role.startswith(p + '-') for p in ('diagnostic', 'probe', 'smoke')):
+        return True
+    return False
+
+
+# The strategy reader and goal attribution share the same legacy metrics.
+PRIORITY_METRIC_KEYS = (
+    'metric', 'primary_metric', 'four_grid', 'val_score', 'accuracy',
+    'balanced_accuracy', 'image_accuracy', 'accuracy_all', 'both_correct',
+    'change_pair_accuracy', 'all_four_accuracy', 'invariant_pair_accuracy',
+    'f1', 'auroc', 'composite', 'val_bpb', 'loss', 'score', 'value',
+)
+
+
+_DIAGNOSTIC_KEYS = frozenset((
+    'elapsed_seconds', 'wall_sec', 'train_loss', 'logged_train_loss',
+    'peak_allocated_gib', 'families', 'rows_judged', 'optimizer_steps',
+    'optimizer_steps_expected', 'lora_r', 'lora_alpha', 'grad_accum', 'lr',
+    'seed', 'max_steps', 'limit', 'train_steps', 'train_rows', 'infer_rows',
+    'exposure_rows', 'exposure_sequences', 'adapter_witness_delta_norm',
+    'conclusion_unchanged', 'cycle', 'iteration',
+))
+_METRIC_SUFFIXES = (
+    '_accuracy', '_score', '_f1', '_auc', '_auroc', '_bpb',
+    '_rmse', '_mae', '_rate', '_pass_rate', '_acc',
+)
+_METRIC_KEY_RE = re.compile(
+    r'(?:^|[._-])(?:accuracy(?:_[a-z0-9_]+)?|balanced_accuracy|image_accuracy|'
+    r'both_correct|composite|f1(?:_[a-z0-9_]+)?|auroc|auc|val_bpb|bpb|rmse|mae|pass_rate|exact_match)$',
+    re.I,
+)
+_NON_METRIC_TAIL_RE = re.compile(
+    r'(?:_delta|_ci|_lo|_hi|_std|_err|_count|_n|_tokens|_seconds|_ms|_latency|_time|'
+    r'_changes|_corrections|_regressions|_parsed|_terminated|_mapped)$',
+    re.I,
+)
+_CONTROL_ARM_RE = re.compile(
+    r'(?:^|[._-])(black|wrong|empty|blank|shuffled|teacher|baseline|greedy|zero|position|all)(?:$|[._-])',
+    re.I,
+)
+_SKIP_NESTED_METRIC_KEYS = frozenset((
+    'paired_vs_base', 'paired_vs_sft', 'bootstrap', 'paired_ci', 'ci_95', 'ci',
+    'metadata', 'exclusions', 'provenance', 'skipped', 'config', 'params',
+))
+_PREFERRED_NESTED_KEYS = (
+    'overall', 'summary', 'metrics', 'result', 'primary', 'opd', 'crossworld',
+    'verified_endpoints', 'student', 'vcd', 'candidate', 'filtered', 'consensus',
+    'modes', 'conditions', 'splits', 'categories',
+)
+
+
+def metric_float(val):
+    """Legacy rate strings are accepted for measured endpoints only."""
+    if isinstance(val, str):
+        ratio = re.fullmatch(r'(-?\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)', val.strip())
+        if ratio:
+            a, b = finite(ratio.group(1)), finite(ratio.group(2))
+            return finite(a / b) if a is not None and b and b > 0 else None
+    return finite(val)
+
+
+def _is_control_metric_key(k):
+    return bool(_CONTROL_ARM_RE.search(str(k or '')))
+
+
+def _flatten_numeric_entries(d, prefix='', depth=0, max_depth=4):
+    """Yield (dotted_key, float_val) for scalar values in flat-dotted or nested dicts."""
+    if not isinstance(d, dict) or depth > max_depth:
+        return []
+    out = []
+    for k, v in d.items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl in _SKIP_NESTED_METRIC_KEYS or kl in _DIAGNOSTIC_KEYS:
+            continue
+        fk = (prefix + '.' + ks) if prefix else ks
+        f = metric_float(v)
+        if f is not None:
+            out.append((fk, f))
+        elif isinstance(v, dict):
+            if 'value' in v:
+                fv = metric_float(v.get('value'))
+                if fv is not None:
+                    out.append((fk, fv))
+            out.extend(_flatten_numeric_entries(v, prefix=fk, depth=depth + 1, max_depth=max_depth))
+    return out
+
+
+def _extract_derived_ratio_metrics(d, collected=None):
+    """Derive accuracy ratios from verified count/confusion-matrix blocks without inventing denominators."""
+    flat = _flatten_numeric_entries(d)
+    if not flat:
+        return None, None
+    flat_map = {}
+    for fk, fv in flat:
+        flat_map[fk.lower()] = (fk, fv)
+
+    derived = []
+    # Case A: <prefix>.correct paired with <prefix>.n
+    for fk_low, (fk_orig, corr_v) in flat_map.items():
+        if fk_low.endswith('.correct'):
+            pref = fk_low[:-8]
+            n_pair = flat_map.get(pref + '.n')
+            if n_pair is not None and n_pair[1] > 0 and 0.0 <= corr_v <= n_pair[1]:
+                ratio = float(corr_v) / float(n_pair[1])
+                mname = fk_orig[:-8] + '.accuracy'
+                derived.append((mname, ratio))
+
+    # Case B: top-level denominator n/total/common_n paired with *_correct
+    denom = None
+    for dk in ('n', 'total', 'common_n'):
+        if dk in flat_map and flat_map[dk][1] > 0:
+            denom = flat_map[dk][1]
+            break
+    if denom is not None:
+        for fk_low, (fk_orig, corr_v) in flat_map.items():
+            if fk_low.endswith('_correct') and 0.0 <= corr_v <= denom:
+                ratio = float(corr_v) / float(denom)
+                mname = fk_orig[:-8] + '_accuracy'
+                derived.append((mname, ratio))
+
+    # Case C: confusion matrix <prefix>.{tp,fp,fn,tn} or flat {tp,fp,fn,tn}
+    conf_prefixes = set()
+    for fk_low in flat_map:
+        for cf in ('.tp', '.fp', '.fn', '.tn'):
+            if fk_low.endswith(cf):
+                conf_prefixes.add(fk_low[:-len(cf)])
+    if all(k in flat_map for k in ('tp', 'fp', 'fn', 'tn')):
+        conf_prefixes.add('')
+    for pref in sorted(conf_prefixes):
+        sep = (pref + '.') if pref else ''
+        if all((sep + c) in flat_map for c in ('tp', 'fp', 'fn', 'tn')):
+            tp = flat_map[sep + 'tp'][1]
+            fp = flat_map[sep + 'fp'][1]
+            fn = flat_map[sep + 'fn'][1]
+            tn = flat_map[sep + 'tn'][1]
+            tot = tp + fp + fn + tn
+            if tot > 0:
+                acc = float(tp + tn) / float(tot)
+                mname = (flat_map[sep + 'tp'][0][:-3] + '.accuracy') if pref else 'accuracy'
+                derived.append((mname, acc))
+
+    if derived:
+        for mname, val in derived:
+            if collected is not None and mname not in collected:
+                collected[mname] = val
+        # Prefer non-control derived ratio first
+        for mname, val in derived:
+            if not _is_control_metric_key(mname):
+                return val, mname
+        return derived[0][1], derived[0][0]
+
+    # Case D: standalone *_correct counts when no denominator exists anywhere
+    correct_counts = [
+        (fk_orig, corr_v)
+        for fk_low, (fk_orig, corr_v) in flat_map.items()
+        if fk_low.endswith('_correct') and corr_v >= 0.0
+    ]
+    if correct_counts:
+        for fk_orig, corr_v in correct_counts:
+            if collected is not None and fk_orig not in collected:
+                collected[fk_orig] = corr_v
+        for fk_orig, corr_v in correct_counts:
+            if not _is_control_metric_key(fk_orig):
+                return corr_v, fk_orig
+        return correct_counts[0][1], correct_counts[0][0]
+
+    return None, None
+
+
+def _extract_from_mapping(d, declared_metrics=(), collected=None, _prefix='', _depth=0):
+    if not isinstance(d, dict):
+        return None, None
+    ordered_keys = []
+    for k in tuple(declared_metrics) + PRIORITY_METRIC_KEYS:
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    primary_val = None
+    primary_name = None
+
+    def _full_key(k):
+        return (_prefix + '.' + str(k)) if _prefix else str(k)
+
+    def _read_scalar_or_nested_val(v):
+        f = metric_float(v)
+        if f is not None:
+            return f
+        if isinstance(v, dict) and 'value' in v:
+            return metric_float(v.get('value'))
+        return None
+
+    def _set_primary(val, fk, allow_control=False):
+        nonlocal primary_val, primary_name
+        if primary_val is None and val is not None:
+            if allow_control or not _is_control_metric_key(fk):
+                primary_val = val
+                primary_name = fk
+
+    control_fallback = None
+    for k in ordered_keys:
+        if k in d and k.lower() not in _DIAGNOSTIC_KEYS:
+            val = _read_scalar_or_nested_val(d.get(k))
+            if val is not None:
+                fk = _full_key(k)
+                if collected is not None and fk not in collected:
+                    collected[fk] = val
+                if not _is_control_metric_key(fk):
+                    _set_primary(val, fk)
+                elif control_fallback is None:
+                    control_fallback = (val, fk)
+
+    for k, v in d.items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl in _DIAGNOSTIC_KEYS or kl in _SKIP_NESTED_METRIC_KEYS:
+            continue
+        val = _read_scalar_or_nested_val(v)
+        if val is not None:
+            fk = _full_key(ks)
+            is_metric_key = bool(
+                k in ordered_keys
+                or (
+                    not _NON_METRIC_TAIL_RE.search(kl)
+                    and (kl.endswith(_METRIC_SUFFIXES) or _METRIC_KEY_RE.search(kl))
+                )
+            )
+            if is_metric_key:
+                if collected is not None and fk not in collected:
+                    collected[fk] = val
+                if not _is_control_metric_key(fk):
+                    _set_primary(val, fk)
+                elif control_fallback is None:
+                    control_fallback = (val, fk)
+
+    if _depth < 3:
+        pref_idx = {pk: i for i, pk in enumerate(_PREFERRED_NESTED_KEYS)}
+        dict_items = []
+        for k, v in d.items():
+            if not isinstance(v, dict):
+                continue
+            kl = str(k).lower()
+            if kl in _SKIP_NESTED_METRIC_KEYS or kl in _DIAGNOSTIC_KEYS:
+                continue
+            p_rank = pref_idx.get(kl, len(_PREFERRED_NESTED_KEYS))
+            ctrl_rank = 1 if _is_control_metric_key(_full_key(k)) else 0
+            dict_items.append((ctrl_rank, p_rank, str(k), v))
+        dict_items.sort(key=lambda item: (item[0], item[1], item[2]))
+        for ctrl_rank, _, ks, sub_d in dict_items:
+            sub_val, sub_name = _extract_from_mapping(
+                sub_d, declared_metrics=declared_metrics, collected=collected,
+                _prefix=_full_key(ks), _depth=_depth + 1,
+            )
+            if sub_val is not None:
+                if ctrl_rank == 0 and not _is_control_metric_key(sub_name):
+                    _set_primary(sub_val, sub_name)
+                elif control_fallback is None:
+                    control_fallback = (sub_val, sub_name)
+
+    if primary_val is None and control_fallback is not None:
+        primary_val, primary_name = control_fallback
+
+    if _depth == 0 and primary_val is None:
+        d_val, d_name = _extract_derived_ratio_metrics(d, collected=collected)
+        if d_val is not None:
+            primary_val, primary_name = d_val, d_name
+
+    return primary_val, primary_name
+
+
+def extract_observations(record, declared_metrics=()):
+    """Extract primary metric (value, name) plus all readable evaluation endpoints."""
+    if not isinstance(record, dict):
+        return None, None, {}
+    collected = {}
+    hint_name = str(field(record, 'metric_name') or '').strip()
+    top_declared = ((hint_name,) if hint_name else ()) + tuple(declared_metrics)
+    top_priority = []
+    for k in ('metric', 'primary_metric', 'four_grid', 'val_score', 'score', 'value') + top_declared + PRIORITY_METRIC_KEYS:
+        if k not in top_priority:
+            top_priority.append(k)
+    top_priority = tuple(top_priority)
+
+    primary_val = None
+    primary_name = None
+
+    for k in top_priority:
+        if k in record and k.lower() not in _DIAGNOSTIC_KEYS:
+            v = metric_float(record.get(k))
+            if v is not None:
+                name = hint_name if (k in ('metric', 'val_score', 'score', 'value') and hint_name) else k
+                collected[name] = v
+                if primary_val is None:
+                    primary_val = v
+                    primary_name = name
+
+    for container_key in ('result', 'metrics'):
+        c = record.get(container_key)
+        if isinstance(c, dict):
+            c_val, c_name = _extract_from_mapping(c, top_declared, collected)
+            if primary_val is None and c_val is not None:
+                primary_val = c_val
+                primary_name = c_name
+
+    if metric_conflict(record):
+        return None, hint_name or None, collected
+    explicit = primary_value(record)
+    if explicit is not None:
+        primary_val = explicit
+        primary_name = hint_name or ('value' if 'value' in record and 'metric' not in record else 'metric')
+        collected[primary_name] = primary_val
+    elif hint_name and primary_val is not None:
+        # A requested endpoint is not a label for the first available number.
+        # Keep other observations visible without passing them off as the target.
+        requested = hint_name.casefold()
+        named = {v for k, v in collected.items() if k.casefold() == requested
+                 or k.casefold().endswith('.' + requested)}
+        if named:
+            primary_val = named.pop() if len(named) == 1 else None
+        elif primary_name not in ('metric', 'value', 'primary_metric', 'score', 'val_score', hint_name):
+            primary_val = None
+        primary_name = hint_name
+    if primary_name is None and primary_val is not None:
+        primary_name = hint_name or 'metric'
+    return primary_val, primary_name, collected
+
+
+def measurement_view(row, extractor=None):
+    """Project a ledger observation once, independently of whether its variant was kept.
+
+    A scalar in an arbitrary metrics dictionary is not an endpoint. Prefer the
+    declared value, then the existing strategy reader for legacy named scores.
     """
-    prior = obj(prev.get('project_progress'))
-    primary = str(metric_name or prior.get('metric_name') or '').strip().lower()
-    values = metric_values(metrics)
-    token = digest(values)[:16] if values else ''
+    if not isinstance(row, dict) or pending(row) or invalid(row):
+        return None
+    view = evaluation_view(row)
+    name = str(field(view, 'metric_name') or '').strip()
+    value = primary_value(row)
+    if value is None:
+        v, k, _ = (extractor or extract_observations)(row)
+        value = finite(v)
+        name = name or str(k or '')
+    return dict(name=name, value=value, diagnostic=_is_diagnostic_observation(row),
+                dataset=str(field(view, *AXES[0]) or ''), split=str(field(view, 'split') or ''),
+                endpoints=metric_values(field(row, 'metrics')))
+
+
+def target_observations(goal, primary, rows, metrics=(), extractor=None):
+    """Return the measured rows that bear on this target, independently of who uses them."""
+    primary = str(primary or '').strip().lower()
     goal_words = re.sub(r'[_\W]+', ' ', goal.lower()).strip()
+    goal_datasets = _goal_named_datasets(goal)
+
+    def mentioned(name):
+        words = re.sub(r'[_\W]+', ' ', name).strip()
+        return bool(words and (' ' + words + ' ') in (' ' + goal_words + ' '))
+
+    # With no configured primary, use an explicitly named goal when available.
+    # Other measurements stay in the ledger, including useful auxiliary results.
+    generic = ('', 'metric', 'score', 'value', 'primary_metric', 'val_score')
+    has_target = primary not in generic or any(mentioned(k) for k in PRIORITY_METRIC_KEYS if k not in generic)
 
     def relevant(name):
-        text = str(name or '').lower()
-        words = re.sub(r'[_\W]+', ' ', text).strip()
-        named = bool(words and (' ' + words + ' ') in (' ' + goal_words + ' '))
-        if primary and primary not in ('metric', 'score', 'value'):
-            return text == primary or words == re.sub(r'[_\W]+', ' ', primary).strip() or named
-        return named
+        text = str(name or '').strip().lower()
+        if primary not in generic and re.sub(r'[_\W]+', ' ', text) == re.sub(r'[_\W]+', ' ', primary):
+            return True
+        return mentioned(text) or (text == 'acc' and mentioned('accuracy'))
 
-    new_values = bool(token and token not in (prior.get('value_keys') or []))
     def relevant_scope(row):
         view = evaluation_view(row)
         split = str(field(view, 'split') or '').lower()
@@ -867,28 +1429,53 @@ def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
         if real and not re.search(r'synthetic|controlled|合成|受控', goal_words):
             if re.search(r'synthetic|toy|合成', str(field(view, 'dataset', 'benchmark', 'provenance') or ''), re.I):
                 return False
+        if goal_datasets:
+            row_ds_raw = str(field(view, 'dataset', 'benchmark', 'dataset_id', 'eval_dataset') or '').strip()
+            if row_ds_raw and row_ds_raw.lower() not in ('default', 'unknown', 'unspecified'):
+                matched_ds = any(_dataset_matches_goal(row_ds_raw, gd) for gd in goal_datasets)
+                if not matched_ds:
+                    return False
         return True
 
     reports = metrics if isinstance(metrics, list) else [metrics]
-    named_hit = new_values and any(isinstance(item, dict) and relevant_scope(item)
+    named_hit = any(isinstance(item, dict) and not _is_diagnostic_observation(item)
+        and not invalid(item) and not pending(item) and relevant_scope(item)
         and any(relevant(k) for k, v in metric_values(item)) for item in reports)
-    def addresses_target(r):
-        if not relevant_scope(r):
-            return False
-        if invalid(r) or pending(r):
-            return False
-        if any(relevant(k) for k, v in metric_values(field(r, 'metrics'))):
-            return True
-        name = field(r, 'metric_name')
-        # A fair comparison or a real CI on an unrelated side metric is still
-        # a side result. Preserve the observation without resetting the goal.
-        if name and primary and primary not in ('metric', 'score', 'value') and not relevant(name):
-            return False
-        return (finite(field(r, 'metric')) is not None or bool(field(r, 'paired_ci'))
-                or field(r, 'probe_validated') is True)
 
-    direct = any(addresses_target(r) for r in rows)
-    changed = bool(direct or (not rows and named_hit))
+    def addresses_target(r, obs):
+        if not obs or obs['diagnostic'] or not relevant_scope(r):
+            return False
+        if any(relevant(k) for k, v in obs['endpoints']):
+            return True
+        if has_target and obs['name'].lower() not in generic and not relevant(obs['name']):
+            return False
+        # No untyped counters or time fields earn automatic credit. A named
+        # measurement, including a negative one, can still answer the question.
+        return obs['value'] is not None or bool(obs['name'] and field(r, 'paired_ci'))
+
+    matched = []
+    diagnostic = False
+    for row in rows:
+        obs = measurement_view(row, extractor)
+        if addresses_target(row, obs):
+            matched.append(row)
+        if obs and obs['diagnostic']:
+            diagnostic = True
+    return matched, diagnostic, named_hit
+
+
+def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
+                     local_change, implementation, current_turn, extractor=None):
+    """Track answers to the parent question separately from work or diagnosis."""
+    prior = obj(prev.get('project_progress'))
+    # None means the strategy reader did not run. An explicit empty metric
+    # means this project has several endpoints and no single primary.
+    primary = str((prior.get('metric_name') if metric_name is None else metric_name) or '').strip().lower()
+    values = metric_values(metrics)
+    token = digest(values)[:16] if values else ''
+    new_values = bool(token and token not in (prior.get('value_keys') or []))
+    matched, diag_rows, named_hit = target_observations(goal, primary, rows, metrics, extractor)
+    changed = bool(matched or (not rows and new_values and named_hit))
     idle_work = bool(work and (not launched or rows or values))
     streak = int(prior.get('work_since_target') or 0)
     side = int(prior.get('ancillary_turns') or 0)
@@ -898,9 +1485,21 @@ def project_progress(prev, goal, metric_name, rows, metrics, work, launched,
         streak += 1
         if values or rows or local_change or not implementation:
             side += 1
+    if changed:
+        progress_kind = 'target_measurement'
+    elif diag_rows:
+        progress_kind = 'diagnostic_observation'
+    elif implementation or launched:
+        progress_kind = 'implementation_or_launch'
+    elif local_change:
+        progress_kind = 'local_artifact'
+    else:
+        progress_kind = 'none'
     return {'goal': str(goal)[:240], 'metric_name': primary,
             'work_since_target': streak, 'ancillary_turns': side,
             'last_target_turn': current_turn if changed else prior.get('last_target_turn'),
+            'last_diagnostic_turn': current_turn if diag_rows else prior.get('last_diagnostic_turn'),
+            'progress_kind': progress_kind,
             'target_changed': changed, 'last_local_values': values[:4] or prior.get('last_local_values', []),
             'value_keys': ((prior.get('value_keys') or []) + ([token] if new_values else []))[-24:]}
 

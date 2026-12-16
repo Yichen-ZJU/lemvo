@@ -696,3 +696,211 @@ def has_pending_steer(root):
     if not qdir.is_dir():
         return False
     return any(True for _ in qdir.glob('q-*.md'))
+
+
+class RequestContextObserver:
+    """Per-CLI context telemetry. Never adds streamed estimates to the cost ledger."""
+
+    _fields = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+
+    def __init__(self):
+        self.active = {}          # parent tool -> current stream message ID
+        self.order = {}           # retain request order even when an older ID reappears
+        self.samples = {}         # ID -> (priority, input, basis, line, lower_bound)
+        self.parents = {}         # ID -> parent_tool_use_id (None for main session)
+        self.components = {}      # ID -> (uncached_input, cache_read, cache_write or None)
+        self.number = 0
+        self.zero_starts = self.zero_assistants = 0
+        self.fallback = None
+
+    @staticmethod
+    def _valid_id(mid):
+        return (isinstance(mid, str) and 0 < len(mid) <= 512
+                and mid.lower() not in ('none', 'null', 'undefined', 'unknown')
+                and not any(c.isspace() for c in mid))
+
+    @staticmethod
+    def _count(n):
+        return type(n) is int and n >= 0
+
+    def _input(self, usage, delta=False):
+        if not isinstance(usage, dict):
+            return None, False
+        # Some GLM adapters omit cache creation. Keep the observed lower bound
+        # explicit rather than treating a missing field as a measured zero.
+        partial = delta and self._fields[2] not in usage
+        values = [usage.get(k) for k in (self._fields[:2] if partial else self._fields)]
+        if all(self._count(v) for v in values):
+            return sum(values), partial
+        return None, False
+
+    def feed(self, event, line_no=None):
+        self.number += 1
+        line = self.number if line_no is None else line_no
+        if not isinstance(event, dict):
+            return
+        parent = event.get('parent_tool_use_id')
+        if event.get('type') in ('event_msg', 'event') and isinstance(event.get('payload'), dict):
+            event = event['payload']
+            parent = event.get('parent_tool_use_id') or parent
+        if event.get('type') == 'stream_event' and isinstance(event.get('event'), dict):
+            event = event['event']
+        parent = event.get('parent_tool_use_id') or parent
+        if parent is not None and (not isinstance(parent, str) or len(parent) > 512):
+            return
+        kind = event.get('type')
+        message = event.get('message')
+        message = message if isinstance(message, dict) else {}
+        mid = event.get('message_id') or message.get('id')
+        # Some adapters omit parent_tool_use_id on deltas. An ID retains its
+        # stream association even when the start had no usage yet.
+        if self._valid_id(mid) and mid in self.parents:
+            if parent is not None and self.parents[mid] != parent:
+                return
+            parent = self.parents[mid]
+        if kind in ('message_stop', 'result'):
+            self.active.pop(parent, None)
+            if kind == 'result' and parent is None:
+                # Only legacy, zero-valued streams need the terminal mean.
+                # The terminal usage is cumulative, never another request.
+                total, _ = self._input(event.get('usage'))
+                calls = event.get('num_turns')
+                if total and (self.zero_starts or self.zero_assistants):
+                    if not self._count(calls) or not calls:
+                        calls = self.zero_starts or self.zero_assistants
+                    self.fallback = (max(1, total // calls), line)
+                self.zero_starts = self.zero_assistants = 0
+            return
+        if kind == 'token_count':
+            info = event.get('info')
+            usage = info.get('last_token_usage') if isinstance(info, dict) else None
+            n = usage.get('input_tokens') if isinstance(usage, dict) else None
+            if self._count(n) and n:
+                self.samples[self.number] = (1, n, 'codex-last-token-usage', line, False)
+                self.parents[self.number] = parent
+            return
+        if kind not in ('assistant', 'message_start', 'message_delta'):
+            return
+        if kind == 'message_delta':
+            if 'message_id' not in event and 'id' not in message:
+                mid = self.active.get(parent)
+            if not self._valid_id(mid):
+                return
+            usage_obj = event.get('usage')
+            n, partial = self._input(usage_obj, delta=True)
+            priority, basis = 3, 'claude-message-delta-ordinary-plus-cache'
+        else:
+            if kind == 'message_start':
+                self.active[parent] = mid if self._valid_id(mid) else None
+            usage_obj = message.get('usage')
+            n, partial = self._input(usage_obj)
+            if not parent and isinstance(usage_obj, dict) and usage_obj.get('input_tokens') == 0 and all(
+                    self._count(usage_obj[k]) and usage_obj[k] == 0 for k in self._fields if k in usage_obj):
+                if kind == 'message_start':
+                    self.zero_starts += 1
+                else:
+                    self.zero_assistants += 1
+            priority = 2 if kind == 'assistant' else 1
+            basis = 'claude-message-ordinary-plus-cache'
+        if self._valid_id(mid):
+            self.order.setdefault(mid, self.number)
+            self.parents[mid] = parent
+        else:
+            # Anonymous legacy observations can still guide fresh/resume, but
+            # cannot be safely added across wrappers or repeated tool blocks.
+            mid = self.number
+        if not n:
+            return
+        previous = self.samples.get(mid)
+        if previous and previous[0] > priority:
+            return
+        self.samples[mid] = (priority, n, basis, line, partial)
+        self.parents[mid] = parent
+        if isinstance(usage_obj, dict):
+            u_in = usage_obj.get('input_tokens')
+            u_cr = usage_obj.get('cache_read_input_tokens')
+            u_cw = usage_obj.get('cache_creation_input_tokens')
+            self.components[mid] = (
+                u_in if self._count(u_in) else None,
+                u_cr if self._count(u_cr) else None,
+                u_cw if self._count(u_cw) else None,
+            )
+
+    def snapshot(self, path=''):
+        if self.samples:
+            main_keys = [k for k in self.samples if not self.parents.get(k)]
+            sub_keys = [k for k in self.samples if self.parents.get(k)]
+            # Session resume / handoff tracks the MAIN session's context window,
+            # never shrunk or inflated by isolated subagent invocations.
+            if main_keys:
+                latest = max(main_keys, key=lambda key: self.order.get(key, key))
+                _, n, basis, line, partial = self.samples[latest]
+            else:
+                # An unmetered primary stream cannot inherit a child's window.
+                n, basis, line, partial = None, 'main-session-unobserved', None, False
+            sizes = [v[1] for v in self.samples.values()]
+            identified = all(isinstance(k, str) for k in self.samples)
+            snap = {'scope': 'per_request' if main_keys else 'subagents_only', 'input_tokens': n, 'basis': basis,
+                    'source': str(path), 'event_line': line, 'estimated': False,
+                    'latest_input_tokens': n, 'peak_input_tokens': max(sizes),
+                    'observed_total_input_tokens': sum(sizes) if identified else None,
+                    'observed_requests': len(sizes) if identified else None,
+                    'latest_is_lower_bound': partial,
+                    'has_partial_inputs': any(v[4] for v in self.samples.values())}
+            if identified:
+                def _agg(keys):
+                    if not keys:
+                        return {'requests': 0, 'input_tokens': 0, 'uncached_input': 0,
+                                'cache_read': 0, 'cache_write': 0,
+                                'peak_input_tokens': 0, 'latest_input_tokens': 0}
+                    ordered_k = sorted(keys, key=lambda k: self.order.get(k, 0))
+                    vals = [self.samples[k][1] for k in ordered_k]
+                    comps = [self.components.get(k) for k in ordered_k]
+                    u_in = sum(c[0] for c in comps if c and c[0] is not None) if all(c and c[0] is not None for c in comps) else None
+                    u_cr = sum(c[1] for c in comps if c and c[1] is not None) if all(c and c[1] is not None for c in comps) else None
+                    u_cw = sum(c[2] for c in comps if c and c[2] is not None) if all(c and c[2] is not None for c in comps) else None
+                    return {
+                        'requests': len(ordered_k),
+                        'input_tokens': sum(vals),
+                        'uncached_input': u_in,
+                        'cache_read': u_cr,
+                        'cache_write': u_cw,
+                        'peak_input_tokens': max(vals),
+                        'latest_input_tokens': vals[-1],
+                    }
+
+                snap['main_session'] = _agg(main_keys)
+                sub_summary = _agg(sub_keys)
+                by_parent = {}
+                for k in sub_keys:
+                    by_parent.setdefault(str(self.parents[k]), []).append(k)
+                if by_parent:
+                    sub_summary['by_parent'] = {pid: _agg(pkeys) for pid, pkeys in sorted(by_parent.items())}
+                snap['subagents'] = sub_summary
+                tot_in = snap['observed_total_input_tokens'] or 0
+                snap['subagent_input_share'] = round(float(sub_summary['input_tokens']) / float(tot_in), 4) if tot_in > 0 else 0.0
+            return snap
+        if self.fallback:
+            n, line = self.fallback
+            return {'scope': 'per_request', 'input_tokens': n, 'estimated': True,
+                    'source': str(path), 'event_line': line,
+                    'basis': 'claude-result-zero-stream-fallback',
+                    'latest_input_tokens': None, 'peak_input_tokens': None,
+                    'observed_total_input_tokens': None, 'observed_requests': 0}
+        return None
+
+
+def observe_request_context(path):
+    """Read request observations once, including partial or interrupted CLI runs."""
+    observer = RequestContextObserver()
+    try:
+        with Path(path).open(encoding='utf-8', errors='replace') as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                observer.feed(event, line_no)
+    except OSError:
+        pass
+    return observer.snapshot(path)

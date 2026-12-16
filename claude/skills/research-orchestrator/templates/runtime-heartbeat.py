@@ -114,6 +114,9 @@ class LiveContext:
                     self.observer.active = obs.active
                 elif None in obs.active:
                     self.observer.active[None] = obs.active[None]
+                for parent, mid in self.observer.active.items():
+                    if mid:
+                        self.observer.parents[mid] = parent
             self.observer.feed(event, self.line)
         if self.skipping or len(self.partial) > self.MAX_LINE:
             self.skipping = True

@@ -501,7 +501,7 @@ class LemvoV36Tests(unittest.TestCase):
             (root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in exps), encoding='utf-8')
 
             snap = self.strategy.analyze(root)
-            self.assertEqual(snap['strategy_version'], '3.8.1')
+            self.assertEqual(snap['strategy_version'], '3.8.2')
             self.assertEqual(snap['direction_frontier']['active_direction']['public_query'], 'visual contrastive decoding object hallucination')
             self.assertTrue(snap['direction_pivot_suggested'])
 
@@ -619,7 +619,13 @@ class LemvoV36Tests(unittest.TestCase):
             self.assertTrue(found)
             self.assertEqual(found, hits('peer-catalog.py'))
         peers = _load_tpl('lemvo-peers.py', 'lemvo_peers_cli')
-        with mock.patch.object(peers.shutil, 'which', return_value='/bin/p-accept'), \
+        with mock.patch.dict(os.environ, {'LEMVO_ALLOW_EXTERNAL_PEER_REVIEW': ''}), \
+                mock.patch.object(peers.shutil, 'which', return_value='/bin/p-accept'), \
+                mock.patch.object(peers.subprocess, 'call', return_value=0) as invoke:
+            self.assertEqual(peers.main(['evaluate', '--candidate', 'paper draft.pdf']), 2)
+            invoke.assert_not_called()
+        with mock.patch.dict(os.environ, {'LEMVO_ALLOW_EXTERNAL_PEER_REVIEW': '1'}), \
+                mock.patch.object(peers.shutil, 'which', return_value='/bin/p-accept'), \
                 mock.patch.object(peers.subprocess, 'call', return_value=2) as invoke:
             self.assertEqual(peers.main(['evaluate', '--candidate', 'paper draft.pdf']), 2)
             invoke.assert_called_once_with(['/bin/p-accept', 'evaluate', '--candidate', 'paper draft.pdf'])

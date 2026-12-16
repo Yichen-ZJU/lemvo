@@ -1020,6 +1020,40 @@ def cmd_usage_from():
     print("COST_USD=%s" % (repr(cost) if cost is not None else "unknown"))
     print("MODELUSAGE=%s" % ("present" if modelusage else "absent"))
 
+def _format_error_payload(raw, limit=1200):
+    """Extract readable text from structured error objects or long error prefaces without dropping the tail."""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if len(s) >= 2 and s[0] == '{' and s[-1] == '}':
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                raw = parsed
+    if isinstance(raw, dict):
+        pieces = []
+        for k in ("code", "status", "status_code", "type", "retry_after", "reset_at"):
+            v = raw.get(k)
+            if v is not None and v != "":
+                pieces.append("%s=%s" % (k, v))
+        for k in ("message", "msg", "detail", "result"):
+            v = raw.get(k)
+            if v is not None and v != "":
+                pieces.append(_format_error_payload(v, limit=limit) if isinstance(v, (dict, str)) else str(v))
+        nested = raw.get("error")
+        if nested is not None and nested != "":
+            pieces.append(_format_error_payload(nested, limit=limit))
+        s = " ".join(p for p in pieces if p).strip() or json.dumps(raw, ensure_ascii=False)
+    else:
+        s = str(raw or "").strip()
+    s = " ".join(s.split())
+    if len(s) <= limit:
+        return s
+    half = max(120, (limit - 5) // 2)
+    return s[:half] + " ... " + s[-half:]
+
+
 def cmd_outcome_from():
     """v4.5：从结构化终端事件判引擎自报成败（与进程 rc 分离）。
     claude: type=result 且 is_error=true / subtype=error* → failed；
@@ -1032,14 +1066,15 @@ def cmd_outcome_from():
             if t in ("turn.failed", "turn.aborted"):
                 outcome = "failed"
                 e = ev.get("error")
-                err = json.dumps(e, ensure_ascii=False)[:300] if e else t
+                err = _format_error_payload(e) if e else t
             elif t == "turn.completed":
                 outcome = "ok"
             elif t == "result":
                 if ev.get("is_error") is True or str(ev.get("subtype", "")).startswith("error"):
                     outcome = "failed"
                     errs = ev.get("errors")
-                    err = ("; ".join(str(x) for x in errs))[:300] if errs else str(ev.get("result", ""))[:300]
+                    raw_err = "; ".join(_format_error_payload(x) for x in errs) if errs else ev.get("result", "")
+                    err = _format_error_payload(raw_err)
                 else:
                     outcome = "ok"
     except OSError:

@@ -43,8 +43,8 @@ def pick(row, fields):
 def observation(row):
     view = ev.evaluation_view(row)
     item = pick(view, 'exp_id run_id run_uid attempt_uid observation_uid arm_id checkpoint '
-                'question_id status split metric_name direction seed eval_seed timestamp '
-                'eval_contract dataset benchmark notes n unit units')
+                'checkpoint_id question_id status split metric_name direction seed eval_seed timestamp '
+                'eval_contract eval_protocol dataset benchmark notes n unit units')
     source = str(row.get('_source') or '')
     item['source'] = (strategy.EXPERIMENTS_LOG if source == 'experiments.jsonl'
                       else source.split(':', 1)[-1])
@@ -61,9 +61,13 @@ def observation(row):
     elif not strategy.is_completed(row):
         item['issue'] = 'incomplete'
     else:
-        item['value'] = ev.primary_value(row)
+        obs = ev.measurement_view(row) or {}
+        if obs.get('name'):
+            item['metric_name'] = obs['name']
+        item['value'] = obs.get('value')
         if item['value'] is None:
             item['issue'] = 'no_unique_primary'
+    item['observation_key'] = ev.row_key(row)
     endpoints = ev.obj(ev.field(row, 'metrics'))
     aux = [(k, ev.finite(v)) for k, v in endpoints.items()
            if k != item.get('metric_name') and ev.finite(v) is not None]
@@ -301,20 +305,20 @@ def activity(turn):
     path = local(Path('turns') / turn / 'engine-stdout.jsonl')
     if not path.is_file():
         return {'issue': 'missing_trace'}
-    counts, messages, peak, reads = Counter(), set(), None, Counter()
+    counts, reads = Counter(), Counter()
+    observer = lc.RequestContextObserver()
     with path.open(encoding='utf-8', errors='replace') as stream:
         for line in stream:
             try:
                 x = ev.obj(json.loads(line))
             except ValueError:
                 continue
+            observer.feed(x)
             kind = x.get('type')
             if kind == 'result':
                 counts['cli_num_turns'] = x.get('num_turns')
             elif kind in ('assistant', 'user'):
                 message = ev.obj(x.get('message'))
-                if kind == 'assistant' and message.get('id'):
-                    messages.add(str(message['id']))
                 content = message.get('content')
                 for e in content if isinstance(content, list) else []:
                     if ev.obj(e).get('type') == 'tool_use':
@@ -329,23 +333,19 @@ def activity(turn):
                 if item.get('type') in ('command_execution', 'mcp_tool_call', 'file_change'):
                     counts['tool_calls'] += 1
                     counts['tool_result_chars'] += len(str(item.get('aggregated_output') or item.get('result') or ''))
-            if kind in ('event_msg', 'event'):
-                x = ev.obj(x.get('payload'))
-            elif kind == 'stream_event':
-                x = ev.obj(x.get('event'))
-            value = None
-            if x.get('type') == 'token_count':
-                value = ev.finite(ev.obj(ev.obj(x.get('info')).get('last_token_usage')).get('input_tokens'))
-            if x.get('type') in ('message_start', 'assistant'):
-                usage = ev.obj(ev.obj(x.get('message')).get('usage'))
-                parts = [ev.finite(usage.get(k)) for k in (
-                    'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')]
-                if None not in parts:
-                    value = sum(parts)
-            if value and value > 0:
-                peak = max(peak or 0, value)
-    return dict(counts, assistant_ids=len(messages) or None, observed_peak_input=peak,
-                repeated_read_calls=sum(n-1 for n in reads.values()) if reads else None)
+    usage = observer.snapshot(path) or {}
+    out = dict(counts, assistant_ids=len(observer.order) or None,
+               observed_peak_input=usage.get('peak_input_tokens'),
+               repeated_read_calls=sum(n-1 for n in reads.values()) if reads else None)
+    if 'main_session' in usage:
+        for field, key in (('main_session_usage', 'main_session'), ('subagent_usage', 'subagents')):
+            summary = usage[key]
+            out[field] = {k: summary[k] for k in ('requests', 'uncached_input', 'cache_read', 'cache_write')}
+            out[field]['total_input'] = summary['input_tokens']
+        out['total_observed_input'] = usage['observed_total_input_tokens']
+        out['subagent_input_share'] = usage['subagent_input_share']
+        out['has_partial_inputs'] = usage.get('has_partial_inputs', False)
+    return out
 
 
 def utc(ts):

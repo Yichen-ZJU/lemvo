@@ -24,6 +24,7 @@ CANONICAL_FILES = (
     'paper-search.py',
     'lemvo-lens.py',
     'lemvo-peers.py',
+    'paper-pipeline.py',
     'peer-catalog.py',
     'research-strategy.py',
     'research-evidence.py',
@@ -40,6 +41,7 @@ SHARED_SKILL_FILES = (
     'skills/research-orchestrator/references/macro-strategy.md',
     'skills/research-orchestrator/references/verdict-and-gates.md',
     'skills/autoresearch/SKILL.md',
+    'skills/paper-production/SKILL.md',
     'skills/experiment-forge/SKILL.md',
     'skills/experiment-forge/references/contract.md',
 )

@@ -1,3 +1,9 @@
+# 3.8.2 - 2026-12-17
+
+- Carry measured observations and corrected results across research decisions and into manuscript tables. Preserve negative findings within their tested scope.
+- Add the paper pipeline for venue preparation, manuscript evidence and local review. Read structured review tables including critical findings. Track presentation, responses and measured evidence separately. Escalations and withdrawn evidence reopen the issue.
+- Respect inline execution for both automatic and manual consultations. Keep unasked questions available for later decisions. No new research approval step.
+
 # 3.8.1 hotfix - 2026-12-16
 
 - A managed harvest stages confirmed failures as well as successes. Only successful handoff acknowledges the exact receipt, even after marker rotation. Pending exits and newer corrections remain separate.
