@@ -157,6 +157,84 @@ class Harvest(unittest.TestCase):
         self.poll()
         self.assertFalse(self.pending())
 
+    def test_failed_harvest_survives_marker_and_registry_rotation(self):
+        job = self.register()
+        self.done(status='failed')
+        row = self.runtime.harvest([job])[0]
+        self.assertTrue(row['ack_on_success'])
+        Path('A.json').rename('old.json')
+        write(self.registry, [])
+        write(self.report, dict(status='waiting', handled_events=[row['event_key']]))
+        work.settle(self.td)
+        self.assertEqual(len(self.pending()), 1)
+        self.assertEqual(je.confirm_observed(self.td), 1)
+        self.assertEqual(je.confirm_observed(self.td), 0)
+        self.poll()
+        self.assertFalse(self.pending())
+
+    def test_failed_harvest_never_acks_a_correction_or_failed_turn(self):
+        job = self.register()
+        self.done(status='failed')
+        key = self.runtime.harvest([job])[0]['event_key']
+        write(self.report, dict(status='completed'))
+        work.settle(self.td)
+        self.done(value=.88)
+        self.poll()
+        je.confirm_observed(self.td)
+        self.assertEqual([r['status'] for r in self.pending()], ['succeeded'])
+        self.assertNotEqual(key, self.pending()[0]['event_key'])
+        other = self.register('B')
+        self.done('B', status='failed')
+        failed = self.runtime.harvest([other])[0]['event_key']
+        write(self.report, dict(status='failed', handled_events=[failed]))
+        self.assertEqual(je.confirm_observed(self.td), 0)
+        self.assertIn(failed, [r['event_key'] for r in self.pending()])
+
+    def retry(self, name):
+        return self.runtime.register(990010 + ord(name), job_id=name, done=['done.json'], failed=['FAILED'])
+
+    def test_anonymous_retry_owns_result_once_across_both_registries(self):
+        first = self.retry('A')
+        Path('FAILED').write_text('oom')
+        self.poll()
+        Path('FAILED').rename('prior_failure')
+        self.retry('B')
+        self.retry('C')
+        write('done.json', dict(shard=0, n=500, wall_sec=14.1, out='records.jsonl'))
+        self.assertEqual(self.runtime.harvest([first])[0]['status'], 'failed')
+        write(self.report, dict(status='waiting'))
+        work.settle(self.td)
+        je.confirm_observed(self.td)
+        for rows in (list(reversed(je.load(self.registry))), je.load(self.registry)[:2]):
+            write(self.registry, rows)
+            self.poll()
+            self.assertEqual([(r['job_id'], r['status']) for r in self.pending()], [('C', 'succeeded')])
+        self.assertEqual(len(list(self.directory.glob('job-event-*.json'))), 2)
+
+    def test_retry_explicit_identity_and_live_producers(self):
+        self.retry('A')
+        self.retry('B')
+        write('done.json', dict(job_id='A', status='completed', metrics={'acc':.7}))
+        with patch.object(je, '_alive_identity', return_value=True):
+            self.poll()
+            self.assertEqual([(r['job_id'], r['status']) for r in self.pending()], [('A','succeeded')])
+            write('done.json', dict(status='completed', metrics={'acc':.8}))
+            self.poll()
+            self.assertEqual(len(self.pending()), 1)
+            self.assertTrue(all(r['producer_alive'] for r in je.load('.lemvo-jobstates.json')))
+        self.poll()
+        self.assertEqual({r['job_id']:r['metrics']['acc'] for r in self.pending()}, {'A':.7, 'B':.8})
+
+    def test_retry_shared_failure_and_independent_shard(self):
+        self.retry('A')
+        self.retry('B')
+        self.register('C')
+        self.done('C')
+        Path('FAILED').write_text('oom')
+        self.poll()
+        self.assertEqual(sorted((r['job_id'], r['status']) for r in self.pending()),
+                         [('B', 'failed'), ('C', 'succeeded')])
+
     def test_no_ack_on_error_or_fallback(self):
         job = self.register()
         self.done()

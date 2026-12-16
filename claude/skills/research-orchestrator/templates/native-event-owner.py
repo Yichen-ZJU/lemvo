@@ -738,7 +738,8 @@ class Owner:
             entries = [self._to_job_event_entry(j) for j in jobs]
             for entry in entries:
                 entry.setdefault('source', 'event-wait')
-            rows = [je.classify(entry) for entry in entries]
+            owners = je.retry_owners(entries, self.root)
+            rows = [je.classify(entry, owners=owners) for entry in entries]
             rdir = self.root / '.lemvo-receipts'
             versions = je.publish(rows, rdir, entries)
             self._active_registered_job = any(

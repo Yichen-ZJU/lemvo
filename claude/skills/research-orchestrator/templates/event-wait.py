@@ -414,9 +414,11 @@ class Runtime:
                                                'arm_id', 'requested_config', 'delivery_batch_id',
                                                'delivery_batch_size') if j.get(k) is not None})
                 break
-        row = je.classify(entry)
+        row = je.classify(entry, owners=je.retry_owners(registry, self.root))
         pairs = je.publish([row], self.root / '.lemvo-receipts', [entry])
         pair = pairs.get(je.terminal_identity(row))
+        if not pair and row.get('status') == 'superseded':
+            return dict(job_id=job['job_id'], state='superseded', consumed=True)
         if pair is None:
             return None
         path, rec = pair
@@ -591,6 +593,8 @@ class Runtime:
             old = next((j for j in jobs if j['job_id'] == job['job_id']), None)
             if old and (old['pid'] != job['pid'] or str(old['start']) != job['start']):
                 raise ValueError('job_id already belongs to a different producer; use a new id')
+            if old and old.get('registered_at'):
+                job['registered_at'] = old['registered_at']
             for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file'):
                 if old and old.get(key) is not None:
                     if key in job and old[key] != job[key]:
@@ -660,16 +664,18 @@ class Runtime:
         result, keys = [], []
         for job in jobs:
             event = self._wait_event(job)
-            if not event:
-                result.append(dict(job_id=job['job_id'], state='no_terminal_receipt'))
+            if not event or not event.get('receipt_file'):
+                result.append(event or dict(job_id=job['job_id'], state='no_terminal_receipt'))
                 continue
             rec = read(self.root / '.lemvo-receipts' / event['receipt_file'], {})
             key = event['event_key']
             out = {k: rec.get(k) for k in ('job_id', 'event_key', 'status', 'metrics',
                                            'result_file', 'done_file', 'consumed')}
-            if (rec.get('event_key') == key and not rec.get('consumed')
-                    and rec.get('status') == 'succeeded' and je.confirmable(rec)
-                    and not je._ev.invalid(rec) and not je._ev.pending(rec)):
+            # A confirmed failure is an execution fact too. Stage that exact version
+            # before a retry rotates its files. Never ACK a provisional PID exit.
+            if (rec.get('event_key') == key and not rec.get('consumed') and je.confirmable(rec)
+                    and (rec.get('status') == 'failed' or
+                         (not je._ev.invalid(rec) and not je._ev.pending(rec)))):
                 je.record_observed(turn, rec, key)
                 keys.append(key)
                 out['ack_on_success'] = True

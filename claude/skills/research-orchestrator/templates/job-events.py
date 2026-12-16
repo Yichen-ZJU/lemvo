@@ -329,7 +329,7 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
             return None
         started = producer_started(job, attempt)
         if started is not None and not job.get('accept_cached_markers'):
-            tol = 0.0 if attempt.get('resumed') else 1.0
+            tol = 0.0 if attempt.get('resumed') or job.get('_reused_output') else 1.0
             if stat.st_mtime < started - tol:
                 return {'state': 'old-marker'}
         if stat.st_size > 0:
@@ -379,6 +379,9 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p)}}
 
     rid = job.get('run_id')
+    if (job.get('_reused_output') and obj.get('job_id') and
+            str(obj['job_id']) != str(job.get('job_id'))):
+        return {'state': 'stale', 'result': {'job_id': obj['job_id']}}
     # Automatic registry labels describe the process, not the producer's run.
     # Still verify all supplied attempt, pid, start and binding fields below.
     auto_label = (rid == job.get('job_id') and str(rid).startswith(_lc.AUTO_JOB_ID_PREFIXES)
@@ -458,7 +461,8 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         'exit_code': code if is_int_code else None,
         'result': result,
         'metrics': metrics_payload,
-        'attributed': _explicit_attempt_match(obj, attempt),
+        'attributed': _explicit_attempt_match(obj, attempt) or bool(job.get('_reused_output') and (
+            obj.get('job_id') or (obj.get('attempt_uid') and obj['attempt_uid'] == job.get('attempt_uid')))),
         'fingerprint': hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
     }
 
@@ -2112,7 +2116,35 @@ def emit_milestone(file_path, milestone_id, attempt=None, status='completed', re
     return entry
 
 
-def classify(job, now=None):
+def _output_slot(job):
+    """Only compare registered producers with identical complete output bindings."""
+    if not job.get('registered_at') or job.get('external_coordinator') or job.get('resume_pid'):
+        return None
+    paths = (_collect_paths(job, 'done_files', SENTINEL_KEYS) +
+             _collect_paths(job, 'result_files', RESULT_KEYS))
+    return tuple(sorted({os.path.normcase(os.path.abspath(p)) for p in paths})) or None
+
+
+def retry_owners(jobs, root='.'):
+    """Index reused output slots, including retries pruned from the controller mirror."""
+    registered = load(Path(root) / '.runtime-events/jobs.json', [])
+    slots = {}
+    for group in (registered, jobs):
+        for job in group if isinstance(group, list) else ():
+            if not isinstance(job, dict):
+                continue
+            slot = _output_slot(job)
+            start = str(job.get('pid_start') or job.get('start') or '')
+            stamp = _to_float_opt(job.get('registered_at'))
+            if not slot or not start.isdecimal() or not job.get('pid') or not stamp:
+                continue
+            proc = (str(job['pid']), start)
+            slots.setdefault(slot, {})[proc] = (int(start), stamp)
+    return {slot: (max(procs, key=procs.get), procs)
+            for slot, procs in slots.items() if len(procs) > 1}
+
+
+def classify(job, now=None, owners=None):
     now = time.time() if now is None else now
     external = bool(job.get('external_coordinator'))
     attempt = active_attempt(job)
@@ -2159,6 +2191,11 @@ def classify(job, now=None):
         row['result_files'] = results
     if len(sentinel_paths) > 1:
         row['done_files'] = sentinel_paths
+
+    slot = _output_slot(job)
+    reuse = (retry_owners([job]) if owners is None else owners).get(slot) if slot else None
+    if reuse:
+        job = dict(job, _reused_output=True)
 
     failed_obs = None
     matched_failed_path = None
@@ -2309,6 +2346,17 @@ def classify(job, now=None):
                 observed = {'state': 'running'}
             else:
                 observed = dict(res_obs)
+
+    if reuse and not (observed or {}).get('attributed'):
+        # Only the latest producer can own an anonymous retry result. Explicit
+        # evidence still belongs to its named producer, including late corrections.
+        owner, procs = reuse
+        proc = (str(attempt.get('pid')), str(attempt.get('pid_start')))
+        if proc != owner:
+            row['status'] = 'running' if running else 'superseded'
+            return row
+        if observed and any(_alive_identity(int(p), s) for p, s in procs if (p, s) != proc):
+            observed = None  # concurrent writers, no reliable attribution yet
 
     harvested = False
     if not running:
@@ -2627,6 +2675,9 @@ def publish(rows, directory, jobs=None):
         groups = _terminal_records(directory, {terminal_identity(r) for r in rows})
         for row in rows:
             scope = terminal_identity(row)
+            if row['status'] == 'superseded':
+                # Leave the old receipt available to its own consumer.
+                continue
             _publish_terminal(row, directory, groups.setdefault(scope, []))
             # A batch may be archived as soon as its last producer exits. Retain
             # only the unresolved marker bindings, never an executable command.
@@ -2712,7 +2763,8 @@ def confirm_observed(td, directory='.lemvo-receipts'):
         seen = {}
     observed = {k: v for k, v in seen.items() if k in keys and isinstance(v, dict) and confirmable(v)}
     jobs = load(directory.parent / '.lemvo-jobs.json')
-    current = [classify(job) for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
+    owners = retry_owners(jobs, directory.parent)
+    current = [classify(job, owners=owners) for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
     count = 0
     with locked(directory / '.events.lock'):
         groups = _terminal_records(directory, {terminal_identity(r) for r in current + list(observed.values())})
@@ -3026,14 +3078,17 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
             return 'CORRUPT'
     else:
         jobs = []
-    rows = [classify(j) for j in jobs]
     root = p.resolve().parent
+    owners = retry_owners(jobs, root)
+    rows = [classify(j, owners=owners) for j in jobs]
     now_ts = time.time()
     hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
     raw_hist = load(hist_path, {})
     prog_hist = dict(raw_hist) if isinstance(raw_hist, dict) else {}
     hist_before = json.dumps(prog_hist, sort_keys=True)
     for job, row in zip(jobs, rows):
+        if row.get('status') == 'superseded':
+            continue
         attempt = active_attempt(job)
         ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root, all_jobs=jobs)
         if ms_items:
@@ -3077,14 +3132,17 @@ def reconcile_non_terminal_job_list(jobs, states_file, receipts, root=None, writ
     jobs = [j for j in jobs if isinstance(j, dict)]
     if not jobs:
         return 0
-    rows = [classify(j) for j in jobs]
     root_p = Path(root).resolve() if root is not None else Path(states_file).resolve().parent
+    owners = retry_owners(jobs, root_p)
+    rows = [classify(j, owners=owners) for j in jobs]
     now_ts = time.time()
     hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
     raw_hist = load(hist_path, {})
     prog_hist = dict(raw_hist) if isinstance(raw_hist, dict) else {}
     hist_before = json.dumps(prog_hist, sort_keys=True)
     for job, row in zip(jobs, rows):
+        if row.get('status') == 'superseded':
+            continue
         attempt = active_attempt(job)
         ms_items, unstarted, ms_meta = extract_milestones(job, attempt, root_p, all_jobs=jobs)
         if ms_items:

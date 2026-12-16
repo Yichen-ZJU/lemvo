@@ -1,3 +1,8 @@
+# 3.8.1 hotfix - 2026-12-16
+
+- A managed harvest stages confirmed failures as well as successes. Only successful handoff acknowledges the exact receipt, even after marker rotation. Pending exits and newer corrections remain separate.
+- Registered retries reusing the same output paths no longer let previous attempts claim anonymous results. Keep distinct paths per concurrent producer. In long-lived launch scripts use `"$HOME/.lemvo/current/templates/event-wait.py"` on managed installations so future registrations follow the installed release.
+
 # 3.8.1 · 2026-12-16
 
 - Group independent comparison jobs by a declared wave, including sequential registrations. Keep individual receipts durable and deliver failures, corrections and user guidance promptly.
