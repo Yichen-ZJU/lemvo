@@ -9,7 +9,7 @@
 从项目目录调用模板中的工具。`T` 指向当前安装的 `research-orchestrator/templates` 目录。
 
 ```bash
-python3 "$T/lemvo-lens.py" scout "public english bottleneck or topic" --peers 5 --root . --save literature/scout.md
+python3 "$T/lemvo-lens.py" scout "public english bottleneck or topic" --brief --peers 5 --root . --save literature/scout.md
 python3 "$T/lemvo-peers.py" search "public english terms" --venue NeurIPS --venue ICLR --limit 6 --enrich 2
 python3 "$T/research-strategy.py" direction-add --root . --id A --status probing \
   --title "Test the missing signal" --public-query "public english academic terms" \

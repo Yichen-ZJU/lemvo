@@ -813,6 +813,11 @@ def brief(events, primary=None, active=None, issues=(), unassigned=()):
            'latest_qualitative': [short(e) for e in events if e.get('qualitative')][-2:],
            'implementation_issues': list(issues)[-3:],
            'evidence_id': digest([events, issues, local] if local else [events, issues])}
+    if events:
+        last = events[-1]
+        out['last_observation'] = dict(id=short(last).get('id'), purpose=last.get('purpose'),
+                                       diagnostic=bool(last.get('diagnostic')),
+                                       qualitative=bool(last.get('qualitative')))
     if notable_contrasts:
         out['notable_contrasts'] = notable_contrasts[:4]
     return out

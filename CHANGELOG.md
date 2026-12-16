@@ -1,3 +1,9 @@
+# 3.8.3 - 2026-12-17
+
+- Bring reframing, assumption reversal and cross-domain transfer into Lens at project opening and when new evidence reaches the research loop. The current researcher can act in the same turn. The two ideation skills remain available for deeper work.
+- Reuse local mechanism cards and Lemvo Peers leads in context. Keep negative results scoped and separate missing comparisons from completed findings. No additional reviewer, model call or scientific approval step.
+- Add optional `lemvo-lens.py scout --brief` for compact reading. With `--save`, the file retains the complete report. Machine-readable JSON stays unchanged.
+
 # 3.8.2 - 2026-12-17
 
 - Carry measured observations and corrected results across research decisions and into manuscript tables. Preserve negative findings within their tested scope.

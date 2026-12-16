@@ -488,7 +488,7 @@ def _research_view(fixed, locked, active, pending, strategy, previous):
 
 
 def _prompt_evidence(brief):
-    view = {k:v for k,v in brief.items() if k not in ('evidence_id', 'unassigned_reports')}
+    view = {k:v for k,v in brief.items() if k not in ('evidence_id', 'unassigned_reports', 'last_observation')}
     # A configured tolerance is not a measurement of sampling uncertainty.
     if view.get('series'):
         view['series'] = [{k:v for k,v in group.items()
@@ -903,17 +903,10 @@ def research_handoff(brief, receipts):
 
 
 def _design_handoff(tools_dir):
-    """One open decision for the worker, irrespective of how results arrived."""
-    return (
-        'EVIDENCE-TO-DESIGN HANDOFF: Advance the original project goal within its constraints. '
-        'What can we build or establish that the strongest alternative cannot? '
-        'Use what changed to choose and execute the most useful next step. An unexplained gap can suggest a '
-        'method, a dataset change or a discriminating experiment. If the result already answers the question, '
-        'use it. Retain earlier gains in their scope. A null narrows only the tested case. '
-        'Aggregate differences alone can hide item-level reversals and uncertainty. '
-        'Optional Lens vs Peers (public terms only, offline OK): mechanisms via python3 %s/lemvo-lens.py collide '
-        '--anomaly "...", competing methods via python3 %s/lemvo-peers.py compare-local "..." --enrich 2. '
-        'Read methods before borrowing. Overlap alone is no veto.' % (tools_dir, tools_dir))
+    return ('EVIDENCE-TO-DESIGN HANDOFF: Revisit the project goal within its constraints. '
+            'Aggregate differences alone can hide reversals. Refresh only for a gap that changes the design '
+            '(public terms only, offline OK): python3 %s/lemvo-lens.py collide --anomaly "..." '
+            'or python3 %s/lemvo-peers.py compare-local "...".' % (tools_dir, tools_dir))
 
 
 def pending_receipts_context(max_items=20, batch=None):
@@ -5361,6 +5354,21 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     refs = [{'path': f['path'], 'fingerprint': f['fingerprint'],
              'fingerprint_basis': f['fingerprint_basis'], 'bytes': f['bytes']} for f in files]
     rel_skills = list(skill_paths(kind))
+    # One worker decision. Do not wake a model, add an approval stage or change execution ownership.
+    lens_stage = ''
+    if not (single_decision_locked or is_paper_or_writing or fixed_protocol_task or continuing_impl):
+        if bootstrap_scout_suggested:
+            lens_stage = 'opening'
+        elif local_lookup or direction_pivot_suggested or macro_review_active or ideation_checkpoint_triggered:
+            lens_stage = ('reconsider' if (direction_pivot_suggested or research_view['review']
+                                           or macro_review_active or ideation_checkpoint_triggered)
+                          else 'result')
+        elif can_design and 'brainstorming-research-ideas/SKILL.md' in rel_skills:
+            lens_stage = 'reconsider'
+    if lens_stage:
+        for ref in skill_paths('idea'):
+            if ref not in rel_skills:
+                rel_skills.append(ref)
     if (macro_review_advisory or macro_review_harvest_gate or ideation_checkpoint_triggered or ideation_harvest_gate) and 'research-orchestrator/references/macro-strategy.md' not in rel_skills:
         rel_skills.append('research-orchestrator/references/macro-strategy.md')
     literature_trigger = not is_paper_or_writing and bool(
@@ -5621,6 +5629,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'research_view': research_view,
             'parallel_review': parallel_review,
             'bootstrap_scout_suggested': bootstrap_scout_suggested,
+            'lens_design_stage': lens_stage,
             'direction_pivot_suggested': direction_pivot_suggested,
             'direction_pivot_prefetch_count': len((pivot_prefetched_lit or {}).get('paper_cards') or []) + len((pivot_prefetched_lit or {}).get('entries') or []),
             'macro_review_mode': strategy_mode,
@@ -5738,6 +5747,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             rcpt_blocks.append('Comparable observations (consistent columns; explicit references only):\n- ' + '\n- '.join(comp_lines))
         rcpt_blocks.append(_receipt_preview(delivery['receipts']))
         parts.insert(1, '\n'.join(rcpt_blocks))
+    if lens_stage:
+        try:
+            lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
+            packet_lit = pivot_prefetched_lit or {}
+            reused = direction_pivot_suggested and any(packet_lit.get(k) for k in ('entries','paper_cards','peer_hits'))
+            design_hint = lens.design(lens_stage, brief, research_view, packet_lit, project_obj or objective,
+                                      sources_shown=bool(reused))
+        except (ImportError, SyntaxError, AttributeError, OSError, TypeError, ValueError):
+            # Older pinned installations may have only the CLI wrapper.
+            plan['lens_design_fallback'] = True
+            design_hint = ('Use the closest method and the observed gap to build a concrete alternative. '
+                           'Keep positive results in scope and compare fairly.')
+        parts.insert(1, design_hint)
     if local_lookup:
         focus = ['NEW EVIDENCE · ' + _design_handoff(tools_dir)]
         prior_note = _prior_carryover_note('.', last, commitment, strategy, delivery=delivery)
@@ -5757,10 +5779,6 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 focus.append('Pending arms or prerequisites: ' + _ev.canonical(research_view['outstanding_comparisons']))
         if task['mode'] == 'guided' or task['current_input_kind'] == 'user':
             focus.append('Follow the current user instruction and mode before any suggested action.')
-        if pivot_prefetched_lit and not direction_pivot_suggested and pivot_public_queries:
-            titles = [str(hit.get('title') or '')[:155] for hit in pivot_prefetched_lit.get('peer_hits', [])[:3]]
-            if any(titles):
-                focus.append('Local title matches only (not read): ' + ' | '.join(titles))
         parts.insert(1, '\n'.join(focus))
     if dispatch_brief:
         parts.insert(1, 'RESEARCH BRIEF (controller snapshot, changes since successful handoff). '
@@ -6266,31 +6284,22 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         strat_cmd = 'python3 %s' % str(strat_tool) if strat_tool.is_file() else 'python3 research-strategy.py'
         existing_scouts = sorted(
-            p.as_posix() for p in (Path('literature').glob('scout*.md') if Path('literature').is_dir() else [])
-            if p.is_file() and p.stat().st_size >= 80
+            p.as_posix() for p in Path('literature').glob('scout*.md')
+            if not p.is_symlink() and p.is_file() and p.stat().st_size >= 80
         )
         if existing_scouts:
-            parts.append(
-                'OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected: %s):\n'
-                '- Reuse matching findings from the existing scout note(s) rather than repeating the same initial search; re-scout only if the research question shifted or key method details are missing.\n'
-                '  1. Read full method/limitation sections of the most relevant paper(s) (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm|Limitations" --save literature/<slug>.md`\n'
-                '  2. Record genuinely distinct candidate direction(s) as useful with clean public English keywords:\n'
-                '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
-                '  3. Act directly on the strongest discriminating comparison or mechanism test.'
-                % (', '.join(existing_scouts[:3]), tool_cmd, strat_cmd)
-            )
+            start = ('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected: %s): '
+                     'Reuse matching work. Refresh only for a changed question or missing mechanism.' %
+                     ', '.join(existing_scouts[:3]))
         else:
-            parts.append(
-                'OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers -> Candidate Frontier -> Probe-First):\n'
-                '- For an open question, scout recent papers, Lemvo Lens mechanism/pitfall cards, and accepted papers via Lemvo Peers (when a local catalog is present) using clean public English academic terms. '
-                'Use a supplied concrete approach directly, and continue with available sources if offline.\n'
-                '  1. Joint scout: `%s scout "<public english topic or bottleneck>" --save literature/scout-initial.md`\n'
-                '  2. Read full method sections of key hits (never infer peer methods from titles alone): `%s read <arxiv_id> --mode full --section "Method|Loss|Algorithm" --save literature/<slug>.md`\n'
-                '  3. Turn the evidence into genuinely different candidates as useful. Save promising alternatives with their distinguishing predictions and safe public keywords:\n'
-                '     `%s direction-add --root . --id <dir_id> --title "<title>" --priority 1 --status probing --public-query "<public english terms>" --hypothesis "<claim>" --entry-probe "<cheap validation probe>" --exit-criteria "<when to pivot>" --probe-budget 3`\n'
-                '  4. Act on the strongest candidate. Prefer a comparison that changes the next decision, at a scale fit to see the effect.'
-                % (ip_cmd, tool_cmd, strat_cmd)
-            )
+            start = ('OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers): '
+                     'Use a supplied solution directly. Otherwise use public English terms: '
+                     '%s scout "<topic>" --brief --save literature/scout-initial.md. '
+                     'Continue with available sources offline.' % ip_cmd)
+        parts.append(start + '\nVerify key methods with %s read <arxiv_id> --mode full --query "<method>". '
+                     'Use the saved public source, not a title alone. Keep genuinely distinct options as useful '
+                     '(add --set-active for the chosen one) via %s direction-add --id <id> --title "<title>" --public-query "<public terms>" '
+                     '--hypothesis "<claim>" --entry-probe "<distinguishing comparison>".' % (tool_cmd, strat_cmd))
     if direction_pivot_suggested:
         base_dir = Path(__file__).resolve().parent
         ip_tool = base_dir / 'lemvo-lens.py'
@@ -6407,23 +6416,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             '`python3 %s/paper-pipeline.py ingest-review <review.json|md> --manuscript <draft>` (routes critiques into factual_reply / method_change / experiment_gap / writing_fix).'
             % (tools_dir, tools_dir, tools_dir, tools_dir, tools_dir, tools_dir, tools_dir)
         )
-    if literature_trigger and (not local_lookup or macro_review_active or ideation_checkpoint_triggered) and not bootstrap_scout_suggested and not direction_pivot_suggested:
+    if literature_trigger and not (bootstrap_scout_suggested or direction_pivot_suggested or local_lookup):
         paper_tool = Path(__file__).resolve().with_name('paper-search.py')
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         ip_tool = Path(__file__).resolve().with_name('lemvo-lens.py')
         ip_cmd = 'python3 %s' % str(ip_tool) if ip_tool.is_file() else 'python3 lemvo-lens.py'
-        parts.append(
-            'CONSTRUCTIVE LITERATURE INSPIRATION (mechanism borrowing ONLY — NO post-breakthrough check, NO novelty-veto):\n'
-            '- When diagnosing a bottleneck, designing a T2/T3 explore candidate, or needing external mechanism ideas, retrieve relevant papers or mechanism cards as needed.\n'
-            '- Use Lemvo Lens cross-domain knowledge cards OR alphaxiv/arxiv CLI (zero API key):\n'
-            '  * Lemvo Lens domains/collide: `%s domains --q "<keywords>" --limit 8` | `%s collide --anomaly "<bottleneck>" --exclude-domain "<same_domain>" --limit 10` | `%s entry <entry_id>`\n'
-            '  * ArXiv Search: `%s search "<bottleneck keywords>" --limit 5`\n'
-            '  * Read overview or method section: `%s read <arxiv_id_or_url> --mode overview` or `--mode full --section "Method|Loss|Algorithm" --query "<keywords>" --save literature/<slug>.md`\n'
-            '  * Similar mechanism neighbors: `%s similar <arxiv_id_or_url> --limit 5`\n'
-            '- Extract reusable operators (`source_refs`, `transfer_map`, `concrete_change`) per grounded-ideation.md & neighbor-to-method.md.\n'
-            '- Never run a post-breakthrough novelty check or discard an effective/improving mechanism merely because partial overlap exists in the literature.'
-            % (ip_cmd, ip_cmd, ip_cmd, tool_cmd, tool_cmd, tool_cmd)
-        )
+        parts.append('CONSTRUCTIVE LITERATURE INSPIRATION (NO post-breakthrough check, NO novelty-veto): '
+                     'Reuse verified methods. Only for a design gap, use public terms: '
+                     '%s scout "<topic>" --brief --save literature/scout-topic.md or %s search "<terms>". '
+                     'Read the relevant method before citing.' % (ip_cmd, tool_cmd))
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         parts.append('NEW CURRENT GUIDANCE: the preserved input takes priority over the suggested objective/previous next_task. '
                      'Apply it to current work without reviving superseded tasks or inventing extra resource permission.')

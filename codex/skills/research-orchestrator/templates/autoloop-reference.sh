@@ -489,7 +489,7 @@ elif [ ! -f "$STATE" ]; then
    budget/research_plan 区，目标与约束来源如实标注）；
 3. 创建 findings.md 与 research-log.md（模板结构即可）；
 4. 区分任务类型并开始第一项有产物的实际工作：
-   - 开放探索课题：若尚无匹配的 `literature/scout*.md`，先用公开英文学术词运行 `lemvo-lens.py scout "<public english topic>" --peers 5 --save literature/scout-initial.md`
+   - 开放探索课题：若尚无匹配的 `literature/scout*.md`，先用公开英文学术词运行 `lemvo-lens.py scout "<public english topic>" --brief --peers 5 --save literature/scout-initial.md`
      联合检索近期论文、Lemvo Lens 机制与失败案例，并通过 Lemvo Peers 查找本地目录中的同行论文，精读关键方法段后按需用 `research-strategy.py direction-add`
      在 `.lemvo-directions.json` 登记有实质差异的候选方向（附 `--public-query`、`entry_probe` 与 `exit_criteria`，不强求凑满固定数量），
      随后直接启动最高价值方向的判别性探针或对照实验（`status=probing`）；

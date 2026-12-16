@@ -993,7 +993,7 @@ def _format_human(cmd, res, requested=None):
     return '\n'.join(lines)
 
 
-def main(argv=None):
+def main(argv=None, brief_formatter=None):
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
     common = argparse.ArgumentParser(add_help=False)
@@ -1052,6 +1052,8 @@ def main(argv=None):
 
     p_sct = sub.add_parser('scout', parents=[common], help='Lemvo Lens paper search with mechanism cards and optional Lemvo Peers comparisons')
     p_sct.add_argument('query')
+    if brief_formatter is not None:
+        p_sct.add_argument('--brief', action='store_true', help='Keep the complete --save file and show short design leads on stdout')
     p_sct.add_argument('--exclude-domain', action='append', default=[])
     p_sct.add_argument('--papers', type=int, default=6)
     p_sct.add_argument('--domains', type=int, default=4)
@@ -1139,6 +1141,8 @@ def main(argv=None):
             print('SAVED=' + str(save_path), file=sys.stderr)
         else:
             print('SAVED=' + str(save_path))
+    if getattr(args, 'brief', False) and not json_out:
+        rendered = brief_formatter(rendered, args.query) + '\n'
     sys.stdout.write(rendered)
     return 0
 

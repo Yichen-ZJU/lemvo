@@ -437,6 +437,72 @@ class Continuity(unittest.TestCase):
         put('.lemvo-colleague/decisions.json', dict(attempted=list(seen)))
         self.assertEqual(trigger(set()), 'escalation_missing_peers')
 
+    def test_lens_opening_reuses_moves_without_reading_two_manuals(self):
+        write_ledger()
+        Path('research-state.yaml').write_text('project:\n  objective: Improve memory use\n'
+                                               'research_plan:\n  stage: exploration\n')
+        td, plan, prompt = self.prepare('start')
+        self.assertEqual(plan.get('lens_design_stage'), 'opening')
+        self.assertEqual(prompt.count('LENS DESIGN'), 1)
+        self.assertIn('reverse a hidden assumption', prompt)
+        self.assertIn('--brief --save', prompt)
+        refs = w.load(td / 'work-unit.json')['relevant_skill_paths']
+        for skill in ('brainstorming-research-ideas', 'creative-thinking-for-research'):
+            self.assertIn(skill + '/SKILL.md', refs)
+        self.settle(td)
+        Path('research-state.yaml').write_text('research_plan:\n  stage: confirmation\n')
+        _, _, confirmed = self.prepare('fixed')
+        self.assertNotIn('LENS DESIGN', confirmed)
+
+    def test_lens_result_context_is_scoped_cheap_and_not_stuck_on_old_diagnostics(self):
+        Path('literature').mkdir()
+        Path('literature/scout-initial.md').write_text(
+            '## 2. Cards\nPAPER CARD [paper_id=42]\nMechanism: recover missing coordinates\n'
+            'Fails when: truncated\n---\n## 5. Peers\n### 1. [test] Geometry benchmark\n'
+            + 'ignored text' * 900, encoding='utf8')
+        obs = [row(role='baseline'), row('coord', 0.45, purpose='diagnostic')]
+        write_ledger(*obs)
+        t, _, first = self.prepare('a')
+        self.assertIn('manipulable', first)
+        self.assertIn('recover missing coordinates', first)
+        self.assertIn('Geometry benchmark', first)
+        self.assertIn('truncated', first)
+        self.assertNotIn('ignored text' * 100, first)
+        self.settle(t)
+        t, _, same = self.prepare('b')
+        self.assertNotIn('LENS DESIGN', same)
+        self.settle(t)
+        write_ledger(*(obs + [row('new_method', 0.78)]))
+        _, _, fresh = self.prepare('c')
+        self.assertEqual(fresh.count('LENS DESIGN'), 1)
+        self.assertNotIn('manipulable', fresh)
+        self.assertIn('new_method', fresh)
+        self.assertNotIn('IDEA_GATE_REJECTION', fresh)
+
+    def test_lens_console_brief_preserves_source_and_json(self):
+        import contextlib
+        import io
+        lens, ip = load('lemvo-lens'), load('insightpro-client')
+        res = dict(query='public topic', recent_papers=[dict(paper_id='A', title='Retrieval')],
+                   enriched_paper_cards=[dict(paper_id=10, title='Transport',
+                                              insight=dict(mechanism='Swap roles', fails_when='Unpaired'),
+                                              thesis='Full source ' * 500)],
+                   errors=['backend offline'], accepted_peers=[dict(title='Matched comparison')])
+        target = Path('literature/scout-report.md')
+        def invoke(extra):
+            with mock.patch.object(ip.InsightProClient, 'scout', return_value=res), \
+                    mock.patch.object(lens.runpy, 'run_path', return_value={'main': ip.main}), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lens.main(['scout', 'public topic', '--brief'] + extra), 0)
+                return out.getvalue()
+        text = invoke(['--save', str(target)])
+        full = target.read_text(encoding='utf8')
+        self.assertEqual(full, ip._format_human('scout', res) + '\n')
+        for hint in ('Retrieval', 'Swap roles', 'Unpaired', 'Matched comparison', 'backend offline'):
+            self.assertIn(hint, text)
+        self.assertLess(len(text), len(full))
+        self.assertEqual(json.loads(invoke(['--json'])), res)
+
     def test_direct_writing_session_hint_preserves_the_instruction(self):
         put(w.CONTEXT, dict(sid='old', kind='experiment', engine='claude', phase='experiment'))
         Path('.autoloop-session-id').write_text('old')
