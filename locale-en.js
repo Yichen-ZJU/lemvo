@@ -1,4 +1,40 @@
 window.LEMVO_EN = {
+  "researchMap": [
+    "Research map",
+    "Who decides what comes next?",
+    "Select a role to see how it contributes.",
+    "Next role",
+    [
+      "Research direction",
+      "Which question is worth a run?",
+      "The Orchestrator weighs the goal, evidence and available resources. It chooses an experiment that can distinguish competing explanations and revisits the plan when results arrive."
+    ],
+    [
+      "Explore directions",
+      "Turn a question into a method.",
+      "Lens Discovery draws on mechanisms, prior attempts and open problems in related papers to propose methods and controls. If a premise breaks down, it can reopen the question with earlier evidence intact."
+    ],
+    [
+      "Refine methods",
+      "What did this result change?",
+      "Lens Evolution compares new results with earlier runs on the same branch. It uses the conditions where a method works or fails to suggest a change or a control that separates rival explanations."
+    ],
+    [
+      "Compare prior work",
+      "What would convince a peer?",
+      "Peers surfaces closely related papers to help assess the contribution, identify strong baselines and find evidence still missing from the argument."
+    ],
+    [
+      "Resolve stalls",
+      "Is the research stuck?",
+      "When a job behaves unexpectedly or several rounds yield no new evidence, the Supervisor helps locate the blockage and suggests a way forward. Healthy training can keep running."
+    ],
+    [
+      "Run and recover",
+      "Who waits during training?",
+      "The controller tracks resources and jobs. While a job runs, code listens for events. When results arrive it gathers receipts, updates the record and wakes the research session. Saved state supports recovery."
+    ]
+  ],
   "nav": [
     "Two loops",
     "Literature",

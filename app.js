@@ -119,6 +119,22 @@ function fan(){
  }
  return `<svg viewBox="0 0 158 372" preserveAspectRatio="none" aria-hidden="true" fill="none" stroke-width="1">${strokes}<circle cx="9" cy="186" r="6" fill="var(--ink)" stroke="var(--paper)" stroke-width="2"/></svg>`;
 }
+const [mapLabel,mapTitle,mapHint,nextRole,...roles]=t.researchMap;
+const roleNames=['Orchestrator','Lens Discovery','Lens Evolution','Peers','Supervisor','Controller'];
+function researchMap(){
+ const points=[[50,50],[24,15],[76,15],[16,65],[84,65],[50,87]];
+ return `<div class="research-map" id="architecture">
+ <div class="map-head"><div class="micro">${mapLabel}</div><h3>${mapTitle}</h3><p>${mapHint}</p></div>
+ <div class="map-plot" role="group" aria-label="${mapLabel}">
+ <svg viewBox="0 0 600 400" preserveAspectRatio="none" aria-hidden="true">
+ <g class="map-rings"><ellipse cx="300" cy="200" rx="220" ry="148"/><ellipse cx="300" cy="200" rx="207" ry="136"/><path d="M300 8v384M8 200h584"/></g>
+ ${points.slice(1).map(([x,y],i)=>`<path data-link="${i+1}" d="M300 200 Q${x*6} 200 ${x*6} ${y*4}"/>`).join('')}
+ </svg>
+ ${points.map(([x,y],i)=>`<button style="left:${x}%;top:${y}%" data-role-index="${i}" aria-controls="map-note"><b>${roleNames[i]}</b><span>${roles[i][0]}</span></button>`).join('')}
+ </div>
+ <div class="map-detail"><div id="map-note" aria-live="polite" aria-atomic="true"></div>
+ <button class="text-link" id="next-role">${nextRole} ${ico('arrow',16)}</button></div></div>`;
+}
 q('#app').innerHTML=`
 <a class="skip" href="#main">${t.skip}</a>
 <header id="header"><div class="wrap head">
@@ -155,13 +171,14 @@ ${brand}
  <div class="split decision" id="orchestrator">
   <div>${kicker('01','Orchestrator')}
    <h2>${t.overview}</h2><p class="body">${t.lead}</p>
-   <div class="links">${ext(skill('research-orchestrator'),t.protocol)}<a class="text-link" href="#routes">${t.nextRoute} ${ico('arrow',16)}</a></div>
+   <div class="links">${ext(skill('research-orchestrator'),t.protocol)}<a class="text-link" href="#architecture">${mapLabel} ${ico("arrow",16)}</a><a class="text-link" href="#routes">${t.nextRoute} ${ico('arrow',16)}</a></div>
   </div>
   <div class="two-loops">
    ${t.loops.map(([label,question,body],i)=>`<article id="${i?'reflect':'optimize'}">${orb(i)}
      <div><div class="micro">${label}</div><h3>${question}</h3><p>${body}</p></div></article>`).join('')}
   </div>
  </div>
+ ${researchMap()}
  <div class="entry" id="routes">
   <div class="entry-top"><h3>${t.routeTitle}</h3>
    <div class="entry-tabs" role="group" aria-label="${t.routeTitle}">${t.routes.map(([label],i)=>`<button aria-controls="route-output" data-route="${i}">${label}</button>`).join('')}</div>
@@ -306,6 +323,14 @@ document.addEventListener('keydown',ev=>{
 function updateLinks(){
  all('[data-lang]').forEach(a=>{a.href='?lang='+a.dataset.lang+location.hash});
 }
+function selectRole(index){
+ all('[data-role-index]').forEach((el,i)=>el.setAttribute('aria-pressed',String(index===i)));
+ all('.map-plot [data-link]').forEach(el=>el.classList.toggle('lit',!index||Number(el.dataset.link)===index));
+ q('#map-note').innerHTML=`<div class="micro">0${index+1} / 06　 ${roleNames[index]}</div><h4>${roles[index][1]}</h4><p>${roles[index][2]}</p>`;
+ q('#next-role').onclick=()=>selectRole((index+1)%roles.length);
+}
+all('[data-role-index]').forEach((el,i)=>el.onclick=()=>selectRole(i));
+selectRole(0);
 function selectRoute(index){
  const [,title,body,output]=t.routes[index];
  all('[data-route]').forEach((button,i)=>button.setAttribute('aria-pressed',String(i===index)));

@@ -678,3 +678,37 @@ html:lang(zh-CN) .fork h2{font-size:clamp(35px,3.35vw,52px)}
  .sequence span{display:block;margin:0 0 3px}
  #study-chart{padding:16px 12px}
 }
+
+/* Interactive research map */
+.research-map{border-top:1px solid var(--rule);margin-top:56px;padding-top:44px;display:grid;grid-template-columns:55% 39%;justify-content:space-between;grid-template-rows:auto 1fr;align-items:start}
+.map-head,.map-detail{grid-column:2}
+.map-head h3{font-size:clamp(24px,2.4vw,37px);margin:8px 0;line-height:1.22;letter-spacing:-.035em}
+.map-head p{font-size:14px;color:var(--muted)}
+.map-plot{grid-area:1/1/3/2;align-self:center;position:relative;aspect-ratio:1.48;background:radial-gradient(#12665a24 .9px,transparent 1px) center/15px 15px}
+.map-plot svg{width:100%;height:100%;position:absolute;fill:none;stroke:#92ada4;stroke-width:1.4}
+.map-rings{opacity:.65;stroke-width:1;stroke-dasharray:3 5}
+.map-plot .lit{stroke:var(--red);stroke-width:2;stroke-dasharray:6 5}
+@media(prefers-reduced-motion:no-preference){.map-plot .lit{animation:researchFlow 2s linear infinite}}
+@keyframes researchFlow{to{stroke-dashoffset:-44}}
+.map-plot button{position:absolute;transform:translate(-50%,-50%);border:1px solid #88a49a;background:var(--paper);border-radius:8px;min-width:27%;padding:11px 8px;line-height:1.3;color:var(--ink)}
+.map-plot button b{font-size:clamp(14px,1.27vw,20px);letter-spacing:-.025em}
+.map-plot button span{display:block;font-size:13px;margin-top:4px;color:var(--green)}
+.map-plot button[data-role-index="0"]{background:var(--ink);color:white;border-radius:48px;padding:16px}
+.map-plot button[data-role-index="0"] span{color:#bce3d8}
+.map-plot button[aria-pressed=true],.map-plot button:hover{outline:2px solid var(--red);outline-offset:3px}
+.map-detail{border-top:1px solid var(--rule);margin-top:24px;padding-top:24px}
+.map-detail .micro{color:var(--red)}
+.map-detail h4{font-size:21px;line-height:1.35;margin:12px 0}
+.map-detail p{color:var(--body);line-height:1.8}
+#next-role{margin-top:20px;color:var(--green)}
+@media(max-width:950px){
+ .research-map{display:block;margin-top:32px;padding-top:30px}
+ .map-plot{max-width:630px;margin:22px auto 0}
+}
+@media(max-width:540px){
+ .map-plot{aspect-ratio:1.06}
+ .map-plot button,.map-plot button[data-role-index="0"]{min-width:30%;padding:9px 4px}
+ .map-plot button b{font-size:clamp(11px,3.35vw,15px)}
+ .map-plot button span{font-size:clamp(10px,2.8vw,13px)}
+ .map-detail{margin-top:16px;padding-top:18px}
+}
