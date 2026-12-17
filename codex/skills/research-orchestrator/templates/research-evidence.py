@@ -812,7 +812,8 @@ def brief(events, primary=None, active=None, issues=(), unassigned=()):
            'unassigned_reports': local,
            'latest_qualitative': [short(e) for e in events if e.get('qualitative')][-2:],
            'implementation_issues': list(issues)[-3:],
-           'evidence_id': digest([events, issues, local] if local else [events, issues])}
+           'evidence_id': digest([events, issues, local] if local else [events, issues]),
+           'decision_evidence_id': digest([events])}
     if events:
         last = events[-1]
         out['last_observation'] = dict(id=short(last).get('id'), purpose=last.get('purpose'),
@@ -1381,6 +1382,61 @@ def extract_observations(record, declared_metrics=()):
     if primary_name is None and primary_val is not None:
         primary_name = hint_name or 'metric'
     return primary_val, primary_name, collected
+
+
+def canonical_seed(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return str(int(val)) if float(int(val)) == val else str(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    if re.fullmatch(r'[+-]?\d+', s):
+        return str(int(s))
+    return s
+
+
+SAMPLE_SCORE_KEYS = (
+    'correct', 'is_correct', 'exact_match', 'em', 'acc', 'accuracy',
+    'score', 'reward', 'match', 'f1', 'pass', 'passed', 'value',
+)
+
+
+def seed_metric(row, metric_key=None):
+    """Read a single named endpoint consistently before compaction and during replay."""
+    if not isinstance(row, dict):
+        return None, None
+    containers = [row] + [row[k] for k in ('metrics', 'summary', 'scores', 'result', 'results')
+                          if isinstance(row.get(k), dict)]
+    name = metric_key or str(field(row, 'metric_name') or '').strip()
+    for key in ((name,) if name else PRIORITY_METRIC_KEYS + SAMPLE_SCORE_KEYS):
+        for source in containers:
+            if key in source:
+                raw = source[key]
+                value = float(raw) if isinstance(raw, bool) else metric_float(raw)
+                if value is not None:
+                    return key, value
+    if name:
+        return name, primary_value(row) if name == field(row, 'metric_name') else None
+    # Reuse the ledger's metric vocabulary. Never treat an arbitrary top-level
+    # number such as the sample count, PID or duration as a performance score.
+    value, key, _ = extract_observations(row)
+    if value is not None:
+        return key, value
+    for source in containers[1:]:
+        for key, raw in source.items():
+            if key in _DIAGNOSTIC_KEYS or key in ('n', 'count', 'num_samples', 'n_samples',
+                                                 'sample_count', 'step', 'exit_code', 'elapsed_sec'):
+                continue
+            value = finite(raw)
+            if value is not None:
+                return str(key), value
+    return None, None
 
 
 def measurement_view(row, extractor=None):

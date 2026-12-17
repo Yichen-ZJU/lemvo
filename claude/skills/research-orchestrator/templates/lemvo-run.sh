@@ -869,8 +869,19 @@ while :; do
   fi
 
   # C5：每轮先对账（活作业与未消费回执优先，不先调模型）
-  ST=$(jobs_reconcile_once) || ST=CORRUPT
+  if [ -f .lemvo-wait.json ] && [ -s .lemvo-idle-state.json ] && [ "$(<"$MODE_F")" = unattended ]; then
+    ST=$(python3 "$RUNTIME_IDLE" reconcile-wait) || { set_status "BLOCKED|wait-state-error"; exit 4; }
+  else
+    ST=$(jobs_reconcile_once) || ST=CORRUPT
+  fi
   case "$ST" in
+    WAIT_EDGE\ *)
+      if eligible_guidance || [ -f "$REQ_ADV" ]; then
+        export LEMVO_RESOURCE_WAKE=guidance-while-jobs-running
+      else
+        read -r _ LEMVO_RESOURCE_WAKE LEMVO_IDLE_DELIVERED_CONDITION <<< "$ST"
+        export LEMVO_RESOURCE_WAKE LEMVO_IDLE_DELIVERED_CONDITION
+      fi;;
     EVENTS)
       export LEMVO_RESOURCE_WAKE="$(python3 "$RUNTIME_SUPPORT" receipts-wake-kind "$RECEIPTS" 2>/dev/null || echo job-terminal)"
       log "A job runtime event ($LEMVO_RESOURCE_WAKE) is ready; preserve live sibling registrations and deliver once";;

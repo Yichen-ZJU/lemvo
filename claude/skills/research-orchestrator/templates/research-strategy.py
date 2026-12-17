@@ -35,7 +35,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
-VERSION = '3.8.3'
+VERSION = '3.8.4'
 STRATEGY_VERSION_INT = 3
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -4135,8 +4135,15 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
             entry['public_query'] = str(public_query).strip()
 
         new_st = entry['status']
+        cur_active_id = doc.get('active_direction_id')
+        cur_active_entry = next((x for x in dirs if x['id'] == cur_active_id), None) if cur_active_id else None
+        cur_active_live = bool(cur_active_entry and cur_active_entry.get('status') in ('probing', 'active'))
+        promote_active = bool(
+            set_active
+            or (new_st in ('probing', 'active') and (not cur_active_id or not cur_active_live))
+        )
         if (new_st in ('probing', 'active') and prev_st not in ('probing', 'active')) or (
-            set_active and new_st in ('probing', 'active') and doc.get('active_direction_id') != entry['id']
+            promote_active and new_st in ('probing', 'active') and doc.get('active_direction_id') != entry['id']
         ):
             entry['activation_epoch'] = _next_epoch(root, doc)
             entry['deactivation_epoch'] = None
@@ -4159,8 +4166,18 @@ def upsert_direction(root, direction_id, title=None, priority=None, status=None,
         else:
             dirs.append(entry)
 
-        if set_active or (new_st in ('probing', 'active') and not doc.get('active_direction_id')):
+        if promote_active and new_st in ('probing', 'active'):
             doc['active_direction_id'] = entry['id']
+        elif doc.get('active_direction_id') == entry['id'] and new_st in ('exhausted', 'parked'):
+            live_others = [
+                x for x in dirs
+                if x['id'] != entry['id'] and x.get('status') in ('probing', 'active')
+            ]
+            if live_others:
+                live_others.sort(key=lambda x: (-int(x.get('activation_epoch') or 0), int(x.get('priority') or 99), x['id']))
+                doc['active_direction_id'] = live_others[0]['id']
+            else:
+                doc['active_direction_id'] = None
 
         indexed = list(enumerate(dirs))
         indexed.sort(key=lambda pair: (int(pair[1].get('priority') or 99), pair[0]))
@@ -4302,12 +4319,23 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
             'pivot_escalation_armed': False,
         }
 
-    active_id = doc.get('active_direction_id')
-    if not active_id:
-        for d in doc['directions']:
-            if d.get('status') in ('probing', 'active'):
-                active_id = d['id']
-                break
+    raw_active_id = doc.get('active_direction_id')
+    active_id = raw_active_id
+    # Read-side consistency: if active_direction_id points to a parked/exhausted
+    # entry (e.g. legacy file) while another direction is genuinely active/probing,
+    # resolve to the live direction without discarding historical attribution windows.
+    by_id_raw = {d['id']: d for d in doc['directions']}
+    live_candidates = [d for d in doc['directions'] if d.get('status') in ('probing', 'active')]
+    live_candidates.sort(key=lambda x: (-int(x.get('activation_epoch') or 0), int(x.get('priority') or 99), x['id']))
+    stale_pointer_from = None
+    if active_id:
+        pointed = by_id_raw.get(active_id)
+        if pointed is None or pointed.get('status') not in ('probing', 'active'):
+            if live_candidates:
+                stale_pointer_from = active_id
+                active_id = live_candidates[0]['id']
+    elif live_candidates:
+        active_id = live_candidates[0]['id']
 
     enriched = []
     for d in doc['directions']:
@@ -4325,7 +4353,7 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
                 belongs = (ev_did == did_low)
             elif ev_fam == did_low or ev_fam in linked_low:
                 belongs = True
-            elif not linked_low and (d['id'] == active_id or exp_deact is not None):
+            elif not linked_low and (d['id'] == active_id or exp_deact is not None or d.get('deactivation_epoch') is not None):
                 belongs = True
             if not belongs:
                 continue
@@ -4376,6 +4404,20 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
                 finfo.get('status') in ('SATURATED', 'CLOSED') for finfo in matched_fams
             )
         )
+        branch_ev_rows = [
+            (
+                str(ev.get('attempt_key') or ev.get('seq_idx') or ''),
+                str(ev.get('exp_id') or ''),
+                ev.get('metric'),
+                bool(ev.get('bt')),
+                bool(ev.get('positive_signal')),
+                bool(ev.get('probe_positive')),
+                bool(ev.get('efficiency_win')),
+                bool(ev.get('is_baseline')),
+            )
+            for ev in matched_evs
+        ]
+        branch_ev_digest = _ev.digest([d['id'], d.get('status'), branch_ev_rows])[:24]
         item = dict(d)
         item.update({
             'total_runs': len(matched_evs),
@@ -4388,20 +4430,27 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
             'probe_positive_signals': probe_pos,
             'non_breakthrough_streak': non_bt_streak,
             'all_linked_families_saturated': all_fams_sat,
+            'branch_evidence_digest': branch_ev_digest,
         })
         enriched.append(item)
 
     active_dir = None
+    inactive_pointed_dir = None
     for item in enriched:
         if active_id and item['id'] == active_id:
-            active_dir = item
-            break
-    if active_dir is None:
-        for item in enriched:
             if item.get('status') in ('probing', 'active'):
                 active_dir = item
-                active_id = item['id']
-                break
+            else:
+                inactive_pointed_dir = item
+            break
+    if active_dir is None:
+        live_enriched = [item for item in enriched if item.get('status') in ('probing', 'active')]
+        if live_enriched:
+            live_enriched.sort(key=lambda x: (-int(x.get('activation_epoch') or 0), int(x.get('priority') or 99), x['id']))
+            active_dir = live_enriched[0]
+            active_id = active_dir['id']
+        else:
+            active_id = None
 
     queued = sorted([d for d in enriched if d.get('status') == 'queued'], key=lambda x: (int(x.get('priority') or 99), x['id']))
     parked = sorted([d for d in enriched if d.get('status') == 'parked'], key=lambda x: (int(x.get('priority') or 99), x['id']))
@@ -4413,11 +4462,19 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
     pivot_reasons = []
     pivot_escalation_armed = False
     piv_thr = max(2, int(pol.get('direction_pivot_threshold') or 5))
+    awaiting_direction_selection = False
 
     if active_dir is None:
         if queued:
             pivot_suggested = True
             pivot_reasons.append('no_active_direction_selected')
+            awaiting_direction_selection = True
+        elif inactive_pointed_dir is not None or parked or exhausted:
+            # All recorded directions are parked/exhausted with no active successor.
+            # Surface once via awaiting_direction_selection without pretending the parked route is active.
+            pivot_suggested = True
+            pivot_reasons.append('awaiting_direction_selection')
+            awaiting_direction_selection = True
     else:
         st = active_dir.get('status')
         pb = max(1, int(active_dir.get('probe_budget') or pol.get('default_direction_probe_budget') or 3))
@@ -4447,6 +4504,8 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
         'topic': doc.get('topic') or '',
         'active_direction_id': active_id,
         'active_direction': active_dir,
+        'awaiting_direction_selection': awaiting_direction_selection,
+        'stale_pointer_resolved_from': stale_pointer_from,
         'queued_directions': queued,
         'parked_directions': parked,
         'exhausted_directions': exhausted,
@@ -4463,6 +4522,112 @@ def _evaluate_direction_frontier(root, pol, families, completed_run_events):
         'directions': enriched,
         'pivot_history': (doc.get('pivot_history') or [])[-10:],
     }
+
+
+def build_branch_lineage(strategy, max_branches=6):
+    """Build compact experimental lineage memory from existing directions, families, and contrasts."""
+    if not isinstance(strategy, dict):
+        return {'branches': [], 'open_contrasts': []}
+    df = strategy.get('direction_frontier') or {}
+    dirs = list(df.get('directions') or ()) if isinstance(df, dict) else []
+    active_id = df.get('active_direction_id') if isinstance(df, dict) else None
+    branches = []
+    if dirs:
+        status_rank = {'active': 0, 'probing': 1, 'promoted': 2, 'queued': 3, 'parked': 4, 'exhausted': 5}
+        ordered = sorted(
+            dirs,
+            key=lambda d: (0 if d.get('id') == active_id else 1, status_rank.get(str(d.get('status') or ''), 9), int(d.get('priority') or 99), str(d.get('id') or '')),
+        )
+        for d in ordered[:max_branches]:
+            item = {
+                'id': str(d.get('id') or ''),
+                'status': str(d.get('status') or 'unknown'),
+                'active': bool(active_id and d.get('id') == active_id),
+                'title': str(d.get('title') or '')[:90],
+                'runs': int(d.get('completed_runs') or 0),
+                'positives': int(d.get('positive_signals') or 0),
+                'breakthroughs': int(d.get('breakthroughs') or 0),
+                'stalled_streak': int(d.get('non_breakthrough_streak') or 0),
+            }
+            if d.get('core_hypothesis'):
+                item['premise'] = str(d['core_hypothesis'])[:120]
+            lessons = [str(x).strip() for x in (d.get('lessons') or ()) if str(x).strip()]
+            if lessons:
+                item['lesson'] = lessons[-1][:140]
+            if d.get('reopen_when'):
+                item['reopen_when'] = str(d['reopen_when'])[:100]
+            branches.append(item)
+    else:
+        fams = strategy.get('families') or {}
+        if isinstance(fams, dict):
+            ordered_fams = sorted(
+                ((fid, fd) for fid, fd in fams.items() if isinstance(fd, dict) and int(fd.get('completed_runs') or 0) > 0),
+                key=lambda kv: (-int(kv[1].get('breakthroughs') or 0), -int(kv[1].get('completed_runs') or 0), kv[0]),
+            )
+            for fid, fd in ordered_fams[:max_branches]:
+                branches.append({
+                    'id': str(fid),
+                    'status': str(fd.get('status') or 'ACTIVE').lower(),
+                    'runs': int(fd.get('completed_runs') or 0),
+                    'positives': int(fd.get('positive_signals') or 0),
+                    'breakthroughs': int(fd.get('breakthroughs') or 0),
+                    'tiers': list(fd.get('tiers') or ())[:4],
+                })
+    brief = strategy.get('evidence_brief') or {}
+    contrasts = []
+    for c in (brief.get('notable_contrasts') or ())[:3]:
+        if isinstance(c, dict):
+            contrasts.append({
+                'id': str(c.get('id') or '')[:50],
+                'scope': '/'.join(str(x) for x in (c.get('scope') or ())[:3])[:80],
+                'value': c.get('value'),
+                'delta': c.get('delta_vs_reference'),
+                'outcome': str(c.get('outcome') or '')[:90],
+            })
+    return {
+        'active_direction_id': active_id,
+        'awaiting_direction_selection': bool(isinstance(df, dict) and df.get('awaiting_direction_selection')),
+        'branches': branches,
+        'open_contrasts': contrasts,
+    }
+
+
+def render_branch_lineage(lineage, max_chars=900):
+    """Render compact branch lineage lines for Evolution/Discovery prompts."""
+    if not isinstance(lineage, dict):
+        return ''
+    branches = lineage.get('branches') or []
+    contrasts = lineage.get('open_contrasts') or []
+    if not branches and not contrasts:
+        return ''
+    lines = ['BRANCH LINEAGE (facts from prior attempts; reopen or combine freely):']
+    if lineage.get('awaiting_direction_selection'):
+        lines.append('- No active direction currently selected (prior recorded routes are parked/exhausted).')
+    for b in branches:
+        tag = ('*' if b.get('active') else '') + str(b.get('status') or '?')
+        seg = '- [%s] %s' % (tag, b.get('id') or '?')
+        if b.get('title'):
+            seg += ': ' + b['title']
+        seg += ' (runs=%d, pos=%d, bt=%d' % (int(b.get('runs') or 0), int(b.get('positives') or 0), int(b.get('breakthroughs') or 0))
+        if int(b.get('stalled_streak') or 0) > 0:
+            seg += ', no_pos_streak=%d' % int(b['stalled_streak'])
+        seg += ')'
+        if b.get('lesson'):
+            seg += ' | lesson: ' + b['lesson']
+        if b.get('reopen_when'):
+            seg += ' | reopen_when: ' + b['reopen_when']
+        lines.append(seg)
+    for c in contrasts:
+        cseg = '- contrast %s [%s]' % (c.get('id') or '?', c.get('scope') or '?')
+        if c.get('value') is not None:
+            cseg += ' val=%s' % c['value']
+        if c.get('delta') is not None:
+            cseg += ' delta=%s' % c['delta']
+        if c.get('outcome'):
+            cseg += ' (%s)' % c['outcome']
+        lines.append(cseg)
+    text_out = '\n'.join(lines)
+    return text_out if len(text_out) <= max_chars else text_out[:max_chars - 1].rstrip() + '…'
 
 
 def analyze(root=Path('.')):
@@ -5398,6 +5563,20 @@ def analyze(root=Path('.')):
             finfo['incubation_remaining'] = 0
         is_base_fam = _is_baseline_or_control_family(fam, finfo)
         finfo['is_baseline_or_control'] = is_base_fam
+        fam_low_key = str(fam).lower()
+        fam_ev_rows = [
+            (
+                str(ev.get('attempt_key') or ev.get('seq_idx') or ''),
+                str(ev.get('exp_id') or ''),
+                ev.get('metric'),
+                bool(ev.get('bt')),
+                bool(ev.get('positive_signal')),
+                bool(ev.get('efficiency_win')),
+            )
+            for ev in completed_run_events
+            if str(ev.get('family_id') or '').lower() == fam_low_key
+        ]
+        finfo['family_evidence_digest'] = _ev.digest([fam, finfo['status'], fam_ev_rows])[:24]
         finfo.pop('recent_outcomes', None)
         finfo.pop('explicit_family_closed', None)
 

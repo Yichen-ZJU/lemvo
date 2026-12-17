@@ -509,6 +509,20 @@ def _enrich_hits_with_paper_search(hits, enrich_n, paper_backend='auto'):
     return errors
 
 
+_GENERIC_ML_TERMS = frozenset((
+    'learning', 'deep', 'neural', 'model', 'models', 'network', 'networks',
+    'method', 'methods', 'approach', 'approaches', 'training', 'train',
+    'optimization', 'optimize', 'policy', 'reinforcement', 'contrastive',
+    'visual', 'vision', 'image', 'images', 'language', 'multimodal', 'large',
+    'framework', 'system', 'systems', 'representation', 'representations',
+    'task', 'tasks', 'data', 'performance', 'improving', 'improved', 'improve',
+    'efficient', 'efficiency', 'adaptive', 'general', 'unified', 'self',
+    'supervised', 'unsupervised', 'analysis', 'study', 'towards', 'toward',
+    'via', 'using', 'based', 'effective', 'better', 'robust', 'fast', 'scale',
+    'scaling', 'generation', 'reasoning', 'understanding', 'alignment',
+))
+
+
 def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
                  catalog_dir=None, exclude_title='', all_venues=False,
                  enrich=0, paper_backend='auto'):
@@ -689,11 +703,19 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             res_empty['skipped_by_year'] = skipped_by_year
         return res_empty
 
+    def _is_specific_term(term):
+        return any(p not in _GENERIC_ML_TERMS for p in term.split())
+
+    specific_q_terms = {t for t in q_term_set if _is_specific_term(t)}
     idf = {}
     for term in q_term_set:
         c = df.get(term, 0)
         if c > 0:
             base_idf = math.log((1.0 + total_docs) / (1.0 + c)) + 1.0
+            # Downweight ubiquitous ML venue words (and generic+generic bigrams like
+            # "reinforcement learning") ONLY when the query also carries specific anchors.
+            if specific_q_terms and term not in specific_q_terms:
+                base_idf *= 0.35
             idf[term] = base_idf * (1.35 if ' ' in term else 1.0)
 
     q_weights = {}
@@ -712,7 +734,10 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
     for matched_tf, doc_len, pvenue, pyear, pkey, row in candidates:
         dot = 0.0
         matched_norm_sq = 0.0
+        matched_specific = False
         for term, cnt in matched_tf.items():
+            if term in specific_q_terms:
+                matched_specific = True
             dw = (1.0 + math.log(cnt)) * idf.get(term, 0.0)
             dot += q_weights.get(term, 0.0) * dw
             matched_norm_sq += dw * dw
@@ -722,6 +747,8 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
         if est_doc_norm <= 0.0 or dot <= 0.0:
             continue
         sim = dot / (q_norm * est_doc_norm)
+        if specific_q_terms and not matched_specific:
+            continue
         if sim <= floor:
             continue
         scored.append((sim, pyear, pvenue, pkey, row))

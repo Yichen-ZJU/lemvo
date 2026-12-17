@@ -715,6 +715,10 @@ def check(root, wake=None, observe_edges=False):
                                    normalize_defaults=(baseline.get('schema') == 2))
     if snapshot.get('fingerprint') != baseline.get('fingerprint'):
         return {'action': 'ready', 'reason': 'scientific-source-changed', 'armed': True}
+    return _check_condition(root, state, observe_edges)
+
+
+def _check_condition(root, state, observe_edges):
     condition = _declared_condition(root)
     prior = state.get('declared_wait_condition')
     if (observe_edges and not condition.get('reason') and isinstance(prior, dict)
@@ -735,10 +739,33 @@ def check(root, wake=None, observe_edges=False):
             'turn_id': state.get('turn_id')}
 
 
+def reconcile_wait(root):
+    """Poll jobs and an explicit wait together in the controller's existing process."""
+    root = Path(root).resolve()
+    jobs = _load_sibling('job-events.py')
+    status = jobs.reconcile(root / '.lemvo-jobs.json', root / '.lemvo-jobstates.json',
+                            root / '.lemvo-receipts', stamp_started_flag=True)
+    if not status.startswith('PENDING '):
+        return status
+    # A sibling can still be training when a declared deadline or heartbeat
+    # expires. Observe only that edge, never ordinary file or log changes.
+    try:
+        state = _load(root / STATE_FILE, {})
+        if isinstance(state, dict) and state.get('armed') is True:
+            edge = _check_condition(root, state, observe_edges=True)
+            if edge.get('condition') and not _has_unconsumed_receipt(root):
+                return 'WAIT_EDGE ' + edge['reason'] + ' ' + json.dumps(edge['condition'])
+    except (OSError, ValueError, TypeError):
+        # A transient observer error does not invalidate the job registry.
+        pass
+    return status
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', default='.')
     sub = parser.add_subparsers(dest='command')
+    sub.add_parser('reconcile-wait')
     for name in ('settle', 'capture-worker'):
         item = sub.add_parser(name)
         item.add_argument('--root', default=argparse.SUPPRESS)
@@ -751,6 +778,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command is None:
         parser.error('a command is required')
+    if args.command == 'reconcile-wait':
+        os.chdir(args.root)
+        print(reconcile_wait(Path.cwd()))
+        return 0
     if args.command == 'capture-worker':
         capture_worker(args.root, args.turn_dir)
         return 0

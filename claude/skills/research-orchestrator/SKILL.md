@@ -33,17 +33,19 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 | **续跑现有循环** | 存在 `<pkg>/program.md` 或 `autoresearch.md`/`autoresearch.jsonl` | `autoresearch` 续跑/跃迁；避免重复配置 |
 | **新课题 forge 起跑** | 需要跨机/无人值守可交付自驱实验包 | `experiment-forge` 造包（锁定评估 + 足够开放的训练/机制文件 + `contract.md`）→ `autoresearch` |
 | **裸库直接迭代** | 已有可迭代代码库，无需独立交付包 | `autoresearch` 就地建立最小运行契约直接推进 |
-| **SOTA 复现与实质超越** | 存在明确基准与可信 SOTA 实现 | 限时复现（量级对上 ±5% 即可，失败两次改用官方 checkpoint）；后续鼓励基于失败分析做 `T2`/`T3` 机制改进而非仅堆参数 |
+| **SOTA 复现与实质超越** | 存在明确基准与可信 SOTA 实现 | 按原评测口径和已知波动判断可比性。若目标是改进方法，可用官方 checkpoint 建立对照，注明省略的训练环节。受托复现仍按约定完成 |
 
-**通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`lemvo-lens.py scout/collide/papers`、`summarize` / `pdf-explore`、`brainstorming-research-ideas` + `creative-thinking-for-research`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
+**通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`lemvo-lens.py scout/collide/papers`、`summarize` / `pdf-explore`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 从研究问题到下一步（Lemvo 3.8.1）
+## 从研究问题到下一步（Lemvo 3.8.4）
 
-同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。结果文件和完成标志分开时指定 --result-file。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
+同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。结果文件和完成标志分开时指定 --result-file，并将退出状态（`done.json`）、小型标量指标摘要与逐样本原始预测分开落盘，避免超大预测 JSON 阻塞结算。确定性多 Seed 复现可用 `job-events.py run-seeds`（零 LLM 漂移），配对样本统计与多 Seed 汇总可用 `research-brief.py --paired-stats / --seed-summary`。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
 
-托管执行时，先用工作单的 RESEARCH BRIEF、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
+托管执行时，先用工作单的 RESEARCH BRIEF、BRANCH LINEAGE、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
 
-**Lemvo Lens 是开题和结果复盘的统一构思入口。** 当前研究者直接使用工作单里的 LENS DESIGN 提示。开放选题尽早用公开英文关键词运行 `lemvo-lens.py scout "<topic>" --brief --save literature/scout-initial.md`，联合检索近期论文、机制卡和本地已录用同行目录（Lemvo Peers，`lemvo-peers.py`）。已有匹配材料就复用，断网也能继续。阅读原文核对做法与适用条件，利用问题重构、前提反转或跨域迁移发展可实施的方案，并找出能区分解释的比较。按需用 `direction-add --public-query` 留下备选。两个构思技能仅作深入参考，无需另开构思轮。明确复现或确认任务时按约定执行。
+**Lemvo Lens 是自动研究中开题（`Discovery`）与结果演进（`Evolution`）的统一构思内核。**
+- **Lens Discovery（开题与主动重开题）**：初次开放选题或需要清空长上下文重新审视问题时，主动用公开英文词运行 `lemvo-lens.py scout "<topic>" --brief --peers 5 --save literature/scout-initial.md`（按需补读 `domains` / `domain <id> --limit 15` 了解领域问题与机制，并用 `paper-search.py read` 核对关键原文方法）；自由选用 G01–G06 与约束/重表征/极简核视角，并通过 `shared-references/paper-to-method.md`、`neighbor-to-method.md`、`grounded-ideation.md` 把构思落实到真实代码操作与区分性对照。
+- **Lens Evolution（日常结果回流）**：实验返回后，结合新对照、分支谱系与本地机制卡自主决定深化、消融、简化、定向 `lemvo-lens.py collide --anomaly "<public terms>"` 补机制，或成文。若核心前提动摇或出现更值得深挖的异常，可当轮直接重调研，或通过 `next_task: {"kind": "discovery", "objective": "..."}`（可选 `public_query`）申请下一轮纯净 `Discovery` 重开题（保留全部实测事实与资产，移出旧计划惯性；原路线若经受重审依然最优仍可保留）。`brainstorming-research-ideas` 与 `creative-thinking-for-research` 作为独立交互入口按需使用，自动循环不重复加载。明确复现或确认任务时按约定执行。
 
 **内循环把想法变成可观察的差异。** 找到影响结论的瓶颈，设计能改变判断的对照。一次小改动能区分因果解释时就用小改动。若现有输入、目标或测量根本看不到预期效果，优先改变信息来源、方法或测量条件。按问题选择实验规模，允许直接跑有判别力的完整实验。记录实际运行配置、比较对象、可比指标和代价。区分实现失败、测量不足与假说不符。
 
@@ -79,6 +81,6 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 ## 进展报告与收尾标准
 
-- **进展报告**：每当外循环形成重大模式、指标实质跃迁、发生方向切换或收尾前，基于 `templates/progress-presentation.html` 写入 `to_human/`。
-- **研究结束条件**（满足任一即可诚实交付）：批准预算耗尽 / 在穷尽机制升级与复审后确证瓶颈上限 / 核心问题仍未决但资源用尽。诚实记录范围，不伪造叙事。
+- **进展报告**：在关键判断变化或收尾时更新 `to_human/`，说明证据如何改变下一步。需要演示时可用 `templates/progress-presentation.html`。
+- **收尾** 以用户约定的目标、交付物和停止条件为准。证据已足以回答问题时，说明适用范围并交付。若预算耗尽或收到停止指令，保留现有结果，列出仍未解决的问题。
 - **Windows / SSH 调度**：跨端调度参考 [windows-desktop.md](../remote-compute-ssh/references/windows-desktop.md)，Linux 运行时 helpers 仅在目标服务器执行。

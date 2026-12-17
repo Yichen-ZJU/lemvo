@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -282,6 +283,320 @@ def _explicit_attempt_match(obj, attempt):
     return False
 
 
+INLINE_RESULT_LIMIT = 262144
+LARGE_RESULT_PARSE_LIMIT = 16 * 1024 * 1024
+MAX_SUMMARY_METRIC_KEYS = 32
+MAX_COMPACT_TOP_KEYS = 40
+MAX_COMPACT_JSON_BYTES = 8192
+_BULKY_RESULT_KEYS = frozenset((
+    'predictions', 'per_sample', 'samples', 'outputs', 'responses',
+    'records', 'rows', 'items', 'trajectories', 'generations', 'traces',
+    'vstar_preds', 'cvbench_preds', 'preds',
+))
+_PRIORITY_METRIC_HINTS = (
+    'acc', 'accuracy', 'score', 'loss', 'f1', 'em', 'exact_match', 'primary',
+    'mean', 'std', 'median', 'reward', 'pass', 'chair', 'bleu', 'rouge',
+    'auc', 'mse', 'mae', 'rmse', 'ppl', 'perplexity', 'latency', 'throughput',
+    'cvbench', 'vstar', 'blink', 'pope', 'mme', 'delta', 'ci', 'recall', 'precision',
+)
+_IDENTITY_AND_STATUS_KEYS = (
+    'run_id', 'job_id', 'attempt_id', 'resume_attempt_id', 'attempt_uid',
+    'pid', 'resume_pid', 'pid_start', 'resume_pid_start', 'status', 'state',
+    'exit_code', 'retracted', 'invalidated', 'evaluation_pending', 'reason',
+    'effective_config', 'resolved_config', 'observed_config', 'requested_config',
+    'planned_config', 'comparison', 'evidence_scope', 'settings', 'metric',
+    'value', 'revision', 'seed', 'exp_id', 'family_id', 'direction_id',
+)
+
+
+def _is_non_finite(val):
+    return isinstance(val, float) and (math.isnan(val) or math.isinf(val))
+
+
+def _find_non_finite(obj, prefix='', out=None, limit=8, budget=None):
+    if out is None:
+        out = []
+    if budget is None:
+        budget = [4096]
+    if len(out) >= limit or budget[0] <= 0:
+        return out
+    budget[0] -= 1
+    if _is_non_finite(obj):
+        out.append(prefix or 'value')
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if len(out) >= limit or budget[0] <= 0:
+                break
+            kp = ('%s.%s' % (prefix, k)) if prefix else str(k)
+            if _is_non_finite(v):
+                out.append(kp)
+            elif isinstance(v, (dict, list)):
+                _find_non_finite(v, kp, out, limit, budget)
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            if len(out) >= limit or budget[0] <= 0:
+                break
+            kp = '%s[%d]' % (prefix, idx) if prefix else '[%d]' % idx
+            if _is_non_finite(v):
+                out.append(kp)
+            elif isinstance(v, (dict, list)):
+                _find_non_finite(v, kp, out, limit, budget)
+    return out
+
+
+def _is_priority_metric_key(name):
+    low = str(name or '').lower()
+    return any(h in low for h in _PRIORITY_METRIC_HINTS)
+
+
+def _trim_utf8_text(s, max_bytes=240):
+    raw = str(s)
+    if len(raw.encode('utf-8')) <= max_bytes:
+        return raw
+    budget = max(16, int(max_bytes) - 3)
+    out = []
+    used = 0
+    for ch in raw:
+        cb = len(ch.encode('utf-8'))
+        if used + cb > budget:
+            break
+        out.append(ch)
+        used += cb
+    return ''.join(out) + '...'
+
+
+def seed_record_issue(obj):
+    """Shared exclusions for batch production and offline aggregation of seed results."""
+    if not isinstance(obj, dict):
+        return 'non_dict_record'
+    if obj.get('is_error') is True or _ev.invalid(obj):
+        return 'invalidated'
+    if _ev.pending(obj):
+        return 'evaluation_pending'
+    state = str(obj.get('status') or obj.get('state') or '').strip().lower().replace('-', '_')
+    if state in _lc.FAILED_MARKER_STATES or state in (
+            'missing_evidence', 'missing_metric', 'invalid_evidence', 'seed_mismatch', 'identity_mismatch'):
+        return 'status_' + state
+    if state in _NON_TERMINAL_JSON_STATUSES or state in (
+            'launching', 'incomplete', 'partial', 'non_terminal', 'evaluation_pending'):
+        return 'evaluation_pending'
+    return None
+
+
+def _seed_output_issue(obj, requested_seed=None, expected_run_id=None, safe_name=None, expected_attempt_id=None):
+    """Validate only explicit producer metadata. Older files may omit it."""
+    issue = seed_record_issue(obj)
+    if issue:
+        return 'non_terminal' if issue == 'evaluation_pending' else 'failed'
+    if requested_seed is not None:
+        raw_seed = obj.get('seed') if obj.get('seed') is not None else obj.get('eval_seed')
+        if raw_seed is not None:
+            cs_out = _ev.canonical_seed(raw_seed)
+            cs_req = _ev.canonical_seed(requested_seed)
+            if cs_out is None or cs_req is None or cs_out != cs_req:
+                return 'seed_mismatch'
+    if expected_attempt_id is not None:
+        raw_aid = obj.get('attempt_id') if obj.get('attempt_id') is not None else obj.get('resume_attempt_id')
+        if raw_aid is not None and str(raw_aid).strip() != '' and str(raw_aid).strip() != str(expected_attempt_id).strip():
+            return 'identity_mismatch'
+    if expected_run_id is not None:
+        raw_rid = obj.get('run_id')
+        if raw_rid is not None and str(raw_rid).strip() != '':
+            allowed_rids = {str(expected_run_id).strip()}
+            if safe_name:
+                allowed_rids.add(str(safe_name).strip())
+            if str(raw_rid).strip() not in allowed_rids:
+                return 'identity_mismatch'
+    return None
+
+
+def _compact_metric_dict(d, container_name, max_keys=MAX_SUMMARY_METRIC_KEYS, preserve_keys=None):
+    """Bound a metric dict to at most max_keys finite entries while scanning for non-finite values."""
+    bad_nf = []
+    scan_limit = 50000
+    for idx, (mk, mv) in enumerate(d.items()):
+        if idx >= scan_limit:
+            break
+        if _is_non_finite(mv):
+            if len(bad_nf) < 8:
+                bad_nf.append('%s.%s' % (container_name, mk))
+        elif isinstance(mv, (dict, list)) and len(bad_nf) < 8:
+            _find_non_finite(mv, '%s.%s' % (container_name, mk), bad_nf, limit=8, budget=[256])
+
+    preserve_set = {str(k) for k in (preserve_keys or ()) if k}
+    keys = list(d.keys())
+    if len(keys) > max_keys:
+        pinned = [k for k in keys if str(k) in preserve_set]
+        prio = [k for k in keys if str(k) not in preserve_set and _is_priority_metric_key(k)]
+        rest = [k for k in keys if str(k) not in preserve_set and not _is_priority_metric_key(k)]
+        chosen_keys = (pinned + prio + rest)[:max_keys]
+    else:
+        pinned = [k for k in keys if str(k) in preserve_set]
+        other = [k for k in keys if str(k) not in preserve_set]
+        chosen_keys = pinned + other
+
+    sub = {}
+    sub_omitted = []
+    for mk in chosen_keys:
+        mv = d.get(mk)
+        if _is_non_finite(mv):
+            if len(bad_nf) < 8 and ('%s.%s' % (container_name, mk)) not in bad_nf:
+                bad_nf.append('%s.%s' % (container_name, mk))
+            continue
+        if isinstance(mv, (int, float, bool)) or mv is None:
+            sub[mk] = mv
+        elif isinstance(mv, str):
+            sub[mk] = _trim_utf8_text(mv, 240)
+        else:
+            try:
+                enc = json.dumps(mv, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            except (TypeError, ValueError):
+                enc = b''
+            if enc and len(enc) <= 1024:
+                sub[mk] = mv
+            else:
+                sub_omitted.append(str(mk))
+    dropped_count = max(0, len(keys) - len(chosen_keys))
+    return sub, sub_omitted, dropped_count, bad_nf
+
+
+def _compact_large_result_obj(obj, path_str, size_bytes, preserve_metric_keys=None):
+    """Keep identity, status, exit_code, config, and strictly bounded finite metrics."""
+    out = {}
+    omitted = []
+    bad_nf = []
+    total_dropped_metric_keys = 0
+    preserve_set = {str(k) for k in (preserve_metric_keys or ()) if k}
+    ordered_keys = [k for k in _IDENTITY_AND_STATUS_KEYS if k in obj]
+    seen_ordered = set(ordered_keys)
+    for k in ('metrics', 'summary', 'scores', 'results', 'result'):
+        if k in obj and k not in seen_ordered:
+            ordered_keys.append(k)
+            seen_ordered.add(k)
+    for k in obj.keys():
+        if k not in seen_ordered:
+            ordered_keys.append(k)
+            seen_ordered.add(k)
+
+    extra_top_kept = 0
+    for k in ordered_keys:
+        v = obj[k]
+        ks = str(k)
+        if ks in ('metrics', 'summary', 'scores', 'results') and isinstance(v, dict):
+            sub, sub_omitted, dropped_cnt, sub_nf = _compact_metric_dict(
+                v, ks, MAX_SUMMARY_METRIC_KEYS, preserve_keys=preserve_set,
+            )
+            bad_nf.extend(x for x in sub_nf if x not in bad_nf)
+            if sub:
+                out[ks] = sub
+            if dropped_cnt > 0:
+                total_dropped_metric_keys += dropped_cnt
+                omitted.append('%s(+%d keys)' % (ks, dropped_cnt))
+            if sub_omitted:
+                omitted.append('%s.%s' % (ks, ','.join(sub_omitted[:4])))
+            continue
+        if ks.lower() in _BULKY_RESULT_KEYS and isinstance(v, (list, dict)):
+            omitted.append(ks)
+            if isinstance(v, list):
+                out.setdefault('record_counts', {})[ks] = len(v)
+            continue
+        if _is_non_finite(v):
+            if len(bad_nf) < 8 and ks not in bad_nf:
+                bad_nf.append(ks)
+            continue
+        is_protected = ks in _IDENTITY_AND_STATUS_KEYS
+        if not is_protected and extra_top_kept >= MAX_COMPACT_TOP_KEYS:
+            omitted.append(ks)
+            continue
+        if isinstance(v, (int, float, bool)) or v is None:
+            out[ks] = v
+            if not is_protected:
+                extra_top_kept += 1
+            continue
+        if isinstance(v, str):
+            out[ks] = _trim_utf8_text(v, 512)
+            if not is_protected:
+                extra_top_kept += 1
+            continue
+        if isinstance(v, (dict, list)) and ks in ('result', 'effective_config', 'resolved_config', 'observed_config', 'comparison', 'evidence_scope', 'settings'):
+            _find_non_finite(v, ks, bad_nf, limit=8, budget=[256])
+        try:
+            enc = json.dumps(v, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        except (TypeError, ValueError):
+            enc = b''
+        if enc and len(enc) <= 2048:
+            out[ks] = v
+            if not is_protected:
+                extra_top_kept += 1
+        else:
+            omitted.append(ks)
+
+    out['result_size_bytes'] = int(size_bytes)
+    out['result_summary_mode'] = 'bounded-large-json'
+    if path_str:
+        out['source_result_file'] = str(path_str)
+    if total_dropped_metric_keys > 0:
+        out['omitted_metric_keys_count'] = int(total_dropped_metric_keys)
+    if omitted:
+        out['omitted_large_fields'] = omitted[:12]
+    if bad_nf:
+        out['non_finite_fields'] = bad_nf[:8]
+
+    # Enforce strict serialized UTF-8 byte ceiling even for multi-byte CJK or long key names.
+    def _serialized_len(doc):
+        try:
+            return len(json.dumps(doc, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+        except (TypeError, ValueError):
+            return MAX_COMPACT_JSON_BYTES + 1
+
+    keep_core = set(_IDENTITY_AND_STATUS_KEYS) | {
+        'metrics', 'summary', 'scores', 'results', 'result_size_bytes',
+        'result_summary_mode', 'source_result_file', 'omitted_metric_keys_count',
+        'omitted_large_fields', 'record_counts', 'non_finite_fields',
+    }
+    if _serialized_len(out) > MAX_COMPACT_JSON_BYTES:
+        for k in list(out.keys()):
+            if k not in keep_core:
+                out.pop(k, None)
+                if _serialized_len(out) <= MAX_COMPACT_JSON_BYTES:
+                    break
+    if _serialized_len(out) > MAX_COMPACT_JSON_BYTES:
+        # First prefer keeping numeric/pinned entries over long string values inside metric dicts.
+        for container_k in ('results', 'scores', 'summary', 'metrics'):
+            sub = out.get(container_k)
+            if not isinstance(sub, dict):
+                continue
+            shrunk = {}
+            for mk, mv in sub.items():
+                shrunk[mk] = _trim_utf8_text(mv, 96) if isinstance(mv, str) else mv
+            out[container_k] = shrunk
+            if _serialized_len(out) <= MAX_COMPACT_JSON_BYTES:
+                break
+    for cap in (12, 8, 4, 2, 1):
+        if _serialized_len(out) <= MAX_COMPACT_JSON_BYTES:
+            break
+        for container_k in ('results', 'scores', 'summary', 'metrics'):
+            sub = out.get(container_k)
+            if isinstance(sub, dict) and len(sub) > cap:
+                # Prefer pinned keys and finite numeric scalars ahead of prose strings.
+                ordered_items = sorted(
+                    sub.items(),
+                    key=lambda kv: (
+                        0 if str(kv[0]) in preserve_set else 1,
+                        0 if isinstance(kv[1], (int, float)) and not isinstance(kv[1], bool) else 1,
+                        0 if _is_priority_metric_key(kv[0]) else 1,
+                    ),
+                )
+                kept = dict(ordered_items[:cap])
+                extra_trimmed = len(sub) - len(kept)
+                out[container_k] = kept
+                out['omitted_metric_keys_count'] = int(out.get('omitted_metric_keys_count') or 0) + extra_trimmed
+                if _serialized_len(out) <= MAX_COMPACT_JSON_BYTES:
+                    break
+    return out
+
+
 def _extract_metrics_payload(obj):
     if not isinstance(obj, dict):
         return None
@@ -291,7 +606,11 @@ def _extract_metrics_payload(obj):
     r = obj.get('result')
     if isinstance(r, dict) and r:
         return r
-    extra = {k: v for k, v in obj.items() if k not in _SENTINEL_META_KEYS}
+    skip = set(_SENTINEL_META_KEYS) | {
+        'result_size_bytes', 'result_summary_mode', 'omitted_large_fields',
+        'omitted_metric_keys_count', 'record_counts', 'source_result_file', 'non_finite_fields',
+    }
+    extra = {k: v for k, v in obj.items() if k not in skip}
     return extra if extra else None
 
 
@@ -332,9 +651,17 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
             tol = 0.0 if attempt.get('resumed') or job.get('_reused_output') else 1.0
             if stat.st_mtime < started - tol:
                 return {'state': 'old-marker'}
+        raw_bytes = None
         if stat.st_size > 0:
-            with p.open(encoding='utf-8', errors='replace') as stream:
-                raw = stream.read(262145)
+            if stat.st_size <= INLINE_RESULT_LIMIT:
+                with p.open(encoding='utf-8', errors='replace') as stream:
+                    raw = stream.read(INLINE_RESULT_LIMIT + 1)
+            elif expect_json and stat.st_size <= LARGE_RESULT_PARSE_LIMIT:
+                raw_bytes = p.read_bytes()
+                raw = raw_bytes.decode('utf-8', errors='replace')
+            else:
+                with p.open(encoding='utf-8', errors='replace') as stream:
+                    raw = stream.read(INLINE_RESULT_LIMIT + 1)
         else:
             raw = ''
     except OSError:
@@ -350,9 +677,14 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
             'attributed': False,
             'fingerprint': hashlib.sha256(('empty:' + str(stat.st_size)).encode()).hexdigest(),
         }
-    if len(raw) > 262144:
-        return {'state': 'incomplete', 'result': {'unparsed_result': str(p),
-                                                 'reason': 'result-size-bound'}}
+    large_json_fp = None
+    if stat.st_size > LARGE_RESULT_PARSE_LIMIT or (not expect_json and len(raw) > INLINE_RESULT_LIMIT):
+        return {'state': 'oversized-unparsed', 'result': {
+            'unparsed_result': str(p),
+            'result_size_bytes': int(stat.st_size),
+            'reason': 'result-size-bound',
+            'evidence_pending_parse': True,
+        }}
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -376,7 +708,84 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
             return {'state': 'failed' if is_failed_marker else 'succeeded',
                     'result': {'sentinel': 'non-json'}, 'attributed': False,
                     'fingerprint': hashlib.sha256(raw.encode()).hexdigest()}
+        if isinstance(obj, list) and not allow_plain_text_sentinel:
+            # Verify all parsed array items do not carry explicit stale provenance.
+            rid_arr = job.get('run_id')
+            auto_arr = (rid_arr == job.get('job_id') and str(rid_arr).startswith(_lc.AUTO_JOB_ID_PREFIXES)
+                        and job.get('source') in ('event-wait', 'runtime-events-sync')
+                        and job.get('auto_job_id') is not False)
+            for idx, elem in enumerate(obj):
+                if not isinstance(elem, dict):
+                    continue
+                if rid_arr and not auto_arr and elem.get('run_id') and str(rid_arr) != str(elem['run_id']):
+                    return {'state': 'stale', 'result': {
+                        'run_id': elem.get('run_id'),
+                        'array_index': idx,
+                        'reason': 'array_item_run_id_mismatch',
+                        'evidence_conflict': True,
+                    }}
+                for bk in _lc.JOB_BINDING_KEYS:
+                    exp_b = job.get('resume_attempt_uid') if bk == 'attempt_uid' and attempt.get('resumed') else job.get(bk)
+                    if exp_b is not None and elem.get(bk) is not None and str(exp_b) != str(elem[bk]):
+                        return {'state': 'stale', 'result': {
+                            bk: elem[bk],
+                            'array_index': idx,
+                            'reason': 'array_item_binding_mismatch',
+                            'evidence_conflict': True,
+                        }}
+                e_aid = elem.get('attempt_id') if elem.get('attempt_id') is not None else elem.get('resume_attempt_id')
+                if e_aid is not None and attempt.get('attempt_id') is not None and str(e_aid) != str(attempt['attempt_id']):
+                    return {'state': 'stale', 'result': {
+                        'attempt_id': e_aid,
+                        'array_index': idx,
+                        'reason': 'array_item_attempt_mismatch',
+                        'evidence_conflict': True,
+                    }}
+                e_ps = elem.get('pid_start') if elem.get('pid_start') is not None else elem.get('resume_pid_start')
+                if e_ps is not None and attempt.get('pid_start') is not None and str(e_ps) != str(attempt['pid_start']):
+                    return {'state': 'stale', 'result': {
+                        'pid_start': e_ps,
+                        'array_index': idx,
+                        'reason': 'array_item_pid_start_mismatch',
+                        'evidence_conflict': True,
+                    }}
+                e_pid = elem.get('pid') if elem.get('pid') is not None else elem.get('resume_pid')
+                if e_pid is not None and attempt.get('pid') is not None and str(e_pid) != str(attempt['pid']):
+                    return {'state': 'stale', 'result': {
+                        'pid': e_pid,
+                        'array_index': idx,
+                        'reason': 'array_item_pid_mismatch',
+                        'evidence_conflict': True,
+                    }}
+            fp_src = raw_bytes if raw_bytes is not None else raw.encode('utf-8', errors='replace')
+            return {'state': 'valid-non-dict', 'result': {
+                'result_file': str(p),
+                'result_size_bytes': int(stat.st_size),
+                'record_count': len(obj),
+                'result_summary_mode': 'valid-json-array',
+                'metrics_pending_parse': True,
+            }, 'attributed': False, 'fingerprint': hashlib.sha256(fp_src).hexdigest()}
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p)}}
+    needs_compact = (raw_bytes is not None) or (stat.st_size > MAX_COMPACT_JSON_BYTES)
+    if not needs_compact:
+        for ck in ('metrics', 'summary', 'scores', 'results'):
+            cv = obj.get(ck)
+            if isinstance(cv, dict):
+                if len(cv) > MAX_SUMMARY_METRIC_KEYS:
+                    needs_compact = True
+                    break
+                if any(isinstance(mv, (list, dict)) for mv in cv.values()):
+                    try:
+                        if len(json.dumps(cv, ensure_ascii=False, allow_nan=False).encode('utf-8')) > 2048:
+                            needs_compact = True
+                            break
+                    except (TypeError, ValueError):
+                        needs_compact = True
+                        break
+    if needs_compact:
+        fp_raw = raw_bytes if raw_bytes is not None else raw.encode('utf-8', errors='replace')
+        large_json_fp = hashlib.sha256(fp_raw).hexdigest()
+        obj = _compact_large_result_obj(obj, str(p), stat.st_size)
 
     rid = job.get('run_id')
     if (job.get('_reused_output') and obj.get('job_id') and
@@ -411,6 +820,14 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     code = obj.get('exit_code')
     is_int_code = isinstance(code, int) and not isinstance(code, bool)
     metrics_payload = _extract_metrics_payload(obj)
+    non_finite_fields = list(obj.get('non_finite_fields') or ())
+    if metrics_payload is not None:
+        for nf in _find_non_finite(metrics_payload, 'metrics'):
+            if nf not in non_finite_fields:
+                non_finite_fields.append(nf)
+    for sk in ('metric', 'value'):
+        if _is_non_finite(obj.get(sk)) and sk not in non_finite_fields:
+            non_finite_fields.append(sk)
     state = _lc.classify_marker_json(
         obj,
         expected_run_id=None,
@@ -419,13 +836,21 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         expected_attempt_id=None,
         is_failed_marker=is_failed_marker,
         default_succeeded_without_status=default_succeeded_without_status,
-        has_metrics_payload=bool(metrics_payload),
+        has_metrics_payload=bool(metrics_payload) and not non_finite_fields,
     )
 
     result = {k: obj[k] for k in _OBSERVATION_KEYS + _lc.JOB_ROUTING_KEYS + (
         'run_id', 'job_id', 'status', 'state', 'exit_code', 'settings',
-        'comparison', 'evidence_scope', 'metric', 'value', 'revision', 'retracted', 'invalidated')
-              if k in obj}
+        'comparison', 'evidence_scope', 'metric', 'value', 'revision', 'retracted', 'invalidated',
+        'result_size_bytes', 'result_summary_mode', 'omitted_large_fields',
+        'omitted_metric_keys_count', 'record_counts', 'source_result_file', 'non_finite_fields')
+              if k in obj and not _is_non_finite(obj[k])}
+    if non_finite_fields:
+        state = 'failed'
+        result['invalidated'] = True
+        result['reason'] = 'non_finite_metric'
+        result['non_finite_fields'] = non_finite_fields[:8]
+        metrics_payload = {}
     # A completed producer can still report a pending or invalid evaluation.
     # Preserve that distinction without copying arbitrary verdict prose.
     if state == 'succeeded':
@@ -456,6 +881,13 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         if state not in ('running', 'non-terminal'):
             state = 'failed'
         metrics_payload = {}
+    if large_json_fp:
+        fp_hex = large_json_fp
+    else:
+        try:
+            fp_hex = hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        except ValueError:
+            fp_hex = hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()
     return {
         'state': state,
         'exit_code': code if is_int_code else None,
@@ -463,7 +895,7 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         'metrics': metrics_payload,
         'attributed': _explicit_attempt_match(obj, attempt) or bool(job.get('_reused_output') and (
             obj.get('job_id') or (obj.get('attempt_uid') and obj['attempt_uid'] == job.get('attempt_uid')))),
-        'fingerprint': hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+        'fingerprint': fp_hex,
     }
 
 
@@ -2341,6 +2773,31 @@ def classify(job, now=None, owners=None):
             observed['fingerprint'] = hashlib.sha256(
                 (str(observed.get('fingerprint') or '') + ':' + str(res_obs.get('fingerprint') or '')).encode()
             ).hexdigest()
+        elif res_obs.get('state') == 'valid-non-dict':
+            # Separate process exit from raw per-sample JSON arrays: DONE sentinel
+            # confirmed exit_code=0 and the JSON array is syntactically complete.
+            merged_res = dict(res_obs.get('result') or {})
+            if isinstance(observed.get('result'), dict):
+                merged_res.update(observed['result'])
+            observed['result'] = merged_res
+            observed['fingerprint'] = hashlib.sha256(
+                (str(observed.get('fingerprint') or '') + ':' + str(res_obs.get('fingerprint') or '')).encode()
+            ).hexdigest()
+        elif res_obs.get('state') == 'oversized-unparsed':
+            if running:
+                observed = {'state': 'running'}
+            else:
+                ov = dict(res_obs.get('result') or {})
+                ov['done_sentinel'] = done_path
+                ov['process_exit_status'] = 'succeeded'
+                if observed.get('exit_code') is not None:
+                    ov['process_exit_code'] = observed.get('exit_code')
+                observed = {
+                    'state': 'oversized-unparsed',
+                    'exit_code': observed.get('exit_code'),
+                    'result': ov,
+                    'attributed': bool(observed.get('attributed')),
+                }
         else:
             if running:
                 observed = {'state': 'running'}
@@ -2383,13 +2840,18 @@ def classify(job, now=None, owners=None):
 
     if observed:
         state = observed['state']
-        if state in ('incomplete', 'non-terminal', 'stale', 'old-marker', 'unknown') and not running:
+        if state in ('incomplete', 'non-terminal', 'stale', 'old-marker', 'unknown', 'valid-non-dict', 'oversized-unparsed') and not running:
             row['unverified_exit'] = True
-        if state in ('old-marker', 'stale', 'incomplete', 'unknown', 'non-terminal') and running:
+        if state in ('old-marker', 'stale', 'incomplete', 'unknown', 'non-terminal', 'valid-non-dict', 'oversized-unparsed') and running:
             state = 'running'
         elif state == 'old-marker':
             state = 'stale'
-        elif state == 'incomplete':
+        elif state == 'oversized-unparsed':
+            # Process finished, but >16 MiB file was not parsed; keep distinct from failed crash.
+            state = 'ended' if (observed.get('result') or {}).get('process_exit_status') == 'succeeded' else (
+                'failed' if attempt.get('pid') and not external else 'unknown'
+            )
+        elif state in ('incomplete', 'valid-non-dict'):
             state = 'failed' if attempt.get('pid') and not external else 'unknown'
         elif state == 'non-terminal':
             state = 'failed' if attempt.get('pid') and not external else 'running'
@@ -3173,6 +3635,256 @@ def reconcile_non_terminal_events(jobs_file, states_file, receipts):
     return reconcile_non_terminal_job_list(jobs, states_file, receipts, root=p.resolve().parent, write_states=True)
 
 
+def run_seeds_batch(name, seeds, cmd_template, out_dir, metric_key=None,
+                    continue_on_error=False, timeout_sec=None, dry_run=False):
+    """Run identical code across distinct canonical seeds with isolated per-attempt outputs and zero LLM calls."""
+    out_p = Path(out_dir)
+    safe_name = re.sub(r'[^A-Za-z0-9_.-]+', '-', str(name or 'seed-run')).strip('-') or 'seed-run'
+    clean_seeds = []
+    seen_seeds = set()
+    dup_seeds = []
+    for tok in seeds:
+        for part in str(tok).split(','):
+            s = part.strip()
+            if not s:
+                continue
+            cs = _ev.canonical_seed(s) or s
+            if cs in seen_seeds:
+                dup_seeds.append(s)
+                continue
+            seen_seeds.add(cs)
+            clean_seeds.append(cs)
+    if not clean_seeds:
+        raise ValueError('At least one seed is required')
+
+    attempt_nonce = hashlib.sha256(
+        ('%s|%s|%.6f|%d' % (safe_name, ','.join(clean_seeds), time.time(), os.getpid())).encode('utf-8')
+    ).hexdigest()[:8]
+    attempt_id = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + attempt_nonce
+    attempt_dir = out_p / '.attempts' / ('%s-%s' % (safe_name, attempt_id))
+
+    planned = []
+    for s in clean_seeds:
+        att_done = attempt_dir / ('%s-seed%s.done.json' % (safe_name, s))
+        att_summary = attempt_dir / ('%s-seed%s.summary.json' % (safe_name, s))
+        att_raw = attempt_dir / ('%s-seed%s.raw.json' % (safe_name, s))
+        pub_done = out_p / ('%s-seed%s.done.json' % (safe_name, s))
+        pub_summary = out_p / ('%s-seed%s.summary.json' % (safe_name, s))
+        pub_raw = out_p / ('%s-seed%s.raw.json' % (safe_name, s))
+        cmd = cmd_template.format(
+            seed=s,
+            done_file=str(att_done),
+            summary_file=str(att_summary),
+            raw_file=str(att_raw),
+            out_dir=str(out_p),
+            attempt_dir=str(attempt_dir),
+        )
+        planned.append({
+            'seed': s, 'command': cmd,
+            'done_file': str(att_done),
+            'summary_file': str(att_summary),
+            'raw_file': str(att_raw),
+            'published_done_file': str(pub_done),
+            'published_summary_file': str(pub_summary),
+            'published_raw_file': str(pub_raw),
+        })
+    if dry_run:
+        return {
+            'dry_run': True, 'name': safe_name, 'attempt_id': attempt_id,
+            'out_dir': str(out_p), 'attempt_dir': str(attempt_dir),
+            'seeds': clean_seeds, 'duplicate_seeds_ignored': dup_seeds,
+            'runs': planned,
+        }
+
+    out_p.mkdir(parents=True, exist_ok=True)
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    process_failed_seeds = []
+    missing_evidence_seeds = []
+    failed_seeds = []
+    values = []
+    resolved_metric = metric_key
+    for item in planned:
+        s = item['seed']
+        expected_run_id = '%s-seed%s' % (safe_name, s)
+        att_done = Path(item['done_file'])
+        att_summary = Path(item['summary_file'])
+        att_raw = Path(item['raw_file'])
+        pub_done = Path(item['published_done_file'])
+        pub_summary = Path(item['published_summary_file'])
+        pub_raw = Path(item['published_raw_file'])
+        t0 = time.time()
+        try:
+            proc = subprocess.run(
+                item['command'], shell=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=timeout_sec,
+            )
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            rc = 124
+        elapsed = round(time.time() - t0, 3)
+
+        # Only trust files inside this attempt. A producer-owned completion marker
+        # can report failure even when its wrapper exits zero.
+        summary_obj = None
+        non_finite_fields = []
+        output_issue = None
+        metric_val = None
+        if rc == 0:
+            for src in (att_done, att_summary, att_raw):
+                if not src.is_file():
+                    continue
+                try:
+                    size = src.stat().st_size
+                    if size > LARGE_RESULT_PARSE_LIMIT:
+                        continue
+                    payload = json.loads(src.read_text(encoding='utf-8-sig', errors='replace'))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                output_issue = _seed_output_issue(
+                    payload, requested_seed=s, expected_run_id=expected_run_id,
+                    safe_name=safe_name, expected_attempt_id=attempt_id,
+                )
+                if output_issue:
+                    break
+                if src == att_done:
+                    continue
+                if src == att_summary:
+                    non_finite_fields = _find_non_finite(payload, 'summary')
+                    if non_finite_fields:
+                        break
+                # Choose the actual measurement before bounding the receipt. A
+                # top-level endpoint can follow many diagnostics or coexist with metrics.
+                key, metric_val = _ev.seed_metric(payload, resolved_metric)
+                summary_obj = payload
+                if src == att_raw or size > MAX_COMPACT_JSON_BYTES or any(
+                        isinstance(payload.get(k), dict) and len(payload[k]) > MAX_SUMMARY_METRIC_KEYS
+                        for k in ('metrics', 'summary', 'scores', 'results')):
+                    summary_obj = _compact_large_result_obj(
+                        payload, str(src), size, preserve_metric_keys=[key],
+                    )
+                    non_finite_fields = summary_obj.get('non_finite_fields') or []
+                if metric_val is not None and not non_finite_fields:
+                    resolved_metric = key
+                    summary_obj['metrics'] = dict(_ev.obj(summary_obj.get('metrics')))
+                    summary_obj['metrics'][key] = metric_val
+                if src == att_raw and not non_finite_fields:
+                    summary_obj['seed'] = int(s) if s.lstrip('-').isdigit() else s
+                    summary_obj['attempt_id'] = attempt_id
+                    atomic(att_summary, summary_obj)
+                break
+
+        evidence_produced = bool(summary_obj) and not output_issue and not non_finite_fields
+        metric_found = metric_val is not None
+        if rc != 0:
+            seed_status = 'failed'
+        elif output_issue is not None:
+            seed_status = output_issue
+        elif non_finite_fields:
+            seed_status = 'invalid_evidence'
+        elif not evidence_produced:
+            seed_status = 'missing_evidence'
+        elif not metric_found:
+            seed_status = 'missing_metric'
+        else:
+            seed_status = 'completed'
+
+        published_summary_path = None
+        published_raw_path = None
+        if seed_status == 'completed':
+            if att_raw.is_file():
+                try:
+                    raw_tmp = pub_raw.with_name(pub_raw.name + '.tmp.%d' % os.getpid())
+                    raw_tmp.write_bytes(att_raw.read_bytes())
+                    os.replace(str(raw_tmp), str(pub_raw))
+                    published_raw_path = str(pub_raw)
+                except OSError:
+                    published_raw_path = str(att_raw)
+            pub_sum_obj = dict(summary_obj)
+            pub_sum_obj['attempt_id'] = attempt_id
+            if published_raw_path:
+                pub_sum_obj['source_result_file'] = published_raw_path
+            atomic(pub_summary, pub_sum_obj)
+            published_summary_path = str(pub_summary)
+
+        done_doc = {
+            'run_id': expected_run_id,
+            'attempt_id': attempt_id,
+            'seed': int(s) if s.lstrip('-').isdigit() else s,
+            'status': seed_status,
+            'exit_code': rc,
+            'process_exited_zero': (rc == 0),
+            'evidence_produced': evidence_produced,
+            'metric_found': metric_found,
+            'elapsed_sec': elapsed,
+            'summary_file': published_summary_path,
+            'raw_file': published_raw_path,
+            'recorded_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        }
+        if non_finite_fields:
+            done_doc['non_finite_fields'] = non_finite_fields[:8]
+        if seed_status == 'completed' and isinstance(summary_obj.get('metrics'), dict):
+            done_doc['metrics'] = summary_obj['metrics']
+        if not att_done.exists():
+            atomic(att_done, done_doc)
+        atomic(pub_done, done_doc)
+
+        row_res = dict(done_doc)
+        if seed_status == 'completed' and metric_val is not None:
+            row_res['metric_value'] = metric_val
+            values.append(metric_val)
+        results.append(row_res)
+        if seed_status != 'completed':
+            failed_seeds.append(s)
+            if rc != 0 or seed_status == 'failed':
+                process_failed_seeds.append(s)
+                if rc != 0 and not continue_on_error:
+                    break
+            else:
+                missing_evidence_seeds.append(s)
+
+    seeds_completed = [r['seed'] for r in results if r.get('status') == 'completed']
+    all_completed = (len(seeds_completed) == len(planned) and not failed_seeds)
+    batch_status = 'completed' if all_completed else ('failed' if process_failed_seeds else 'incomplete')
+    agg = {
+        'name': safe_name,
+        'attempt_id': attempt_id,
+        'status': batch_status,
+        'exit_code': 0 if all_completed else 1,
+        'seeds_requested': clean_seeds,
+        'seeds_completed': seeds_completed,
+        'failed_seeds': failed_seeds,
+        'process_failed_seeds': process_failed_seeds,
+        'missing_evidence_seeds': missing_evidence_seeds,
+        'metric': resolved_metric,
+        'per_seed': results,
+        'recorded_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+    if dup_seeds:
+        agg['duplicate_seeds_ignored'] = dup_seeds
+    if values:
+        n = len(values)
+        mean_v = sum(values) / float(n)
+        std_v = math.sqrt(sum((v - mean_v) ** 2 for v in values) / float(n - 1)) if n > 1 else 0.0
+        sv = sorted(values)
+        med = sv[n // 2] if n % 2 == 1 else 0.5 * (sv[n // 2 - 1] + sv[n // 2])
+        agg['metrics'] = {
+            'n_seeds': n,
+            'mean': round(mean_v, 6),
+            'std': round(std_v, 6),
+            'min': round(sv[0], 6),
+            'median': round(med, 6),
+            'max': round(sv[-1], 6),
+        }
+    batch_summary = out_p / ('%s-seeds-summary.json' % safe_name)
+    atomic(batch_summary, agg)
+    agg['summary_file'] = str(batch_summary)
+    return agg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command')
@@ -3200,6 +3912,15 @@ def main():
     p.add_argument('--retracted', action='store_true')
     p.add_argument('--unstarted-json')
     p.add_argument('--run-id')
+    p = sub.add_parser('run-seeds')
+    p.add_argument('--name', required=True)
+    p.add_argument('--seeds', nargs='+', required=True)
+    p.add_argument('--cmd', required=True, help='Command template with {seed}, optional {summary_file}, {raw_file}, {done_file}, {out_dir}')
+    p.add_argument('--out-dir', required=True)
+    p.add_argument('--metric', default=None)
+    p.add_argument('--timeout-sec', type=int, default=None)
+    p.add_argument('--continue-on-error', action='store_true')
+    p.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     if args.command == 'reconcile':
         print(reconcile(args.jobs, args.states, args.receipts, stamp_started_flag=args.stamp_started))
@@ -3218,6 +3939,17 @@ def main():
             unstarted_json=args.unstarted_json, run_id=args.run_id,
         )
         print(json.dumps(doc, ensure_ascii=False))
+    elif args.command == 'run-seeds':
+        doc = run_seeds_batch(
+            args.name, args.seeds, args.cmd, args.out_dir,
+            metric_key=args.metric,
+            continue_on_error=bool(args.continue_on_error),
+            timeout_sec=args.timeout_sec,
+            dry_run=bool(args.dry_run),
+        )
+        print(json.dumps(doc, ensure_ascii=False))
+        if not doc.get('dry_run') and int(doc.get('exit_code') or 0) != 0:
+            raise SystemExit(1)
     else:
         parser.print_help()
 

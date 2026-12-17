@@ -443,38 +443,53 @@ class Continuity(unittest.TestCase):
                                                'research_plan:\n  stage: exploration\n')
         td, plan, prompt = self.prepare('start')
         self.assertEqual(plan.get('lens_design_stage'), 'opening')
-        self.assertEqual(prompt.count('LENS DESIGN'), 1)
-        self.assertIn('reverse a hidden assumption', prompt)
+        self.assertEqual(plan.get('lens_mode'), 'discovery')
+        self.assertEqual(prompt.count('LENS DISCOVERY'), 1)
+        self.assertIn('paper-to-method', prompt)
         self.assertIn('--brief --save', prompt)
         refs = w.load(td / 'work-unit.json')['relevant_skill_paths']
-        for skill in ('brainstorming-research-ideas', 'creative-thinking-for-research'):
-            self.assertIn(skill + '/SKILL.md', refs)
+        for shared in ('shared-references/paper-to-method.md',
+                       'shared-references/neighbor-to-method.md',
+                       'shared-references/grounded-ideation.md'):
+            self.assertIn(shared, refs)
+        for interactive_skill in ('brainstorming-research-ideas/SKILL.md',
+                                  'creative-thinking-for-research/SKILL.md'):
+            self.assertNotIn(interactive_skill, refs)
         self.settle(td)
         Path('research-state.yaml').write_text('research_plan:\n  stage: confirmation\n')
         _, _, confirmed = self.prepare('fixed')
-        self.assertNotIn('LENS DESIGN', confirmed)
+        self.assertNotIn('LENS DISCOVERY', confirmed)
+        self.assertNotIn('LENS EVOLUTION', confirmed)
 
     def test_lens_result_context_is_scoped_cheap_and_not_stuck_on_old_diagnostics(self):
+        Path('research-state.yaml').write_text(
+            'project:\n  objective: Recover missing geometry coordinates reliably\n'
+            'research_plan:\n  stage: exploration\n', encoding='utf8')
         Path('literature').mkdir()
         Path('literature/scout-initial.md').write_text(
             '## 2. Cards\nPAPER CARD [paper_id=42]\nMechanism: recover missing coordinates\n'
+            'Why hard: occlusion breaks correspondence\n'
+            'Prior attempts (pitfall audit):\n  - dense matcher -> why_insufficient: fails under truncation\n'
             'Fails when: truncated\n---\n## 5. Peers\n### 1. [test] Geometry benchmark\n'
+            '- Abstract: Evaluates coordinate recovery under truncation.\n'
             + 'ignored text' * 900, encoding='utf8')
         obs = [row(role='baseline'), row('coord', 0.45, purpose='diagnostic')]
         write_ledger(*obs)
         t, _, first = self.prepare('a')
+        self.assertIn('LENS EVOLUTION', first)
         self.assertIn('manipulable', first)
         self.assertIn('recover missing coordinates', first)
+        self.assertIn('occlusion breaks correspondence', first)
         self.assertIn('Geometry benchmark', first)
         self.assertIn('truncated', first)
         self.assertNotIn('ignored text' * 100, first)
         self.settle(t)
         t, _, same = self.prepare('b')
-        self.assertNotIn('LENS DESIGN', same)
+        self.assertNotIn('LENS EVOLUTION', same)
         self.settle(t)
         write_ledger(*(obs + [row('new_method', 0.78)]))
         _, _, fresh = self.prepare('c')
-        self.assertEqual(fresh.count('LENS DESIGN'), 1)
+        self.assertEqual(fresh.count('LENS EVOLUTION'), 1)
         self.assertNotIn('manipulable', fresh)
         self.assertIn('new_method', fresh)
         self.assertNotIn('IDEA_GATE_REJECTION', fresh)

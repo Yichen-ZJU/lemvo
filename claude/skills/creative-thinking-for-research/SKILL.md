@@ -1,408 +1,64 @@
 ---
 name: creative-thinking-for-research
-description: Applies cognitive science frameworks to CS and AI research ideation, from extending existing work to developing new directions through combination, analogy, problem reformulation, and constraint manipulation.
-version: 1.0.0
-author: Orchestra Research
+description: Unblocking and premise-reframing toolkit for CS/AI research when stuck in local parameter tweaks or tunnel vision. Applies constraint analysis, representational shifts, structural analogy, inversion, and dialectical synthesis grounded in concrete method changes.
+version: 2.0.0
+author: Orchestra Research / Lemvo
 license: MIT
-tags: [Creative Thinking, Research Ideation, Analogical Reasoning, Problem Reformulation, Cognitive Science]
+tags: [Creative Thinking, Reframing, Analogical Reasoning, Constraint Manipulation, Research Unblocking]
 dependencies: []
 ---
 
 # Creative Thinking for Research
 
-Use [neighbor-to-method construction](../shared-references/neighbor-to-method.md)
-to instantiate a cognitive move from actual source operations and target conditions.
-Let the borrowed mechanism change the proposed implementation, not just its citation
-list. Reuse an existing method as a parent when the first intuition is already known;
-develop a useful adaptation without a novelty verdict or complexity requirement.
+> **定位（与 Brainstorming / Lemvo Lens 分工）**：当你**已有明确方向或方法，却总在调同一个量、反复微调没有实质突破、或陷入领域思维定势**时使用本工具箱。若是从零选题、基于论文发散或做提案收敛，用 `brainstorming-research-ideas`；托管自动循环直接由 **Lemvo Lens** 驱动，不重复加载本文件。
 
-For a seed paper or a concrete method bottleneck, use the on-demand
-[paper-to-method design operations](../shared-references/paper-to-method.md) to
-instantiate a useful cognitive move as an actual operator, supervision signal,
-objective, representation or information-flow change. One useful move is enough;
-do not run every framework or add a novelty review before handing off the design.
+先读 [neighbor-to-method.md](../shared-references/neighbor-to-method.md) 与 [paper-to-method.md](../shared-references/paper-to-method.md)：任何认知跃迁最终都必须落实成**真实的输入、监督信号、表示、算子、信用分配或推理决策改动**，而不是换个概念名或写一篇哲学比喻。按当下卡点只挑 **1–2 个最对症的操作**即可，绝不要求跑完全部五个。
 
-Eight empirically grounded frameworks from cognitive science, applied to computer science and AI research. Unlike ad-hoc brainstorming, each framework here is backed by decades of creativity research — from Koestler's bisociation to Kauffman's adjacent possible. They target distinct cognitive operations: combining, reformulating, analogizing, constraining, inverting, abstracting, exploring boundaries, and holding contradictions.
+## 1. 硬 / 软 / 隐含约束拆解（Constraint Manipulation）
 
-## When to Use This Skill
+列出现有做法依赖的 3–6 条约束，并区分三类：
+- **硬约束（Hard）**：物理或逻辑必然（例如显存硬上限、不可窃取 test 标签）。
+- **软约束（Soft）**：领域惯例或历史遗留（例如固定步长、单轮前向、必须人工标注）。
+- **隐含约束（Hidden）**：从未明说却一直默认的前提（例如“局部教师总比学生可靠”“所有样本必须共用同一套参数/规则”）。
 
-- Developing ideas from incremental extensions of existing work, new combinations, or changes of approach
-- Feeling trapped in a local optimum of thinking within a single subfield
-- Wanting to systematically apply creativity heuristics rather than waiting for inspiration
-- Preparing for a research retreat or PhD-level ideation session
-- Bridging between fields and seeking structural (not superficial) connections
+**操作**：挑出一条软约束或隐含约束，问：**去掉它、放宽它、或者把它改成条件化动态选择，会出现什么新算法？**
 
-**Do NOT use this skill when**:
-- You need structured project-level brainstorming workflows (use `brainstorming-research-ideas`)
-- You have a well-defined problem and need execution help (use domain-specific skills)
-- You need a literature survey (use `scientific-skills:literature-review`)
+## 2. 问题重表征与形式化切换（Representational Shift）
 
-**Relationship to Brainstorm skill**: The brainstorm skill provides operational workflows (diverge → converge → refine) and practical filters. This skill provides the deeper cognitive engines that power creative leaps. Use them together: creative-thinking to generate raw insight, brainstorm to structure and evaluate it.
+把问题从“怎么把当前算法调得更好”切换成“我们有没有用错问题表达”：
 
-Existing work is a legitimate starting point. Choose whether to extend it, combine
-mechanisms, transfer to another setting, or change direction based on the current
-bottleneck, prospective value, implementation cost and experimental feedback,
-within the user's goal and run mode. Neither incremental improvement nor a
-paradigm shift is mandatory. Judge overlap by actual operations and conditions;
-do not invent a novelty claim for a change that merely renames existing work.
+| 切换维度 | 常见切法 | 对应代码/建模落点 |
+|---|---|---|
+| **换目标** | 把间接代理/惩罚改成直接优化最终受限行为 | 改 loss / reward 定义或信用分配 |
+| **换形式化** | 离散启发式 → 连续松弛、图/谱问题或摊销预测 | 换求解器、可微参数化或预测头 |
+| **换粒度** | 整句/整样本统一处理 → token / span / 视觉区域级自适应 | 改 mask、路由或权重作用粒度 |
+| **换主体** | “模型怎么硬学” → “数据/教师/检索器怎么按需供给信息” | 改采样、重标注、教师选择或输入视图 |
+| **换时间尺度** | 在线盲目搜索 → 离线摊销；或静态训练 → 推理时自适应 | 改推理步序、缓存或测试时更新 |
+| **正逆互换** | 前向硬猜 → 从可观测结果反推潜变量/纠偏信号 | 构造反事实或逆向监督路径 |
 
----
+## 3. 结构映射类比（Structural Analogy）
 
-## Framework 1: Combinatorial Creativity (Bisociation)
+防止伪类比（如只看字面“像大脑/像进化”），只接受**因果与算子结构同构**的迁移：
+1. 剥掉本领域术语，用纯因果关系写清瓶颈（例如：“系统必须在噪声观测下动态估计局部信号可靠性，并在局部冲突时回退全局先验”）。
+2. 在同域近邻或他域中寻找解决同构困难的成熟机制（必要时用 `lemvo-lens.py collide --anomaly "<public english structure>"` 辅助检索）。
+3. 核对三问：**源机制的因果关系能否 1:1 映射到目标张量/梯度？它给出什么可证伪的新预测？源域里让它生效的前提在目标域是否成立？** 机制契合度永远高于领域距离。
 
-Novel ideas arise from combining existing concepts in unexpected ways. Arthur Koestler called this **bisociation** — connecting two previously unrelated frames of reference, as distinct from routine association within a single frame.
+## 4. 否定、反转与 TRIZ 算子（Negation & Inversion）
 
-**Why it works**: Meta-research consistently shows that breadth of knowledge is a precursor to creative output. People who read across disciplines produce more novel work. The combination itself is the creative act.
+把本领域“人尽皆知”的一条前提直接取反，或套用工程算子重构系统：
+- **反转（Inversion）**：反转因果或信息供给方（例如：不再假设教师纠正学生，而是用学生的全局一致性识别并纠偏局部教师的错误）。
+- **分割 / 合并（Segmentation / Merging）**：把混在一起的异质子任务按可观测信号路由拆分，或把脱节的两阶段合并端到端优化。
+- **动态化（Dynamization）**：把静态超参、固定干预时机或固定锚定强度变成由当前状态/不确定性驱动的条件化决策。
+- **包容错误（Error-embracing）**：不强求每步绝对正确，改为允许低成本试错再高效验证修正（如投机解码）。
 
-**In CS Research**:
-- Biological evolution → optimization (genetic algorithms)
-- Game theory → networking (mechanism design for routing)
-- Statistical physics → machine learning (Boltzmann machines, energy-based models)
-- Linguistics → programming (type theory, formal grammars)
+## 5. Janusian 辩证综合（Holding Contradictions）
 
-**Systematic Bisociation Workflow**:
+当实验暴露出看似二选一的拉锯（如空间推理 vs 物体存在、精度 vs 延迟、局部细节 vs 全局一致性）时，**先别急着加权折中调 λ**，同时握住 A 与 B 追问：
+- 这个矛盾究竟是物理下界，还是当前统一参数化/单一路线造成的假对立？
+- 能否构造一种新表示、条件路由或解耦结构，让 A 与 B 在各自需要的状态下同时成立？
 
-1. **Select two domains** you have at least passing familiarity with
-2. **List core primitives** in each domain (5-10 fundamental concepts per domain)
-3. **Create a cross-product matrix**: row = concepts from Domain A, column = concepts from Domain B
-4. **For each cell**, ask: "What would it mean to apply A's concept to B's problem?"
-5. **Filter**: Which combinations produce a non-trivial, testable research question?
-6. **Validate structural depth**: Is the connection mechanistic or merely metaphorical?
+## 6. 落成可比较改动（防空转）
 
-**Cross-Product Example**:
-
-| | Caching | Load Balancing | Fault Tolerance |
-|---|---------|---------------|-----------------|
-| **Natural Selection** | Evict least-fit entries | Adaptive allocation via fitness | Population-level redundancy |
-| **Immune Memory** | Learned threat signatures | Distributed detection | Self/non-self discrimination |
-| **Symbiosis** | Cooperative prefetching | Mutualistic resource sharing | Co-dependent resilience |
-
-**Quality Test**: A strong bisociation is not a surface metaphor ("the network is like a brain") but a structural mapping where the mechanism transfers ("attention mechanisms implement a form of selective gating analogous to cognitive attention filtering").
-
-**Self-Check**:
-- [ ] Is the connection structural (mechanisms map) or merely verbal (labels map)?
-- [ ] Does the combination generate testable predictions?
-- [ ] Would an expert in both fields find the connection non-obvious but sound?
-
----
-
-## Framework 2: Problem Reformulation (Representational Change)
-
-Gestalt psychologists identified that breakthroughs often come not from solving the problem as stated, but from **re-representing the problem itself**. Kaplan and Simon's work on insight shows that changing the problem space — the constraints, the abstraction level, the formalism — is often where creativity lives.
-
-**The Key Shift**: From "How do I solve this problem?" to "Am I even thinking about this problem correctly?"
-
-**Reformulation Strategies**:
-
-| Strategy | Example |
-|----------|---------|
-| **Change the objective** | "Make the algorithm faster" → "Eliminate the need for this computation" |
-| **Change the formalism** | Graph problem → linear algebra problem (spectral methods) |
-| **Change the granularity** | Per-token prediction → per-span prediction |
-| **Change the agent** | "How should the model learn?" → "How should the data teach?" (curriculum learning) |
-| **Change the timescale** | Real-time optimization → amortized inference |
-| **Invert the direction** | Forward simulation → inverse problem (learning from observations) |
-
-**Workflow**:
-
-1. State your current problem in one sentence
-2. Identify the **hidden assumptions** in that statement:
-   - What formalism are you using? (Could you use a different one?)
-   - What is the objective? (Is it the right objective?)
-   - What level of granularity? (Could you go coarser or finer?)
-   - Who is the agent? (Could you shift perspective?)
-3. For each assumption, **generate the alternative**: "What if [opposite assumption]?"
-4. For each alternative, ask: "Does this reformulation make the problem easier, harder, or different in a useful way?"
-5. A reformulation that makes a hard problem easy is often a publishable insight on its own
-
-**Classic CS Examples**:
-- **PageRank**: Reformulated "find important web pages" from content analysis to graph eigenvalue problem
-- **Dropout**: Reformulated "prevent overfitting" from regularization to approximate ensemble
-- **Attention**: Reformulated "handle long sequences" from remembering everything to selectively querying
-
----
-
-## Framework 3: Analogical Reasoning (Structure-Mapping)
-
-Dedre Gentner's **structure-mapping theory** and Kevin Dunbar's studies of real scientists show that analogy is the core engine of scientific creativity. The critical finding: surface-level analogies are common but weak; **structural or relational analogies** — where the deep causal/relational structure maps across domains — produce the most powerful insights.
-
-**Dunbar's Finding**: In the most successful labs, analogies from distant domains drove the most important discoveries. Nearby analogies refined ideas; distant analogies generated them.
-
-**Levels of Analogical Depth**:
-
-| Level | Description | Value | Example |
-|-------|-------------|-------|---------|
-| **Surface** | Things look similar | Low | "A neural network is like a brain" |
-| **Relational** | Relationships between entities match | Medium | "Attention allocation in models parallels resource allocation in economics" |
-| **Structural** | Deep causal mechanisms map | High | "Diffusion models reverse a thermodynamic process; the math of non-equilibrium stat-mech directly applies" |
-
-**Structure-Mapping Workflow**:
-
-1. **Describe your problem** using only relational/causal language (strip domain-specific nouns)
-   - Bad: "We need to improve transformer attention efficiency"
-   - Good: "We have a system that must selectively aggregate information from a large set, where relevance is context-dependent and the cost scales quadratically with set size"
-2. **Search for structural matches**: What other systems selectively aggregate from large sets?
-   - Database query optimization, visual attention in neuroscience, information retrieval, resource allocation
-3. **Pick the best-fitting match** (structural fidelity + available assets
-   + implementation cost), not necessarily the most distant — domain
-   distance is a diversity factor, not a selection criterion.
-4. **Map the solution mechanism**: How does the source domain solve this?
-5. **Transfer and adapt**: What changes when you bring that mechanism into your domain?
-6. **Generate predictions**: The analogy should tell you something you didn't already know
-
-**Validation Checklist**:
-- [ ] Does the mapping preserve causal/relational structure (not just labels)?
-- [ ] Can I identify at least one prediction the analogy makes in my domain?
-- [ ] Would an expert in the source domain confirm the mechanism is correctly understood?
-- [ ] Is the analogy non-obvious to my target audience?
-
----
-
-## Framework 4: Constraint Manipulation (Boden's Framework)
-
-Margaret Boden's framework distinguishes three forms of creativity based on how they interact with constraints:
-
-| Type | Operation | CS Example |
-|------|-----------|------------|
-| **Exploratory** | Search within the existing conceptual space | Hyperparameter tuning, architecture search within a fixed paradigm |
-| **Combinational** | Combine elements from different spaces | Multi-task learning, neuro-symbolic methods |
-| **Transformational** | Change the rules of the space itself | Dropping the assumption that training requires labels (self-supervised learning) |
-
-**Transformational creativity is the rarest and highest-impact.** It happens when you change what is even considered a valid solution.
-
-**Constraint Analysis Workflow**:
-
-1. **List the constraints** of your current approach (5-10 constraints):
-   - Computational: "Must fit in GPU memory"
-   - Methodological: "Requires labeled data"
-   - Architectural: "Uses fixed-length context"
-   - Evaluative: "Measured by accuracy on benchmark X"
-2. **Classify each constraint**:
-   - **Hard**: Physically or logically necessary (cannot violate)
-   - **Soft**: Convention or historical accident (can question)
-   - **Hidden**: Not stated but implicitly assumed (most fertile for innovation)
-3. **For each soft/hidden constraint**, ask:
-   - What if we relaxed it? (streaming algorithms from relaxing "fits in memory")
-   - What if we tightened it? (efficiency research from tightening compute budgets)
-   - What if we replaced it with a different constraint entirely?
-4. **The most productive move** is often exposing and dropping a hidden constraint
-
-**Classic Examples of Constraint Transformation**:
-- "Data must fit in memory" → dropped → streaming algorithms, external memory
-- "Training requires human labels" → dropped → self-supervised learning
-- "Models must be deterministic" → dropped → variational methods, diffusion
-- "Inference must happen in one pass" → dropped → iterative refinement, chain-of-thought
-
----
-
-## Framework 5: Negation and Inversion
-
-Take a core assumption in your field and negate it. This is formalized in De Bono's lateral thinking and the **TRIZ methodology** from engineering.
-
-**The Pattern**: "What if [widely held assumption] is wrong, unnecessary, or invertible?"
-
-**Systematic Negation Workflow**:
-
-1. **List 5-10 core assumptions** in your subfield (the things "everyone knows")
-2. **Negate each one** and ask: What system would you build?
-3. **Evaluate each negation**:
-   - Incoherent → discard
-   - Already explored → check if conditions have changed (see brainstorm skill, Framework 5)
-   - Unexplored and coherent → potential research direction
-
-**Negation Hall of Fame in CS**:
-
-| Assumption | Negation | Result |
-|-----------|----------|--------|
-| "We need strong consistency" | What if we don't? | Eventual consistency, CRDTs |
-| "We need exact answers" | What if approximate is fine? | Sketches, LSH, approximate nearest neighbors |
-| "Labels are necessary" | What if we learn without them? | Self-supervised learning, contrastive methods |
-| "More parameters = more compute" | What if we don't use all parameters? | Mixture of Experts, sparse models |
-| "Training and inference are separate" | What if the model keeps learning? | Online learning, test-time training |
-| "Errors must be prevented" | What if we embrace and correct them? | Speculative decoding, self-correction |
-
-**TRIZ-Inspired Principles for CS**:
-
-| TRIZ Principle | CS Application |
-|---------------|----------------|
-| **Inversion** | Reverse the process (generative vs. discriminative) |
-| **Segmentation** | Break monolithic into modular (microservices, mixture of experts) |
-| **Merging** | Combine separate steps (end-to-end learning) |
-| **Universality** | One component serves multiple functions (multi-task models) |
-| **Nesting** | Place one system inside another (meta-learning) |
-| **Dynamization** | Make static things adaptive (dynamic architectures, adaptive computation) |
-
----
-
-## Framework 6: Abstraction and Generalization Laddering
-
-Moving up and down the abstraction ladder is a fundamental creative act. Polya's heuristics formalize this: *"Can you solve a more general problem? A more specific one? An analogous one?"*
-
-**Three Moves**:
-
-| Move | Question | Outcome |
-|------|----------|---------|
-| **Generalize** | "Is my solution a special case of something broader?" | Framework papers, unifying theories |
-| **Specialize** | "What happens when I add extreme constraints?" | Niche applications, surprising edge cases |
-| **Analogize** | "Where else does this abstract pattern appear?" | Cross-domain transfer (see Framework 3) |
-
-**Generalization Workflow**:
-1. State your specific result
-2. Replace each specific element with a variable: "ResNet works for ImageNet" → "Architecture X works for distribution Y"
-3. Ask: Under what conditions does this hold? What is the general principle?
-4. If the general principle is novel → that is the contribution
-
-**Specialization Workflow**:
-1. Take a general method
-2. Add extreme constraints: tiny data, huge dimensionality, adversarial inputs, real-time requirements
-3. Ask: Does the method still work? If not, why not?
-4. The failure case often reveals the method's true assumptions
-
-**When to Generalize vs. Specialize**:
-- Generalize when you have results but no explanation
-- Specialize when you have theory but no grounding
-- Analogize when you are stuck in either direction
-
----
-
-## Framework 7: The Adjacent Possible (Kauffman / Johnson)
-
-Stuart Kauffman's concept, popularized by Steven Johnson: innovation happens at the boundary of what is currently reachable — the **adjacent possible**. New ideas become thinkable once their prerequisites exist. This explains why simultaneous independent discovery is so common — multiple people reach the same boundary.
-
-**Practical Implication**: Map what has recently become possible and explore the space those enablers open.
-
-**Adjacent Possible Mapping Workflow**:
-
-1. **List recent enablers** (last 1-3 years):
-   - New hardware capabilities (longer context, faster inference, new accelerators)
-   - New datasets or benchmarks
-   - New open-source tools or frameworks
-   - New theoretical results
-   - New regulatory or social conditions
-2. **For each enabler, ask**: "What was previously impossible or impractical that this now permits?"
-3. **Combine enablers**: The most powerful adjacent possibles arise from the intersection of multiple new enablers
-4. **Check for competition**: If many people can see the same adjacent possible, speed or a unique angle matters
-
-**Current Adjacent Possibles (2025-2026)**:
-
-| Enabler | Newly Possible |
-|---------|---------------|
-| 1M+ token context windows | Full-codebase reasoning, book-length analysis |
-| Inference cost drops (100x in 2 years) | Real-time agentic loops, always-on AI assistants |
-| Open-weight models at GPT-4 level | Reproducible research on frontier capabilities |
-| Multimodal models (vision + language + audio) | Unified perception-reasoning systems |
-| Synthetic data at scale | Training data for domains with no natural data |
-| Tool-using models | Research automation, self-improving systems |
-
-**Timing Signal**: If your idea requires technology that doesn't exist yet, it's beyond the adjacent possible — park it. If your idea could have been done 5 years ago, someone probably did — check the literature. The sweet spot is ideas that became feasible in the last 6-18 months.
-
----
-
-## Framework 8: Janusian and Dialectical Thinking
-
-Albert Rothenberg's studies of eminent creators found that **holding two contradictory ideas simultaneously** is a hallmark of creative thinking. Named after Janus, the two-faced Roman god, this mode of thinking doesn't resolve contradictions by choosing a side — it generates new frameworks that transcend the opposition.
-
-**In CS**: The most influential results often emerge from tensions previously thought irreconcilable.
-
-| Contradiction | Resolution | Impact |
-|--------------|------------|--------|
-| Consistency AND Availability (distributed systems) | CAP theorem: formalized the trade-off, then Raft/CRDTs found practical middle grounds | Foundation of distributed systems theory |
-| Security AND Usability | Zero-knowledge proofs: prove knowledge without revealing it | Enabled private computation |
-| Expressiveness AND Tractability | Probabilistic programming: express complex models, automate inference | New programming paradigm |
-| Memorization AND Generalization | Grokking: models memorize first, then generalize with more training | New understanding of learning dynamics |
-| Compression AND Quality | Neural codecs that compress beyond information-theoretic limits via learned priors | Redefined compression research |
-
-**Dialectical Thinking Workflow**:
-
-1. **Identify a binary** in your field: A vs. B (two approaches, goals, or paradigms treated as opposites)
-2. **Resist choosing a side**. Instead ask:
-   - "What would a system look like that achieves both A and B?"
-   - "Under what conditions is the A-B trade-off not fundamental?"
-   - "Is the opposition an artifact of how we formalized the problem?"
-3. **Seek synthesis**: The resolution often requires a new abstraction that reframes the relationship
-4. **Test the synthesis**: Can you demonstrate empirically that both goals are achievable?
-
-**Self-Check**:
-- [ ] Am I holding the contradiction genuinely (not prematurely resolving it)?
-- [ ] Is the synthesis a new idea, not just a compromise (splitting the difference)?
-- [ ] Does the resolution change how people think about the problem, not just the solution?
-
----
-
-## Combining Frameworks: A Creative Thinking Protocol
-
-These frameworks are most powerful in combination. Here is a systematic protocol for a deep creative thinking session:
-
-### Phase 1: Map the Space (15 min)
-1. **Constraint Manipulation** (F4): List all constraints of the current paradigm. Mark which are hard, soft, hidden.
-2. **Adjacent Possible** (F7): List recent enablers that change the feasibility landscape.
-
-### Phase 2: Generate Disruptions (30 min)
-3. **Negation** (F5): Negate 3 soft/hidden constraints. What systems emerge?
-4. **Bisociation** (F1): Pick a distant field and create a cross-product matrix with your domain.
-5. **Problem Reformulation** (F2): Restate your problem 3 different ways (change objective, formalism, agent).
-
-### Phase 3: Deepen Promising Leads (30 min)
-6. **Analogical Reasoning** (F3): For each promising idea, find a structural analogy and extract predictions.
-7. **Abstraction Laddering** (F6): Move each idea up (generalize) and down (specialize).
-8. **Janusian Thinking** (F8): Identify any tensions. Can you synthesize rather than choose?
-
-### Phase 4: Evaluate (15 min)
-Apply the two-sentence test (from the brainstorm skill):
-> "**[Domain] currently struggles with [problem] because [reason].** We [approach] by [mechanism], which works because [insight]."
-
-Any idea that survives all four phases and passes the two-sentence test is worth pursuing.
-
----
-
-## Common Creative Blocks and Unblocking Strategies
-
-| Block | Symptom | Framework to Apply |
-|-------|---------|-------------------|
-| **Fixation** | Cannot stop thinking about the problem one way | Problem Reformulation (F2) — force a different representation |
-| **Tunnel vision** | All ideas come from the same subfield | Bisociation (F1) or Analogical Reasoning (F3) — import from elsewhere |
-| **Self-censoring** | Dismissing ideas as "too weird" before exploring | Negation (F5) — weird is the point; evaluate after generating |
-| **Unproductive local search** | Repeated small changes no longer address the bottleneck or teach anything useful | Constraint Manipulation (F4) can open another route; continue incremental work when its expected value or observed progress warrants it |
-| **Analysis paralysis** | Too many options, cannot commit | Adjacent Possible (F7) — what is feasible right now? |
-| **False dichotomy** | Stuck choosing between two approaches | Janusian Thinking (F8) — seek synthesis, not selection |
-
----
-
-## Usage Instructions for Agents
-
-**First read the run mode** from the project's `.lemvo-mode` (the single
-project-wide source; see research-orchestrator). Mode governs *whether you
-stop to ask*, never *what you may decide*:
-
-- **guided**: walk the researcher through each framework interactively,
-  asking them to supply domain-specific content.
-- **unattended** (with clear goal/scope/authorization): do NOT wait
-  step-by-step. Apply the frameworks autonomously from existing materials,
-  mark provisional assumptions, and select the best-fitting structural match
-  (fidelity + assets + cost) within the authorized envelope. Batch any
-  blocking unknowns into one question only if they change authorization,
-  safety, or execution validity.
-
-When a researcher asks for help with creative thinking or novel ideation:
-
-1. **Assess the block**: What kind of thinking are they stuck in? (See Common Creative Blocks table)
-2. **Select frameworks** based on the block type (2-3 for open exploration; 1 for a localized bottleneck)
-3. **Apply the frameworks** — guided: interactively, researcher supplies content; unattended: autonomously from existing materials, marking provisional assumptions
-4. **Push for structural depth**: If an analogy or combination is surface-level, probe deeper
-5. **Maintain a running list** of all generated ideas, even unusual ones
-6. **Apply the two-sentence test** to candidates that survive exploration
-7. **Hand off** — guided: to the researcher / brainstorm skill for evaluation; unattended: to the candidate card (`../shared-references/grounded-ideation.md`) and next minimal probe
-
-Mechanism-grounded candidate handoff (structure-mapping → candidate card with falsifiable prediction): `../shared-references/grounded-ideation.md`.
-
-Use these lenses to produce an implementable change, not another review checklist. When
-building on an existing method, preserve its full mechanism, actual code base and scoped
-results; turn a specific weakness into a concrete revision. Related candidates should differ
-in an operation or learning/information path, not just wording. Simple improvements remain
-valid, and no fixed effect size, novelty score or new information source is required to try.
-
-**Key Principles**:
-- Generative mode first, evaluative mode second — do not filter prematurely
-- Fit to the current bottleneck outranks domain distance — a nearby mechanism that genuinely solves the problem beats a distant analogy that needs heavy adaptation
-- The researcher's domain expertise is essential — the agent provides the cognitive scaffolding, not the domain knowledge
-- Encourage the researcher to sit with contradictions rather than resolve them quickly
+- 按卡点选完 1 个操作后，立刻对照 [paper-to-method.md](../shared-references/paper-to-method.md) 写出：**保留什么父实现 → 具体改哪一步运算/信息流/梯度 → 代入高低值检查方向有没有写反 → 与保留父版本的首个直接比较**。
+- 改坏不抹掉有效父版本；简单改动若抓住真结构同样有价值，不强求复杂化或预先承诺固定涨分；没有可信下一改时诚实暂存。
+- 遵守 `.lemvo-mode`：`guided` 下与用户共同挑选破局方向；`unattended`（授权范围内）自主选定结构契合度最高的方案并直接落地验证。

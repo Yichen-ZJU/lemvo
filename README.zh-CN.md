@@ -7,7 +7,7 @@
 
 **Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 你可以交给它一个问题、一篇论文，或一组没跑完的实验。内循环负责写代码、跑对照，外循环根据实测结果重新判断哪种解释站得住、下一步该改什么。
 
-[从零开始](docs/USAGE.zh-CN.md#first-project) · [拿到结果后怎么继续](docs/USAGE.zh-CN.md#result-to-method) · [根据评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [3.8.3 更新记录](CHANGELOG.md)
+[从零开始](docs/USAGE.zh-CN.md#first-project) · [拿到结果后怎么继续](docs/USAGE.zh-CN.md#result-to-method) · [根据评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [3.8.4 更新记录](CHANGELOG.md)
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>

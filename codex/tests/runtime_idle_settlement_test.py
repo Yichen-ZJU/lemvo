@@ -153,6 +153,63 @@ class IdleSettlementAndArchTests(unittest.TestCase):
                 time.sleep(0.35)
                 self.assertEqual(len(self.calls(proj)), 2)
 
+    def test_pending_job_honors_only_new_explicit_wait_edges(self):
+        ri = _load('runtime-idle.py')
+        self.write_state()
+        job = dict(name='B', run_id='B', done_file='b.json', timeout_min=30)
+        events.atomic(self.p / '.lemvo-jobs.json', [job])
+        wait = self.p / '.lemvo-wait.json'
+        events.atomic(wait, {'deadline_epoch': 1})
+
+        def poll():
+            return subprocess.check_output(
+                [sys.executable, str(TEMPLATES / 'runtime-idle.py'), 'reconcile-wait'],
+                cwd=str(self.p), env=self.env, universal_newlines=True).strip()
+
+        self.assertEqual(poll(), 'PENDING B')  # unarmed
+        events.atomic(self.p / ri.STATE_FILE, {'turn_id': 't1', 'armed': True})
+        edge = poll()
+        self.assertTrue(edge.startswith('WAIT_EDGE wait-deadline '), edge)
+        self.assertEqual(poll(), edge)  # not yet successfully settled
+        td = self.p / 'turns/t2'
+        events.atomic(td / 'work-result.json', {'status': 'waiting'})
+        subprocess.check_call([sys.executable, str(TEMPLATES / 'runtime-idle.py'),
+                               'capture-worker', str(td)], cwd=str(self.p),
+                              env=dict(self.env, LEMVO_IDLE_DELIVERED_CONDITION=edge.split(' ', 2)[2]))
+        ri.settle(self.p, td)
+        self.assertEqual(poll(), 'PENDING B')
+        (self.p / 'findings.md').write_text('ordinary background edits')
+        self.assertEqual(poll(), 'PENDING B')
+        events.atomic(wait, {'conditions': [{'kind': 'heartbeat', 'path': 'dead', 'max_age_sec': 60}]})
+        self.assertTrue(poll().startswith('WAIT_EDGE wait-source-stale '))
+        # An in-progress coalesced batch keeps its join window.
+        job.update(delivery_batch_id='wave', delivery_batch_size=2)
+        events.atomic(self.p / '.lemvo-jobs.json', [job])
+        pending = self.p / '.lemvo-receipts/a.json'
+        events.atomic(pending, dict(status='succeeded', run_id='A', trigger='job-terminal',
+                                    consumed=False, ended_epoch=time.time(),
+                                    delivery_batch_id='wave', delivery_batch_size=2))
+        self.assertEqual(poll(), 'PENDING batch,B')
+        self.assertFalse(events.load(pending)['consumed'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux process identity and Bash')
+    def test_deadline_delivered_once_while_sibling_alive(self):
+        ri = _load('runtime-idle.py')
+        self.write_state()
+        proc = subprocess.Popen(['sleep', '90'])
+        self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+        events.atomic(self.p / '.lemvo-jobs.json', [dict(
+            name='B', run_id='B', pid=proc.pid, pid_start=events.identity(proc.pid)['start'],
+            done_file='b.json', started_epoch=time.time())])
+        events.atomic(self.p / '.lemvo-wait.json', {'deadline_epoch': 1})
+        events.atomic(self.p / ri.STATE_FILE, {'turn_id': 't1', 'armed': True})
+        self.start_controller(self.p)
+        self.assertTrue(self.until(lambda: (events.load(self.p / ri.STATE_FILE, {}).get(
+            'declared_wait_condition') or {}).get('reason') == 'wait-deadline', timeout=25))
+        self.assertTrue(self.until(lambda: (self.p / '.lemvo-status').read_text().startswith('WAITING_JOB|B')))
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIsNone(proc.poll())
+
     def test_job_events_done_path_harvested_resume_pid_and_atomic_stamp(self):
         done_file = self.p / 'sub/SELECTIVE_DONE.json'
         done_file.parent.mkdir(parents=True)

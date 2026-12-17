@@ -2,7 +2,7 @@
 
 [English](USAGE.md) · **简体中文** · [英文主页](../README.md) · [中文主页](../README.zh-CN.md)
 
-本指南适用于 **Lemvo 3.8.3** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
+本指南适用于 **Lemvo 3.8.4** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
 
 安装技能后，可以直接在终端助手里对话。需要在离开电脑后继续推进，再按[常驻控制器](#controller)一节启动后台工作。
 

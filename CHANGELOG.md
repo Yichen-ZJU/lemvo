@@ -1,3 +1,15 @@
+# 3.8.4 - 2026-12-17
+
+- Share one review record across Lens Discovery, direction supervision and fresh reflection. Deliver new measurements without resetting the session for every flat seed.
+- Honor an armed deadline or stale producer even while another job is running. Preserve receipt batching and human controls.
+- Read the same endpoint before receipt compaction and during offline seed aggregation. Respect explicit producer failures even when the wrapper exits successfully.
+- Split Lemvo Lens into `Discovery` (opening and clean-slate re-opening via `next_task.kind="discovery"`) and lightweight `Evolution`, grounded directly in `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md`. Keep `brainstorming-research-ideas` and `creative-thinking-for-research` slim, non-overlapping interactive entrypoints decoupled from the automated loop.
+- Add one-shot de-anchored `fresh` reflection keyed on branch-scoped scientific decision evidence (scrubbing prior `next_task`, blueprint, and carryover inertia from inline prompts while retaining all verified facts and disk artifacts), plus compact `BRANCH LINEAGE` memory.
+- Fix large `result_file` (`>256 KiB`) false failures in `job-events.py` by separating exit status, strict JSON integrity validation (up to 16 MiB bounded summary compaction), and oversized-unparsed handling without accepting corrupt or half-written files.
+- Fix `research-strategy.py` direction pointer consistency so parking an active direction or activating a successor no longer leaves `active_direction_id` stuck on a parked route.
+- Decouple Lens mechanism cards from Peers title hits in `work-unit.py` and `lemvo-lens.py`, preserve `Why hard`, `Prior attempts`, and saved Peer abstracts, allow empty output on zero-relevance matches, and deduplicate leads by actually displayed items.
+- Add zero-LLM deterministic `--paired-stats` (McNemar + bootstrap CI95) and `--seed-summary` / `--seed-family` to `research-brief.py`, plus `job-events.py run-seeds` for frozen-code multi-seed runs.
+
 # 3.8.3 - 2026-12-17
 
 - Bring reframing, assumption reversal and cross-domain transfer into Lens at project opening and when new evidence reaches the research loop. The current researcher can act in the same turn. The two ideation skills remain available for deeper work.
