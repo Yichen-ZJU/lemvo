@@ -1,8 +1,9 @@
 window.LEMVO_EN = {
+  "loopSteps": ["Build → Test","Interpret → Decide"],
   "researchMap": [
     "Research map",
-    "Who decides what comes next?",
-    "Select a role to see how it contributes.",
+    "How do the loops work together?",
+    "The inner loop tests changes. The outer loop uses the evidence to choose what to pursue. Select a role to explore.",
     "Next role",
     [
       "Research direction",

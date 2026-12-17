@@ -686,10 +686,17 @@ html:lang(zh-CN) .fork h2{font-size:clamp(35px,3.35vw,52px)}
 .map-head p{font-size:14px;color:var(--muted)}
 .map-plot{grid-area:1/1/3/2;align-self:center;position:relative;aspect-ratio:1.48;background:radial-gradient(#12665a24 .9px,transparent 1px) center/15px 15px}
 .map-plot svg{width:100%;height:100%;position:absolute;fill:none;stroke:#92ada4;stroke-width:1.4}
-.map-rings{opacity:.65;stroke-width:1;stroke-dasharray:3 5}
-.map-plot .lit{stroke:var(--red);stroke-width:2;stroke-dasharray:6 5}
-@media(prefers-reduced-motion:no-preference){.map-plot .lit{animation:researchFlow 2s linear infinite}}
-@keyframes researchFlow{to{stroke-dashoffset:-44}}
+.map-guides{stroke-dasharray:3 5}
+.map-track path{stroke:var(--red);stroke-width:3;stroke-dasharray:10 5}
+.map-track path+path{stroke:var(--green)}
+.map-plot:is([data-selected="1"],[data-selected="3"]) .map-track path:first-child,.map-plot:is([data-selected="2"],[data-selected="5"]) .map-track path:last-child{opacity:.35}
+.map-loop{position:absolute;text-align:center;top:50%;transform:translate(-50%,-50%);width:27%;line-height:1.25;font-size:clamp(14px,1.3vw,20px)}
+.map-loop span{display:block;font-size:.78em;margin-top:6px;color:var(--body)}
+.loop-0{left:20%;color:var(--red)}
+.loop-1{left:80%;color:var(--green)}
+@media(max-width:540px){.map-loop{font-size:clamp(11px,3.1vw,14px)}}
+@media(prefers-reduced-motion:no-preference){.map-track path{animation:researchFlow 2s linear infinite}}
+@keyframes researchFlow{to{stroke-dashoffset:-60}}
 .map-plot button{position:absolute;transform:translate(-50%,-50%);border:1px solid #88a49a;background:var(--paper);border-radius:8px;min-width:27%;padding:11px 8px;line-height:1.3;color:var(--ink)}
 .map-plot button b{font-size:clamp(14px,1.27vw,20px);letter-spacing:-.025em}
 .map-plot button span{display:block;font-size:13px;margin-top:4px;color:var(--green)}

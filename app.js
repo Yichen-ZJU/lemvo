@@ -122,14 +122,18 @@ function fan(){
 const [mapLabel,mapTitle,mapHint,nextRole,...roles]=t.researchMap;
 const roleNames=['Orchestrator','Lens Discovery','Lens Evolution','Peers','Supervisor','Controller'];
 function researchMap(){
- const points=[[50,50],[24,15],[76,15],[16,65],[84,65],[50,87]];
+ const points=[[50,50],[80,10],[20,10],[83,90],[50,90],[17,90]];
  return `<div class="research-map" id="architecture">
  <div class="map-head"><div class="micro">${mapLabel}</div><h3>${mapTitle}</h3><p>${mapHint}</p></div>
  <div class="map-plot" role="group" aria-label="${mapLabel}">
  <svg viewBox="0 0 600 400" preserveAspectRatio="none" aria-hidden="true">
- <g class="map-rings"><ellipse cx="300" cy="200" rx="220" ry="148"/><ellipse cx="300" cy="200" rx="207" ry="136"/><path d="M300 8v384M8 200h584"/></g>
- ${points.slice(1).map(([x,y],i)=>`<path data-link="${i+1}" d="M300 200 Q${x*6} 200 ${x*6} ${y*4}"/>`).join('')}
+ <path class="map-guides" d="M120 40V300L102 360M480 40V300L498 360M300 200V360"/>
+ <g class="map-track"><path d="M300 200C210 200 220 100 120 100A100 100 0 0 0 120 300C220 300 210 200 300 200"/>
+ <path d="M300 200C390 200 380 100 480 100A100 100 0 0 1 480 300C380 300 390 200 300 200"/></g>
+ <path fill="var(--red)" stroke="none" d="M11 193L20 210L29 193Z"/>
+ <path fill="var(--green)" stroke="none" d="M571 193L580 210L589 193Z"/>
  </svg>
+ ${t.loopSteps.map((s,i)=>`<div class="map-loop loop-${i}"><b>${t.figure[i]}</b><span>${s}</span></div>`).join('')}
  ${points.map(([x,y],i)=>`<button style="left:${x}%;top:${y}%" data-role-index="${i}" aria-controls="map-note"><b>${roleNames[i]}</b><span>${roles[i][0]}</span></button>`).join('')}
  </div>
  <div class="map-detail"><div id="map-note" aria-live="polite" aria-atomic="true"></div>
@@ -325,7 +329,7 @@ function updateLinks(){
 }
 function selectRole(index){
  all('[data-role-index]').forEach((el,i)=>el.setAttribute('aria-pressed',String(index===i)));
- all('.map-plot [data-link]').forEach(el=>el.classList.toggle('lit',!index||Number(el.dataset.link)===index));
+ q('.map-plot').dataset.selected=index;
  q('#map-note').innerHTML=`<div class="micro">0${index+1} / 06　 ${roleNames[index]}</div><h4>${roles[index][1]}</h4><p>${roles[index][2]}</p>`;
  q('#next-role').onclick=()=>selectRole((index+1)%roles.length);
 }
