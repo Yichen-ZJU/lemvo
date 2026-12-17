@@ -3,7 +3,7 @@
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-zh-still.svg"><img src="assets/lemvo-zh.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">研究案例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">构思方法</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="docs/USAGE.zh-CN.md">使用教程</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a></p>
+<p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">研究案例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">构思方法</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="docs/USAGE.zh-CN.md">使用教程</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a> &nbsp;·&nbsp; <a href="#wechat">微信用户群</a></p>
 
 **Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 你可以交给它一个问题、一篇论文，或一组没跑完的实验。内循环负责写代码、跑对照，外循环根据实测结果重新判断哪种解释站得住、下一步该改什么。
 
@@ -209,6 +209,16 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 [论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。可以[用实验记录生成表格、导入评审意见](docs/USAGE.zh-CN.md#paper-feedback)，区分已回复的问题和还需要补实验的主张。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
 
 [交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills) · [指令手册](docs/USAGE.zh-CN.md) · [Claude 安装说明](claude/README.zh-CN.md) · [Codex 安装说明](codex/README.zh-CN.md)
+
+<a id="wechat"></a>
+
+## Lemvo 微信用户群
+
+欢迎加入 Lemvo 用户群，交流科研思路、分享使用经验，或反馈使用中遇到的问题。
+
+用微信扫码入群，手机端可点开原图后长按识别。此二维码在 **2026 年 12 月 24 日前**有效。
+
+<p align="center"><a href="assets/lemvo-wechat-group.png"><img src="assets/lemvo-wechat-group.png" width="320" alt="Lemvo 微信用户群入群二维码，2026 年 12 月 24 日前有效"></a></p>
 
 <a id="license"></a>
 
