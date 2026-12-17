@@ -50,7 +50,7 @@ function seal(k){
 }
 const engineSwitch=(name)=>`<div class="switch" role="group" aria-label="${t.change}">${['claude','codex'].map((v,i)=>`<button id="${name}-${v}" data-engine="${v}" aria-pressed="${!i}">${i?'Codex CLI':'Claude Code'}</button>`).join('')}</div>`;
 const codeblock=id=>`<div class="codeblock"><div class="codebar"><span>${ico('terminal',16)} Bash</span><button data-copy="${id}">${ico('copy',15)} ${t.copy}</button></div><pre><code id="${id}"></code></pre></div>`;
-const license=[['autoresearch','karpathy/autoresearch'],['Feynman','Companion-Inc/feynman'],['AI Research Skills','Orchestra-Research/AI-Research-SKILLs'],['InsightPro','Einsia/InsightPro'],['P-Accept','mikutyan4/P-Accept']];
+const credits=[['Academic Research Skills','Imbad0202/academic-research-skills'],['autoresearch','karpathy/autoresearch'],['Feynman','Companion-Inc/feynman'],['AI Research Skills','Orchestra-Research/AI-Research-SKILLs'],['InsightPro','Einsia/InsightPro'],['P-Accept','mikutyan4/P-Accept']];
 // Small engraved diagrams use the same line and color language as the cover.
 function orb(n){
  const strokes=Array.from({length:17},(_,i)=>n?
@@ -133,7 +133,7 @@ ${brand}
 <main id="main">
 <section class="hero wrap">
  <div class="intro">
-   <div class="eyebrow"><a href="${base}CHANGELOG.md" target="_blank" rel="noopener"><i></i>v3.7.0</a><b></b>${t.eyebrow}</div>
+   <div class="eyebrow"><a href="${base}CHANGELOG.md" target="_blank" rel="noopener"><i></i>v3.8.3</a><b></b>${t.eyebrow}</div>
    <h1>${t.line1}<br><em>${t.line2}</em></h1>
    <p>${t.sub}</p>
    <div class="ctas"><a class="btn primary" href="#start">${t.start} ${ico('arrow',20)}</a><a class="btn ghost" href="#walkthrough" id="replay">${ico('play',16)} ${t.watch}</a></div>
@@ -259,6 +259,7 @@ ${brand}
 </section>
 <section class="setup" id="start"><div class="wrap section split"><div id="engines">${kicker('07',t.setup)}
  <h2>${t.setupTitle}</h2><p class="body">${t.setupText}</p><div class="links">${ext(manual+'#quickstart',t.guide)}${ext(base+'docs/USAGE'+(lang==='zh'?'.zh-CN':'')+'.md',t.shell)}</div>
+ ${t.tutorials ? `<nav class="tutorials" aria-label="${t.shell}">${t.tutorials.map(([name,id])=>ext(base+'docs/USAGE.zh-CN.md#'+id,name)).join('')}</nav>` : ''}
  </div><div class="install">
  ${engineSwitch('install')}${codeblock('install-code')}
  <p>${t.say}</p><blockquote>${t.prompt}</blockquote>
@@ -275,7 +276,8 @@ ${brand}
 </details>
 </main>
 <footer id="footer"><div class="wrap"><div class="end">${brand}<a class="top" href="#main">${t.top} ${ico('up',15)}</a></div>
- <div class="credit" id="evidence"><div id="acknowledgements"><small>${t.sourcelabel}</small> ${license.map(x=>ext('https://github.com/'+x[1],x[0],'source')).join(' ')}</div>
+ <div class="credit" id="evidence"><div id="acknowledgements"><small>${t.sourcelabel}</small><div class="credit-list">${credits.map(x=>ext('https://github.com/'+x[1],x[0],'source')).join(' ')}</div>
+  ${t.licenseNote ? `<div class="license-note">${t.licenseNote} Cheng-I Wu 的 ${ext(base+'codex/skills/academic-research-suite/ars/LICENSE','Academic Research Skills')} 采用 CC BY-NC 4.0，限非商业使用。 ${ext(manual+'#license',t.licenseLink)}</div>` : ''}</div>
  ${ext('https://github.com/Yichen-ZJU','Yichen-ZJU')}</div></div></footer>`;
 
 // Accessible navigation. Language links keep the current section.

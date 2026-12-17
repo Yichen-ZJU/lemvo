@@ -1,4 +1,4 @@
-LEMVO 3.7  /  PROJECT SITE
+LEMVO 3.8.3  /  PROJECT SITE
 https://yichen-zju.github.io/lemvo/
 https://github.com/Yichen-ZJU/lemvo
 

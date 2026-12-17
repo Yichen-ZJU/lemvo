@@ -630,3 +630,10 @@ html:lang(zh-CN) .fork h2{font-size:clamp(35px,3.35vw,52px)}
  .sheet-label{font-size:10px}
  .feature .events p{font-size:13px}
 }
+
+.tutorials{margin-top:28px;display:grid;justify-items:start;gap:13px}
+#acknowledgements{display:grid;gap:14px;min-width:0}
+.credit-list{display:flex;align-items:center;flex-wrap:wrap;gap:10px 20px}
+.license-note{line-height:1.9}
+.license-note .text-link{font-size:inherit}
+:lang(zh-CN) .credit small{font:inherit;letter-spacing:.03em}
