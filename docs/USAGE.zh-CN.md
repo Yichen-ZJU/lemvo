@@ -1,8 +1,10 @@
-# Lemvo 详细使用指南：核心指令与 Skill 手册
+# Lemvo 中文使用指南
 
 [English](USAGE.md) · **简体中文** · [英文主页](../README.md) · [中文主页](../README.zh-CN.md)
 
-本手册介绍 **Lemvo 3.6** 在 Claude Code 和 Codex CLI 中的使用方式，包括课题启动、Lemvo Lens 与 Lemvo Peers 检索、实验决策及跨轮运行。两个 CLI 各有 114 个技能。
+本指南适用于 **Lemvo 3.8.3** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
+
+安装技能后，可以直接在终端助手里对话。需要在离开电脑后继续推进，再按[常驻控制器](#controller)一节启动后台工作。
 
 ---
 
@@ -10,13 +12,14 @@
 
 1. [安装与环境配置](#1-安装与环境配置)
 2. [自然语言入口与双运行模式](#2-自然语言入口与双运行模式)
-3. [常驻后台控制器（`lemvo-run.sh`）](#3-常驻后台控制器lemvo-runsh)
+3. [常驻后台控制器（`lemvo-run.sh`）](#controller)
 4. [研究决策与实验记录](#research-decisions)
 5. [Lemvo Lens、Lemvo Peers 与全文检索](#research-tools)
 6. [单机研究监控台（`lemvo-console`）](#6-单机研究监控台lemvo-console)
-7. [Windows 决策端 + SSH 服务器调度（`lemvo.ps1`）](#7-windows-决策端--ssh-服务器调度lemvops1)
+7. [Windows 决策端 + SSH 服务器调度（`lemvo.ps1`）](#windows-ssh)
 8. [核心 Skill 分类手册（114 个共享技能）](#8-核心-skill-分类手册114-个共享技能)
 9. [标准科研项目目录结构](#9-标准科研项目目录结构)
+10. [论文表格、投稿准备与评审反馈](#paper-feedback)
 
 ---
 
@@ -50,7 +53,7 @@ bash setup.sh --help
 
 - 原有同名配置会自动原子备份至 `~/.codex-research-backups/<时间戳>-<PID>/`。
 
-### 配置 ArXiv 全文检索（ArXiv MCP）
+### 可选的 arXiv 全文检索（arXiv MCP）
 
 ```bash
 # 1. 安装 uv 与 arxiv-mcp-server
@@ -68,7 +71,33 @@ bash scripts/register-arxiv-mcp.sh
 
 ## 2. 自然语言入口与双运行模式
 
-在项目目录下打开 `claude` 或 `codex`，直接说出研究目标和手头已有的代码、论文或数据。以下路线供参考。
+<a id="first-project"></a>
+
+### 第一次使用，先拿到一份能执行的方案
+
+安装完成后，离开 Lemvo 仓库。已有项目直接进入项目根目录。第一次试用可以新建目录，在里面启动刚安装的那一端。
+
+```bash
+mkdir -p ~/research/first-study
+cd ~/research/first-study
+codex   # 使用 Claude Code 时，把这一行换成 claude
+```
+
+**第一句话可以这样说。**
+
+> 我想研究多模态模型经过后训练，是否更善于利用图像。用半自动模式。请用公开关键词查近期工作，对比几种可实现的方法，说明各自改哪里、怎么用对照区分。先给方案，不下载模型、不启动训练。
+
+看回复时，先找三个信息。最接近的工作解决了什么？建议改动发生在代码的哪个环节？哪一种结果会让你改变判断？如果只有论文清单，可以再追问一步。
+
+> 选出最能区分两种解释的实验。指出需要的数据、基线、运行入口和预期成本。缺少代码或数据时告诉我需要提供什么。
+
+**准备好再启动。** 把项目路径、能用的设备和预算换成自己的实际条件。下面这句会授权执行，请按需调整。
+
+> 使用当前项目已有的训练脚本和数据，只使用我指定的 GPU 0，最多运行两小时。先跑匹配基线和一个候选，用同一批开发集问题评测。记录改动与运行编号，完成后一起向我汇报。
+
+只有 CPU 也可以试用[仓库中的小型演示](../demonstration/README.zh-CN.md)。也可以直接看[多模态后训练](https://yichen-zju.github.io/lemvo/?lang=zh#post-training)和 [Visual OPD](https://yichen-zju.github.io/lemvo/?lang=zh#visual-opd) 的交互示意，网页不会启动训练。
+
+### 其他常见起点
 
 | 场景 | 示例指令 | 可选工具 |
 |---|---|---|
@@ -85,6 +114,8 @@ bash scripts/register-arxiv-mcp.sh
 - 模式切换在安全交接点生效。两种模式共享项目状态、实验结果和累计资源记录。
 
 ---
+
+<a id="controller"></a>
 
 ## 3. 常驻后台控制器（`lemvo-run.sh`）
 
@@ -112,6 +143,17 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 | 恢复自动推进 | `bash "$RUN" switch "$PWD" unattended` |
 | 提交指导文件，在下一次可交接时送达 | `bash "$RUN" steer "$PWD" guidance.md` |
 
+### 怎样分辨等训练、等额度和等待用户
+
+先用 `status` 看状态和原因，再对照训练日志里的步数与结果文件。控制器在运行，只说明程序还活着。
+
+| 看到的情况 | 先看什么 | 怎样继续 |
+|---|---|---|
+| 已登记作业还在跑 | 步数或已评测样本数是否增加 | 让控制器等待。相关对照可以按同批登记，完成后一起比较。 |
+| 显示 `service-quota` 或反复出现限额错误 | 服务商的额度窗口、认证状态和最近一次调用 | 已启动的作业可以继续。同机识别到共享额度时，控制器会协调恢复尝试，避免各项目同时重试。 |
+| 作业结束，缺少结果 | 对照运行编号、退出记录与预期产物 | 先区分训练失败和汇总失败。若原始预测完整，可以只重建汇总。 |
+| 等待授权或处于 `guided` | 最近的提问和当前模式 | 用 `steer` 补充指导，或确认后用 `advance` 放行一轮。 |
+
 ### 常用环境变量与控制旗标
 
 控制器读取 `.lemvo-mode` 与 `.lemvo-engine`，将当前状态写入 `.lemvo-status`，通过 `.lemvo-jobs.json` 跟踪已登记作业。`LEMVO_POLL_SEC` 默认值为 15 秒。人工指导与作业回执分别排队。切换模式保留在跑训练，配额、认证或授权问题可能需要用户介入。
@@ -124,6 +166,22 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 ## 4. 研究决策与实验记录
 
 **内循环**修改实现，在可比较的条件下与基线对照。**外循环**在结果回来后重新审视原问题。比较时兼顾开销与次要指标，区分工程故障与假设不符。负结论限定在已测条件。即使最高分持平，能区分两种解释的对照或同等效果下更简单的方法，也可能改变下一步决策。
+
+<a id="result-to-method"></a>
+
+### 新结果回来，怎样让它继续构思？
+
+Orchestrator 负责把目标、可比结果和原始记录交到下一轮。Lens 在开题和收到新证据时都能参与构思，优先利用已有机制卡和同行线索。研究者可以换一种提问方式、检验原先默认的前提，或从其他领域借用机制。同一轮就能把想法落实到方法和实验，通常无需另外召集评审。
+
+以 Visual OPD 为例，假设学生的得分提高，答完率也提高了。可以这样接着问。
+
+> 固定生成预算，分别比较整体准确率、答完率和双方都答完时的准确率。假设教师主要教会了学生早点结束，下一版蒸馏目标应该改哪里？请把教师的停止信号与内容信号分开，提出能区分两者的实验。
+
+如果连续几轮都在微调同一个参数，可以直接要求重新构思。
+
+> 保留有效基线、原始预测和已知的失败条件。先放下之前的调参计划，从最难解释的观测出发，找一种不同机制，写清可以复用的代码、需要改的部分和最有区分力的对照。
+
+回到 `findings.md` 看这次观测改变了什么判断，再去 `logs/experiments.jsonl` 查对应实验。项目中的实现错误和缺失结果要和有效的负结果分开。一个配置失败，仅能约束它实际测过的条件。
 
 ### CLI 子命令
 
@@ -144,7 +202,7 @@ python3 "$STRAT" check-dup --root . --family blur --config-json '{"sigma":0.8,"s
 
 ### 怎样理解策略建议
 
-Lemvo 3.6 的 `macro_review_mode` 和 `idea_checkpoint_mode` 默认为 `advisory`（建议）。独立 PI 仲裁与构思锦标赛默认关闭。旧项目可以保留 `.lemvo-strategy-policy.json` 中显式指定的策略。
+当前公开版的 `macro_review_mode` 和 `idea_checkpoint_mode` 默认为 `advisory`（建议）。独立 PI 仲裁与构思锦标赛默认关闭。旧项目可以保留 `.lemvo-strategy-policy.json` 中显式指定的策略。
 
 干预层级（`T0`–`T3`）、重复诊断次数、代理实验规模与指标平台期用于发现可能的停滞。实验规模根据研究问题选择。得到新证据后，可以改换机制、补强对照、继续有价值的诊断或进入写作。用户明确指定的复现和确认协议仍然有效。详见[研究决策](../codex/skills/research-orchestrator/references/macro-strategy.md)与[任务交接](../codex/skills/research-orchestrator/references/work-units.md)。
 
@@ -159,8 +217,10 @@ Lemvo 3.6 的 `macro_review_mode` 和 `idea_checkpoint_mode` 默认为 `advisory
 
 ```bash
 python3 "$T/lemvo-lens.py" scout "visual contrastive decoding object hallucination" \
-  --peers 5 --root . --save literature/scout-initial.md
+  --peers 5 --root . --brief --save literature/scout-initial.md
 ```
+
+`--brief` 会缩短终端输出，`--save` 仍会保留完整报告。想核对论文依据时，打开 `literature/scout-initial.md`，再回到原文核查。已有资料足够时可以直接复用，不必每轮重新联网。
 
 **Lemvo Peers** 可以在本地检索已录用的同行论文。需要另行准备可选的 [P-Accept 目录](https://github.com/mikutyan4/P-Accept/tree/main/data/presets)。把 `manifest.json` 和压缩数据包放到 `~/.lemvo/peer-catalog/`，或将 `LEMVO_PEER_CATALOG_DIR` 指向它们所在的目录。以下命令可离线运行。`--year` 选择不晚于指定年份且目录中有记录的最近一年。
 
@@ -183,7 +243,7 @@ python3 "$T/paper-search.py" similar 2311.16922 --limit 5
 
 ## 6. 单机研究监控台（`lemvo-console`）
 
-零模型调用的本地网页仪表盘（Python 3.9+ 标准库，无第三方依赖），集中监控当前服务器上的多个 Claude/Codex 对话、作业进度和显卡状态：
+单机监控台使用 Python 3.9+ 标准库，可以查看同一台服务器上的多个 Claude/Codex 对话、作业进度和显卡状态。查看仪表盘无需调用模型。在仓库根目录运行下列命令。
 
 ```bash
 python3 console/install.py
@@ -206,9 +266,11 @@ Windows 电脑可通过仓库自带的 `./console/Open-LemvoConsole.ps1 -SshHost
 
 ---
 
+<a id="windows-ssh"></a>
+
 ## 7. Windows 决策端 + SSH 服务器调度（`lemvo.ps1`）
 
-以 Windows 本机 Codex 作为科研决策大脑，同时让所有实验和账本留在远程 Linux GPU 服务器（详见 [desktop/README.md](../desktop/README.md)）：
+在 Windows 上通过独立的 Codex CLI 会话协调项目，实验和记录保留在远程 Linux 服务器。请先在仓库根目录按 [Windows 调度说明](../desktop/README.md) 配置 SSH。
 
 ```powershell
 python desktop/install.py
@@ -297,3 +359,42 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 ├── outputs/                      # 研究简报、初稿、.plans/ 与 .provenance.md
 └── paper/                        # 论文源码与投稿附件
 ```
+
+---
+
+<a id="paper-feedback"></a>
+
+## 10. 论文表格、投稿准备与评审反馈
+
+**已有运行记录时**，可以先在项目里提出这样的请求。
+
+> 从实验记录整理主表，标明每个数字对应的运行编号、数据划分和比较条件。把暂时缺少证据的主张单独列出。核对目标会议当年的征稿说明和官方模板，先在本地准备初稿。
+
+需要自己操作时，在项目根目录运行下面的命令。第一条查询会议信息，可能联网。日期、投稿要求和模板版本请以当年会议官网为准。表格命令从 `logs/experiments.jsonl` 读取记录，输出 JSON，其中包含 Markdown 和 LaTeX 表格文本。
+
+```bash
+ENGINE=codex  # 使用 Claude Code 时换成 claude
+P="$HOME/.$ENGINE/skills/research-orchestrator/templates/paper-pipeline.py"
+python3 "$P" --root . venues --domain ml
+python3 "$P" --root . build-tables --format both
+```
+
+**收到评审意见后**，可以导入结构化 Markdown 或支持的 JSON 评审文件。下例使用项目内已有的 `paper/review.md` 和 `paper/main.tex`。使用 Markdown 表格时，请保留下面的英文列名，问题和建议可以用中文填写。
+
+```markdown
+| # | Finding | Severity | Suggested fix |
+|---|---|---|---|
+| 1 | 缺少相同训练预算下的基线 | MAJOR | 固定样本数与训练步数后补一组对照 |
+```
+
+先预览解析结果。上面的单条示例应返回 `total_critiques = 1`。核对条目后，再去掉 `--no-save` 保存到项目。
+
+```bash
+python3 "$P" --root . ingest-review paper/review.md --manuscript paper/main.tex --no-save
+```
+
+> 把这些意见分成可以改写澄清的、需要补实验的、需要改方法的。找出最可能改变论文核心结论的一条，设计公平对照，注明能复用哪些已有结果。
+
+已读、已回复、已有实测支持是不同的状态。答应补实验后，仍要等对应结果回来再修改论断。意见升级或支持它的证据被撤回时，重新检查该问题。外部稿件评阅需另行配置和明确授权，本地导入已有意见无需上传稿件。
+
+[许可与致谢](../README.zh-CN.md#license) · [回到目录](#目录)

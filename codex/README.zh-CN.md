@@ -6,7 +6,7 @@
 
 # Lemvo · Codex CLI 版
 
-在项目目录里打开 `codex`，直接说出你想研究的问题。[研究总控](skills/research-orchestrator/SKILL.md)会从 [114 个科研技能](https://yichen-zju.github.io/lemvo/?lang=zh#skills)中选择合适的工具，帮你设计对照、在自己的计算环境里运行实验，再根据结果决定下一步。
+在项目目录里打开 `codex`，直接说出你想研究的问题。[研究总控](skills/research-orchestrator/SKILL.md)会结合文献和项目记录，帮你设计对照、在自己的计算环境里运行实验，再根据结果决定下一步。
 
 <a id="quickstart"></a>
 
@@ -53,13 +53,15 @@ bash scripts/register-arxiv-mcp.sh
 
 **内循环做实验**，实现候选方法并测量效果。**外循环定方向**，根据手头的结果调整下一次对比。[这次实验](../demonstration/example/)发现，用单一模糊强度训练，在同等强度下准确率最高。换成三档强度一起比较，混合训练的平均准确率更高。
 
-[回放实验](https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough) · [查看原始数据](../demonstration/example/results.json)
+[运行 CPU 示例](../demonstration/README.zh-CN.md) · [查看原始数据](../demonstration/example/results.json)
 
 <a id="routes"></a>
 <a id="literature"></a>
 <a id="writing"></a>
 
 ### 从手头的材料出发
+
+[第一次开题](../docs/USAGE.zh-CN.md#first-project) · [根据结果构思新方法](../docs/USAGE.zh-CN.md#result-to-method) · [按评审意见补实验](../docs/USAGE.zh-CN.md#paper-feedback)
 
 | 已有材料 | 可以这样问 |
 |---|---|

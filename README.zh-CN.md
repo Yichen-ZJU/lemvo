@@ -3,27 +3,28 @@
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-zh-still.svg"><img src="assets/lemvo-zh.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">实验回放 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献工具</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="#commands">114 项技能</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a></p>
+<p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">研究案例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">构思方法</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="docs/USAGE.zh-CN.md">使用教程</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a></p>
 
-**Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 从一个问题、一篇论文或一组未完成的实验出发，它会查文献、写代码，在你的机器上跑实验。内循环检验改动是否有效，外循环根据新结果重新判断下一步。
+**Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 你可以交给它一个问题、一篇论文，或一组没跑完的实验。内循环负责写代码、跑对照，外循环根据实测结果重新判断哪种解释站得住、下一步该改什么。
+
+[从零开始](docs/USAGE.zh-CN.md#first-project) · [拿到结果后怎么继续](docs/USAGE.zh-CN.md#result-to-method) · [根据评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [3.8.3 更新记录](CHANGELOG.md)
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>
 
-## 准确率已经到了 98.04%，为什么还要继续？
+## 实验结束了，下一步怎么选？
 
-[一次真实的 Codex 实验](demonstration/example/)从手写数字识别开始。把模糊样本加入训练后，在相同模糊强度下，开发集准确率从 **91.76% 升到 98.04%**。
+**[Orchestrator](codex/skills/research-orchestrator/SKILL.md) 协调两层循环。** 它把研究目标、现有实现和可比较的结果交给下一轮。研究者可以沿用原方案，也可以借助 Lens 换一个前提，设计能区分两种解释的实验。
 
-**如果图片比预想的更模糊呢？** 原方案的准确率跌到了 **91.63%**。改用两种强度共同训练，虽然在原条件下略有退步，但在强模糊下达到了 **96.99%**，三档平均表现也更好。
+| 研究问题 | 第一组对照 | 结果怎样改变下一步 |
+|---|---|---|
+| [经过后训练，模型更会看图了吗？](https://yichen-zju.github.io/lemvo/?lang=zh#post-training) | 用同一批题分别测看图和盲答，比较训练前后的变化。 | 如果盲答也提高了，就固定问题、只改变图中决定答案的细节，检查模型会不会跟着改答案。 |
+| [Visual OPD 提高了推理质量，还是让学生更早答完？](https://yichen-zju.github.io/lemvo/?lang=zh#visual-opd) | 统一生成预算，分别观察答完率、整体准确率与双方均答完时的表现。 | 如果主要变化来自答完率，就把教师的停止信号与内容反馈分开训练，检验两者各自的作用。 |
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough"><img src="assets/digits-zh.svg" alt="强模糊条件下，两种训练方法的开发集准确率分别为 91.63% 和 96.99%。在独立测试集上，选中方案比原始基线少错 63 个。" width="100%"></a></p>
-
-Lemvo 根据开发集表现选了第二种方案。最后在 **独立测试集** 上按 σ = 0.8 评测，原始基线是 **90.26%**，入选方案是 **93.77%**。1,797 个样本里，少错了 **63 个**。
-
-[回放这次实验](https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough) · [实验代码](demonstration/example/outer_trial.py) · [原始结果](demonstration/example/results.json) · [对比图](demonstration/example/comparison.png) · [自己跑一遍](demonstration/README.zh-CN.md)
+以上是研究设计示意。想在 CPU 上亲手跑一遍双循环，可以用[手写数字模糊实验](demonstration/README.zh-CN.md)，对照[实验代码](demonstration/example/outer_trial.py)和[原始结果](demonstration/example/results.json)。
 
 <details>
-<summary><strong>查看实验设计和完整开发集成绩</strong></summary>
+<summary><strong>查看手写数字示例的实验设计和开发集成绩</strong></summary>
 
 | 训练增强 | σ = 0.5 | σ = 0.8 | σ = 1.1 | 平均准确率 |
 |---|---:|---:|---:|---:|
@@ -60,7 +61,7 @@ bash setup.sh install
 
 **进入自己的研究项目目录**，打开 `claude` 或 `codex`，直接说你想研究的问题。
 
-> 我想研究图像模糊对手写数字识别的影响。先用 CPU 跑出基线，再找一种能适应不同模糊程度的训练方法。
+> 我想研究多模态模型在后训练后是否更依赖图像。请从近期论文里找几种解释，提出可以实现的方法，设计能分清这些解释的对照。先给方案，暂不启动训练。
 
 按提示选择半自动 `guided` 或全自动 `unattended`。有现成代码就告诉它路径和想比较的方案。已有课题可以直接在原目录要求续跑。
 
@@ -81,15 +82,16 @@ bash setup.sh install
 <a id="research-tools"></a>
 <a id="from-literature-to-an-actionable-idea"></a>
 
-## 从论文里找出值得做的实验
+## 从论文和新结果中构思方法
 
-假设一篇论文加了一个损失函数，成绩提高了。**究竟是新损失起了作用，还是模型多看了些训练样本？** 找到最接近的方法后，可以先把训练样本数配平，单独检验这个改动。
+开题时，先弄清现有方法依赖哪些前提。实验回来后，研究者可以重读本地机制卡和同行线索，从新出现的矛盾出发，修改方法或重新设计对照。
 
-| [Lemvo Lens](codex/skills/research-orchestrator/templates/lemvo-lens.py) · 找机制 | [Lemvo Peers](codex/skills/research-orchestrator/templates/lemvo-peers.py) · 找对照 |
+| 工具 | 怎样参与研究 |
 |---|---|
-| 检索近期论文，追踪方法为什么可能有效、证据来自哪里、在哪些条件下会失效。 | 按会议和年份检索本地已录用论文目录，选择可比较的基线与评测条件。 |
+| [Lemvo Lens](codex/skills/research-orchestrator/templates/lemvo-lens.py) | 联合检索论文与研究卡片，追溯机制、适用条件和局限。通过重新表述问题、反转假设或跨领域迁移，提出能落到实现上的改动。 |
+| [Lemvo Peers](codex/skills/research-orchestrator/templates/lemvo-peers.py) | 从本地录用论文目录筛选可比工作。结合原文选择基线、实验条件和需要补强的证据。 |
 
-[3.6 新功能](CHANGELOG.md) · 读完原文的方法和局限，再定实验。遇到相似工作，可以把它变成直接对照，继续追问尚未解决的部分。
+这些构思思路可以在当前研究轮使用。想单独深入发散，也可使用[研究构思](codex/skills/brainstorming-research-ideas/SKILL.md)或[创造性思考](codex/skills/creative-thinking-for-research/SKILL.md)。[查看检索与保存方法](docs/USAGE.zh-CN.md#research-tools)
 
 <details>
 <summary><strong>在项目里直接调用 Lens 和 Peers</strong></summary>
@@ -104,9 +106,9 @@ T="$HOME/.codex/skills/research-orchestrator/templates"     # Codex CLI
 Lens 会请求外部服务，请只使用允许公开的英文学术关键词。同行检索需另行准备[本地目录](https://github.com/mikutyan4/P-Accept/tree/main/data/presets)。将 `LEMVO_PEER_CATALOG_DIR` 指向存有 `manifest.json` 和压缩数据包的文件夹，或把它们放在 `~/.lemvo/peer-catalog/`。
 
 ```bash
-python3 "$T/lemvo-lens.py" scout "handwritten digit recognition blur robustness" \
-  --peers 5 --save literature/scout-initial.md
-python3 "$T/lemvo-peers.py" search "handwritten digit recognition" \
+python3 "$T/lemvo-lens.py" scout "visual grounding multimodal post-training" \
+  --peers 5 --brief --save literature/scout-initial.md
+python3 "$T/lemvo-peers.py" search "visual grounding" \
   --venue CVPR --year 2025 --limit 5
 ```
 
@@ -150,7 +152,7 @@ bash scripts/register-arxiv-mcp.sh
 
 <a id="concrete-tasks-compact-handoffs"></a>
 
-项目用 `research-state.yaml` 保存状态，`findings.md` 记录发现，`logs/experiments.jsonl` 保存实验指标。等待已登记的后台作业时由本地程序监听，无需反复调用模型。切换模式会在安全交接点生效，保留运行中的作业和已有结果。
+项目用 `research-state.yaml` 保存状态，`findings.md` 记录发现，`logs/experiments.jsonl` 保存实验指标。控制器等待已登记的后台作业，能把同批对照一起交给研究者，单独传回失败和更正。等待期间无需反复调用模型查日志。切换模式会在安全交接点生效，保留运行中的作业和已有结果。
 
 <details>
 <summary><strong>在 Linux 上跨轮持续运行</strong></summary>
@@ -186,7 +188,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 按课题组合 114 项科研技能
+## 从研究问题到论文
 
 [Claude Code](claude/skills/) 和 [Codex CLI](codex/skills/) 具备同一套技能名称，分别适配各自的工具和配置。
 
@@ -204,7 +206,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 
 ### 实验结果能支撑哪些论文主张？
 
-[论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
+[论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。可以[用实验记录生成表格、导入评审意见](docs/USAGE.zh-CN.md#paper-feedback)，区分已回复的问题和还需要补实验的主张。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
 
 [交互式技能目录](https://yichen-zju.github.io/lemvo/?lang=zh#skills) · [指令手册](docs/USAGE.zh-CN.md) · [Claude 安装说明](claude/README.zh-CN.md) · [Codex 安装说明](codex/README.zh-CN.md)
 
@@ -212,8 +214,10 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 
 ## 许可与致谢
 
-Lemvo 原创部分采用 MIT 许可，见 [Claude 版](claude/LICENSE)与 [Codex 版](codex/LICENSE)。第三方组件保留原许可。内含 Cheng-I Wu 的 [Academic Research Skills](codex/skills/academic-research-suite/ars/LICENSE)，采用 **CC BY-NC 4.0**，限非商业使用。
+Lemvo 原创部分采用 MIT 许可，见 [Claude 版](claude/LICENSE)与 [Codex 版](codex/LICENSE)。第三方组件保留各自许可。随附的 Academic Research Skills 版权归 Cheng-I Wu 所有，采用 **[CC BY-NC 4.0](codex/skills/academic-research-suite/ars/LICENSE)**，限非商业使用。
 
-感谢 [autoresearch](https://github.com/karpathy/autoresearch)、[Feynman](https://github.com/Companion-Inc/feynman) 和 [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)。Lens 使用 [InsightPro](https://github.com/Einsia/InsightPro) 的研究卡片，Peers 可接入 [P-Accept](https://github.com/mikutyan4/P-Accept) 的论文目录及可选评审工具。
+感谢以下开源项目的作者和社区为 Lemvo 提供的参考与帮助。
+
+[Academic Research Skills](https://github.com/Imbad0202/academic-research-skills) · [autoresearch](https://github.com/karpathy/autoresearch) · [Feynman](https://github.com/Companion-Inc/feynman) · [AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs) · [InsightPro](https://github.com/Einsia/InsightPro) · [P-Accept](https://github.com/mikutyan4/P-Accept)
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=zh#workflow">查看完整研究流程 ↗</a> &nbsp;·&nbsp; <a href="#lemvo">回到顶部</a></p>
