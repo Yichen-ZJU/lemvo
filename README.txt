@@ -30,6 +30,7 @@ Reading the site
 Illustrated research designs
   #post-training explores visual evidence with a controlled color change.
   #visual-opd separates a teacher's stopping signal from content feedback.
+  Each study has six stages. Pick an illustrative outcome to see a new method.
   Both are conceptual illustrations. The SVGs encode no measured values.
   No private data, model outputs or experiment logs are needed.
   The walkthrough runs entirely in the browser.

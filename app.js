@@ -215,7 +215,11 @@ ${brand}
   <div class="studyhead" id="study-intro" aria-live="polite"><h2></h2><p class="body"></p></div>
   <div class="lab">
    <div class="sequence" role="group" aria-label="${t.history}">${t.studySteps.map(([x],i)=>`<button data-phase="${i}" aria-controls="study-panel"><span>0${i+1}</span>${x}</button>`).join('')}</div>
-   <div class="record" id="study-panel">
+       <div class="case-outcomes" id="case-outcomes" role="group" aria-labelledby="case-caption">
+     <span id="case-caption"></span>
+     ${t.outcomes.map((_,i)=>`<button data-result="${i}" aria-controls="study-panel"><b>${'ABC'[i]}</b><span></span></button>`).join('')}
+    </div>
+    <div class="record" id="study-panel">
     <div class="record-copy">
      <div id="study-step" aria-live="polite"></div>
      <div class="controls"><button class="round" id="demo-toggle"></button><button id="demo-next"></button></div>
@@ -398,19 +402,22 @@ function apple(kind){
   '<path d="M61 68Q49 76 49 93" stroke="#fff4ce" stroke-width="4" stroke-linecap="round"/>';
  return '<svg viewBox="0 0 200 196" fill="none" aria-hidden="true"><path d="M15 33V15H33M167 15H185V33M15 163V181H33M167 181H185V163" stroke="#789b90"/>'+view+'</svg>';
 }
-function chart(){
- const kinds=[['red'],['red','red'],['hidden','hidden'],['red','green']][step];
- graph.innerHTML=`
-  <div class="chartlabel">${t.measure[step]}</div>
-  <div class="comparison" data-scene="${step}">
-   ${kinds.map((kind,i)=>`<figure>${apple(kind).replaceAll('cut-'+kind,'cut-'+kind+i)}${step?'<figcaption>'+(step===3?t.parts:t.trainingPair)[i]+'</figcaption>':''}</figure>`).join('')}
-  </div>
-  <div class="question">${t.question}</div>`;
-}
 // Illustrative generation paths. Length and spacing carry no measured values.
 function pathFigure(scene,row){
- const main='#a5d8c4',accent='#ff926b',axis='#62887e';
+ const main='#a5d8c4',accent='#ff926b';
  const end=scene===0&&row===0?268:scene===0?222:268;
+ if(scene===1){
+  const dot=(x,y,c)=>'<circle cx="'+x+'" cy="'+y+'" r="6" fill="#133432" stroke="'+c+'" stroke-width="2"/>';
+  let art=dot(12,12,accent)+dot(12,36,main);
+  for(const side of [-1,1]){
+   const y=24+side*12,c=side<0?accent:main;
+   const path=row===0?'M18 '+y+'H260':row===1?'M18 '+y+'C116 '+y+' 152 '+(48-y)+' 260 '+(48-y):'M18 '+y+'C124 '+y+' 137 24 252 24';
+   art+='<path d="'+path+'" stroke="'+c+'" opacity=".65"/><path d="'+path+'" stroke="'+c+'" stroke-width="2" class="stream"/>';
+   if(row!==2)art+=dot(266,row?48-y:y,c);
+  }
+  if(row===2)art+='<path d="M253 23l10 10 19-20" stroke="'+main+'" stroke-width="3"/>';
+  return '<svg viewBox="0 0 300 48" fill="none" aria-hidden="true">'+art+'</svg>';
+ }
  let lines='';
  for(let i=-5;i<=5;i++){
   const amp=i*2.5;
@@ -421,17 +428,78 @@ function pathFigure(scene,row){
  const next='<path d="M254 14L266 24L254 34M268 14L280 24L268 34" stroke="'+main+'" stroke-width="2"/>';
  const stop='<rect x="260" y="16" width="16" height="16" rx="2" fill="#133432" stroke="'+accent+'" stroke-width="2"/>';
  let mark;
- if(scene<2)mark=limit+(scene===0?(row?close:''):'<path d="M170 24h90" stroke="'+axis+'" stroke-dasharray="3 4"/>');
+ if(scene===0)mark=limit+(row?close:'');
  else mark=row===0?stop:row===1?next:stop+'<path d="M280 14L292 24L280 34" stroke="'+main+'" stroke-width="2"/>';
  return '<svg viewBox="0 0 300 48" fill="none" aria-hidden="true">'+lines+'<circle cx="12" cy="24" r="4" fill="'+main+'"/>'+mark+'</svg>';
 }
 let studyId='';
+// Diagrams are conceptual. Stroke positions and lengths are not measurements.
+const studyData=()=>studyId==='post-training'?t:t.opd;
+const choices={'post-training':0,'visual-opd':0};
+const outcomes=q('#case-outcomes');
+function methodFigure(labels,scene,selection){
+ const mint='#a5d8c4',coral='#ff966f',paper='#153632',dim='#547c71';
+ const opd=studyId==='visual-opd';
+ const flow=(a,b,c,d,ink,active=true)=>{
+  const mid=(a+c)/2;
+  const curve=k=>'M'+a+' '+(b+k)+' C'+mid+' '+(b+2*k)+' '+mid+' '+(d-2*k)+' '+c+' '+(d+k);
+  let bundle='';
+  for(let i=-3;i<=3;i++)bundle+='<path d="'+curve(2.2*i)+'" stroke="'+ink+'" opacity=".72"/>';
+  if(active)bundle+='<path class="stream" d="'+curve(0)+'" stroke="'+ink+'" stroke-width="2.6"/>';
+  return bundle;
+ };
+ const node=(x,y,col,shape)=>'<g transform="translate('+x+' '+y+')" stroke="'+col+'" fill="'+paper+'" stroke-width="1.5">'+
+  (shape===0?'<circle r="13"/><circle r="4" fill="'+col+'"/>':shape===1?
+  '<rect x="-12" y="-12" width="24" height="24" rx="4" transform="rotate(45)"/><path d="M-6 0H6M0 -6V6"/>':
+  '<rect x="-13" y="-13" width="26" height="26" rx="4"/><path d="M-7 2l5 5L7 -5"/>')+'</g>';
+ let art='';
+ if(scene===1){
+  for (let i=0;i<2;i++){
+   const y=37+i*82,col=i?mint:coral;
+   art+=flow(69,y,221,78,col);
+   art+='<g transform="translate(24 '+(y-18)+')" stroke="'+col+'"><rect width="33" height="40" rx="3"/><path d="M7 10h18M7 18h18M7 26h10M6 -5H38V33"/></g>';
+  }
+  art+=flow(227,78,357,78,mint)+node(223,78,coral,1)+node(361,78,mint,2);
+ }else if(scene===2&&opd){
+  art+=flow(58,78,205,78,mint)+flow(205,78,357,35,coral)+flow(205,78,357,121,mint);
+  art+=node(56,78,mint,0)+node(205,78,coral,1)+node(357,35,coral,2)+node(357,121,mint,0);
+ }else if(scene===2){
+  for(const [y,c] of [[34,coral],[122,mint]]) art+=flow(53,y,206,78,c)+node(53,y,c,0);
+  art+=flow(206,78,357,78,mint)+node(206,78,coral,1)+node(357,78,mint,2);
+ }else if(scene===4){
+  for(let i=0;i<3;i++){
+   const y=25+53*i,active=i===selection,c=active?coral:dim;
+   art+=flow(47,78,202,y,c,active)+node(202,y,c,i);
+   if(active)art+=flow(214,y,357,78,coral);
+  }
+  art+=node(47,78,mint,0)+node(357,78,coral,1);
+ }else{
+  const y=[38,78,118][selection];
+  art+=flow(44,78,205,y,coral)+flow(205,y,362,78,mint);
+  if(opd)art+=flow(44,78,362,78,dim,false);
+  for(let i=0;i<6;i++)art+='<ellipse cx="205" cy="'+y+'" rx="'+(22+i*3)+'" ry="'+(32-i*3)+'" transform="rotate('+(i*18)+' 205 '+y+')" stroke="'+coral+'" opacity=".65"/>';
+  art+=node(44,78,coral,0)+node(205,y,coral,selection)+node(362,78,mint,2);
+ }
+ const legend=labels.map((l,i)=>'<span><b>'+(['A','B','C'][i])+'</b>'+l+'</span>').join('');
+ const marks=scene===1?[[40,37],[40,119],[361,78]]:scene===2&&opd?[[56,78],[357,35],[357,121]]:scene===4?[[202,25],[202,78],[202,131]]:[[48,scene===2?34:78],[205,scene===2?78:[38,78,118][selection]],[357,78]];
+ art+=marks.map(([x,y],i)=>'<text x="'+(x+(scene===5&&i===1?41:22))+'" y="'+(y-12)+'" font-size="14" font-family="monospace" fill="'+(scene===4&&selection===i?coral:mint)+'">'+('ABC'[i])+'</text>').join('');
+ return '<svg viewBox="0 0 410 156" class="method-flow" aria-hidden="true" fill="none" stroke-width="1.2">'+art+'</svg><div class="method-legend">'+legend+'</div>';
+}
 function renderFigure(){
- if(studyId==='post-training'){chart();return}
- const d=t.opd;
- graph.innerHTML=`<div class="chartlabel">${d.measure[step]}</div>
-  <div class="tracks">${d.diagrams[step].map((label,i)=>`<div><span>${label}</span>${pathFigure(step,i)}</div>`).join('')}</div>
-  <div class="question">${d.captions[step]}</div>`;
+ const d=studyData(),selected=choices[studyId],branch=d.outcomes[selected];
+ const opd=studyId==='visual-opd';
+ const roles=['Orchestrator','Lens × Peers','Lens','Autoresearch','Orchestrator','Lens'];
+ const tag='<div class="chartlabel">'+roles[step]+' &nbsp; / &nbsp; '+d.studySteps[step][0]+'</div>';
+ const tracks=(labels,scene)=>'<div class="tracks">'+labels.map((label,i)=>'<div><span>'+label+'</span>'+pathFigure(scene,i)+'</div>').join('')+'</div>';
+ if(step===0){
+  graph.innerHTML=tag+(opd?tracks(d.initialPaths,0):'<div class="comparison" data-scene="3">'+['red','green'].map((x,i)=>'<figure>'+apple(x)+'<figcaption>'+t.parts[i]+'</figcaption></figure>').join('')+'</div>')+'<div class="question">'+(opd?d.firstCaption:t.question)+'</div>';
+ }else if(step===3){
+  graph.innerHTML=tag+tracks(d.diagramLabels[2],opd?3:1);
+ }else{
+  const labels=step===4?d.outcomes.map(o=>o.label):step===5?branch.nodes:d.diagramLabels[step-1];
+  graph.innerHTML=tag+methodFigure(labels,step,selected);
+  if(step===4)graph.querySelectorAll('.method-legend span')[selected].classList.add('selected');
+ }
 }
 const metrics=q('#metrics');
 metrics.ontoggle=()=>{q('#data-detail').hidden=!metrics.open};
@@ -447,7 +515,8 @@ function chooseStudy(id){
  q('#study-intro p').textContent=d.studyDesc;
  q('.install blockquote').textContent=id==='post-training'?t.prompt:t.opdPrompt;
  all('[data-phase]').forEach((b,i)=>b.lastChild.textContent=d.studySteps[i][0]);
- q('.studyfoot>span').textContent=d.scope;
+ all('[data-result]').forEach((b,i)=>b.querySelector('span').textContent=d.outcomes[i].label);
+ q('.studyfoot>span').textContent=t.caseUI[3];
  metrics.open=false;
  q('#metrics summary').innerHTML=d.notes+ico('chevron',16);
  q('#data-detail').innerHTML=`<p>${d.dataNote}</p><p>${d.studyNote}</p>`;
@@ -455,14 +524,22 @@ function chooseStudy(id){
 }
 function advance(k){
  step=k;
- const d=studyId==='post-training'?t:t.opd;
- const [,title,body]=d.studySteps[k];
+ const d=studyData(),branch=choices[studyId],o=d.outcomes[branch];
+ const [,title,body]=k===4?['',o.title,o.body]:k===5?['',o.proposal,o.method]:d.studySteps[k];
  all('[data-phase]').forEach((b,i)=>b.setAttribute('aria-pressed',i===k));
- q('#study-step').innerHTML=`<small>${k===3?t.proposal:t.history} · 0${k+1} / 04</small><h3>${title}</h3><p>${body}</p>`;
- nextBtn.innerHTML=k===3?t.restart+ico('restart',18):t.next+ico('arrow',18);
+ all('[data-result]').forEach((b,i)=>b.setAttribute('aria-pressed',k>=4&&i===branch));
+ q('#case-caption').textContent=t.caseUI[k>=4?2:0];
+ q('#study-step').innerHTML='<small>'+(k>=4?o.label:t.history)+' · 0'+(k+1)+' / 06</small><h3>'+title+'</h3><p>'+body+'</p>';
+ nextBtn.innerHTML=k===5?t.restart+ico('restart',18):(k===4?t.caseUI[1]:t.next)+ico('arrow',18);
  renderFigure();
- if(step===3)stop();
+ if(k>=4)stop();
 }
+outcomes.onclick=event=>{
+ const target=event.target.closest('[data-result]');
+ if(!target)return;
+ choices[studyId]=+target.dataset.result;
+ advance(step===5?5:4);
+};
 function autoplay(){
  clearTimeout(timer);
  playing=true;playBtn.innerHTML=ico('pause',16);playBtn.setAttribute('aria-label',t.pauseCase);
@@ -475,9 +552,9 @@ all('[data-study]').forEach(b=>b.onclick=()=>{
  history.replaceState(history.state,'','#'+studyId);
  updateLinks();
 });
-playBtn.onclick=()=>{if(playing)stop();else{if(step===3)advance(0);autoplay()}};
+playBtn.onclick=()=>{if(playing)stop();else{if(step===5)advance(0);autoplay()}};
 q('#replay').onclick=()=>{stop();advance(0);if(!reduced.matches)autoplay()};
-nextBtn.onclick=()=>{stop();advance((step+1)%4)};
+nextBtn.onclick=()=>{stop();advance((step+1)%6)};
 all('[data-phase]').forEach(b=>b.onclick=()=>{stop();advance(+b.dataset.phase)});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
 new IntersectionObserver(([entry])=>{if(!entry.isIntersecting&&playing)stop()}).observe(q('.lab'));

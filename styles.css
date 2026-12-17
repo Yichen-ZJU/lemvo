@@ -637,3 +637,44 @@ html:lang(zh-CN) .fork h2{font-size:clamp(35px,3.35vw,52px)}
 .license-note{line-height:1.9}
 .license-note .text-link{font-size:inherit}
 :lang(zh-CN) .credit small{font:inherit;letter-spacing:.03em}
+
+/* Each outcome drives both the interpretation and the proposed method. */
+.sequence{grid-template-columns:repeat(6,minmax(0,1fr))}
+.case-outcomes{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:10px;padding:17px 18px;background:#12312e;border-bottom:1px solid var(--rule)}
+#case-caption{color:#c1d9cd;font-size:14px;margin-right:8px}
+.case-outcomes button{display:flex;align-items:center;gap:9px;padding:8px 15px;border:1px solid #557c72;border-radius:22px;font-size:14px;line-height:1.4}
+.case-outcomes button b,.method-legend b{font:500 13px var(--mono);color:#ffab85}
+.case-outcomes button:hover{border-color:#f6c6ab}
+.case-outcomes button[aria-pressed=true]{background:#ffad88;border-color:#ffad88;color:#112e2b;font-weight:600}
+.case-outcomes button[aria-pressed=true] b{color:inherit}
+.lab button:focus-visible{outline:2px solid #fff;outline-offset:-4px}
+.method-flow{width:100%;display:block;max-width:500px}
+.method-legend{width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:start}
+.method-legend span{font-size:14px;line-height:1.35;color:#c3ddd3;overflow-wrap:anywhere;text-wrap:balance}
+.method-legend b{display:block;margin-bottom:4px}
+.method-legend .selected{color:#ffa982}
+@media(prefers-reduced-motion:no-preference){
+ .method-flow .stream{stroke-dasharray:17 75;animation:trace-illustration 2.6s linear infinite}
+ @keyframes trace-illustration{to{stroke-dashoffset:-92}}
+}
+@media(max-width:1000px){
+ .sequence button{font-size:14px}
+ .sequence span{margin-right:6px}
+ .case-outcomes button{font-size:13px;padding:8px 12px}
+}
+@media(max-width:850px){
+ .sequence{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .sequence button:nth-child(4){border-left:none}
+ .sequence button:nth-child(n+4){border-top:1px solid var(--rule)}
+ .sequence span{display:inline;font-size:11px}
+ .case-outcomes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch;padding:12px 10px;gap:6px}
+ #case-caption{grid-column:1/-1;text-align:center;font-size:13px;margin:0 0 3px}
+ .case-outcomes button{border-radius:8px;display:block;padding:8px 4px;font-size:12px;overflow-wrap:anywhere;text-wrap:balance}
+ .case-outcomes b{display:block;margin-bottom:3px}
+ .method-legend span{font-size:12px}
+}
+@media(max-width:450px){
+ .sequence button{font-size:12px}
+ .sequence span{display:block;margin:0 0 3px}
+ #study-chart{padding:16px 12px}
+}
