@@ -584,7 +584,8 @@ def current_observation(index, delivered):
                 values.setdefault(key, set()).add(finite(val))
         if primary_value(row) is not None:
             values.setdefault(field(row, 'metric_name') or 'primary', set()).add(primary_value(row))
-    if any(len(v) > 1 for v in values.values()) or any(not compatible(a, b) for a in rows for b in rows):
+    if (any(len(v) > 1 for v in values.values())
+            or any(not _same_observed_treatment(a, b) for i, a in enumerate(rows) for b in rows[i + 1:])):
         return None, []
     # Prefer a full record, keeping complementary metadata from a mirror.
     merged = {}
@@ -1399,6 +1400,1182 @@ def canonical_seed(val):
     if re.fullmatch(r'[+-]?\d+', s):
         return str(int(s))
     return s
+
+
+def summarize_seed_values(values):
+    """Deterministic multi-seed descriptive statistics shared by reporting and brief views."""
+    vals = [finite(v) for v in (values or ())]
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    n = len(vals)
+    mean_v = sum(vals) / float(n)
+    std_v = math.sqrt(sum((v - mean_v) ** 2 for v in vals) / float(n - 1)) if n > 1 else 0.0
+    svals = sorted(vals)
+    med = svals[n // 2] if n % 2 == 1 else 0.5 * (svals[n // 2 - 1] + svals[n // 2])
+    return {
+        'n': n,
+        'mean': round(mean_v, 6),
+        'std': round(std_v, 6),
+        'min': round(svals[0], 6),
+        'median': round(med, 6),
+        'max': round(svals[-1], 6),
+    }
+
+
+_PRESENTATION_EVAL_AXES = AXES + (
+    ('eval_contract',), ('split',), ('metric_name',), ('direction',),
+    ('higher_is_better',), ('eval_protocol',), ('sample_range',),
+    ('eval_budget',), ('label_access',), ('training_budget',),
+    ('project_uid',), ('comparison_group',),
+)
+
+_SEED_STRIP_CFG_KEYS = frozenset((
+    'seed', 'eval_seed', 'run_id', 'exp_id', 'run_uid', 'attempt_uid', 'attempt_id',
+    'out', 'output_dir', 'log_dir', 'checkpoint_dir', 'result_file',
+    'started', 'timestamp', 'student_device', 'device', 'gpu', 'cuda_device',
+))
+
+
+def _seed_sort_key(canon):
+    if canon is None:
+        return (2, 0, '')
+    if re.fullmatch(r'[+-]?\d+', str(canon)):
+        return (0, int(canon), str(canon))
+    return (1, 0, str(canon))
+
+
+def _seed_display(canon):
+    if canon is None:
+        return None
+    if re.fullmatch(r'[+-]?\d+', str(canon)):
+        return int(canon)
+    return canon
+
+
+def _clean_metric_name(row, view=None):
+    raw = field(view if view is not None else row, 'metric_name')
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return ''
+
+
+def _norm_direction(view):
+    raw = field(view, 'direction')
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ('maximize', 'minimize'):
+            return low
+    hib = field(view, 'higher_is_better')
+    if isinstance(hib, bool):
+        return 'maximize' if hib else 'minimize'
+    return ''
+
+
+def _projection_view(row):
+    """Use recorded random axes without changing identity or global compatibility."""
+    view = evaluation_view(row)
+    cfg = obj(field(row, 'effective_config', 'observed_config', 'resolved_config'))
+    for key in ('seed', 'eval_seed', 'training_budget', 'eval_budget', 'comparison_group'):
+        if cfg.get(key) is not None:
+            view[key] = cfg[key]
+    return view
+
+
+def _same_observed_treatment(a, b):
+    """A partial receipt may add metadata, but cannot override an observed arm."""
+    if not compatible(a, b) or not compatible(_projection_view(a), _projection_view(b)):
+        return False
+    for key in ('family_id', 'method_signature', 'intervention_id', 'method', 'arm_id', 'arm',
+                'comparison_group', 'baseline_arm_id', 'comparator_arm_id'):
+        left, right = field(a, key), field(b, key)
+        if left is not None and right is not None and _different(left, right):
+            return False
+    if reference_id(a) and reference_id(b) and reference_id(a) != reference_id(b):
+        return False
+    left = _normalize_cfg_for_variant(obj(field(a, 'effective_config', 'observed_config', 'resolved_config')))
+    right = _normalize_cfg_for_variant(obj(field(b, 'effective_config', 'observed_config', 'resolved_config')))
+    return all(not _different(left[k], right[k]) for k in left.keys() & right.keys())
+
+
+def _normalize_cfg_for_variant(cfg, canon_seed=None, top_level=True):
+    """Strip seed/device/output path fields so identical multi-seed recipes group cleanly
+    while distinct hyperparameter/implementation configs stay strictly separated."""
+    if not isinstance(cfg, dict):
+        return {}
+    out = {}
+    seed_pat = None
+    if canon_seed is not None and str(canon_seed):
+        seed_pat = re.compile(r'(?i)(seed[_-]?)' + re.escape(str(canon_seed)) + r'(?=$|[^0-9A-Za-z])')
+    for k, v in cfg.items():
+        # Only these top-level axes have been accounted for by _projection_view.
+        # A nested data.seed or data.source is a recipe choice in its own right.
+        if top_level and str(k) in _SEED_STRIP_CFG_KEYS:
+            continue
+        if isinstance(v, dict):
+            nested = _normalize_cfg_for_variant(v, canon_seed=canon_seed, top_level=False)
+            if nested:
+                out[str(k)] = nested
+        elif isinstance(v, str) and seed_pat is not None and str(k) in ('adapter', 'checkpoint', 'checkpoint_id', 'ckpt', 'model_path'):
+            out[str(k)] = seed_pat.sub(r'\1<seed>', v)
+        else:
+            out[str(k)] = v
+    return out
+
+
+def _variant_signature(row, view, canon_seed=None):
+    """Compute presentation variant identity: family/method + role + config signature.
+    Never collapses distinct configs under the same family_id."""
+    fam = field(row, 'family_id', 'method_signature', 'intervention_id', 'method', 'branch')
+    if fam is None:
+        fam = field(row, 'arm_id', 'arm')
+    identity = str(fam or row.get('exp_id') or row.get('run_id') or row.get('name') or 'obs').strip()
+    lbl = identity[:80]
+    role_raw = str(field(row, 'role', 'arm_role') or '').strip().lower()
+    is_ref = bool(baseline(row))
+    role_tag = role_raw or ('baseline' if is_ref else '')
+    eff = obj(field(row, 'effective_config', 'observed_config', 'resolved_config'))
+    norm_cfg = _normalize_cfg_for_variant(eff, canon_seed=canon_seed)
+    if not eff and canon_seed is None and field(row, 'config_sha256'):
+        norm_cfg['config_sha256'] = field(row, 'config_sha256')
+    # family_id alone does not identify a treatment. Use all independently
+    # recorded method/arm identifiers, including when no config was captured.
+    for name in ('method_signature', 'intervention_id', 'method', 'arm_id', 'arm'):
+        value = field(row, name)
+        if value is not None:
+            norm_cfg['@' + name] = value
+    cfg_sig = digest(norm_cfg)[:16] if norm_cfg else ''
+    return {
+        'base_label': lbl,
+        'role': role_tag,
+        'is_reference': is_ref,
+        'cfg_sig': cfg_sig,
+        'norm_cfg': norm_cfg,
+        'config_recorded': bool(eff),
+        'key': (identity, role_tag, cfg_sig),
+    }
+
+
+def _row_label(row):
+    return str(row.get('exp_id') or row.get('run_id') or row.get('arm_id') or row.get('name') or 'obs').strip()[:80]
+
+
+def _diff_config_tag(cfg_a, others):
+    """Return a concise distinguishing config snippet when same family_id has multiple configs."""
+    diffs = []
+    for k in sorted(cfg_a.keys()):
+        v = cfg_a[k]
+        if any(o.get(k) != v for o in others):
+            vs = str(v) if not isinstance(v, (dict, list)) else canonical(v)
+            diffs.append('%s=%s' % (k.lstrip('@'), vs[:24]))
+            if len(diffs) >= 2:
+                break
+    return ','.join(diffs)
+
+
+def _norm_axis_val(val):
+    if isinstance(val, str):
+        return val.strip().lower()
+    return val
+
+
+def _fmt_num(v):
+    return '%.5g' % float(v)
+
+
+def _fmt_signed(v):
+    fv = float(v)
+    if abs(fv) < 1e-12:
+        fv = 0.0
+    return '%+.5g' % fv
+
+
+def _projection_uid(row):
+    uid = field(row, 'observation_uid')
+    return (str(field(row, 'project_uid') or ''), str(uid)) if uid else None
+
+
+def _fold_projection_rows(entries):
+    """Fold equivalent mirrors only. A disputed version cannot cast a vote."""
+    versions = {}
+    accepted = []
+    conflicts = []
+    legacy = set()
+    for entry in entries:
+        r, vw, name, value = entry
+        uid = _projection_uid(r)
+        if uid is None:
+            # Keep row_key unchanged. It intentionally omits some treatment
+            # descriptors, which must still distinguish arms in this view.
+            key = (row_key(r), canonical([field(r, k) for k in (
+                'family_id', 'method_signature', 'intervention_id', 'method',
+                'arm', 'comparison_group', 'role', 'arm_role')]))
+            if key not in legacy:
+                accepted.append(entry)
+                legacy.add(key)
+            continue
+        versions.setdefault(uid, []).append(entry)
+    for (project, uid), group in sorted(versions.items()):
+        if len(group) == 1:
+            accepted.append(group[0])
+            continue
+        facts = {}
+        for entry in sorted(group, key=lambda e: canonical(e[0])):
+            r, vw, name, value = entry
+            seed = canonical_seed(field(vw, 'seed'))
+            eval_seed = canonical_seed(field(vw, 'eval_seed'))
+            secondary = {k: finite(v) for k, v in obj(field(r, 'metrics')).items()
+                         if k != name and finite(v) is not None}
+            sig = canonical([value, secondary, seed, eval_seed,
+                             [field(vw, *axis) for axis in _PRESENTATION_EVAL_AXES],
+                             _variant_signature(r, vw, seed)['key'], reference_id(r),
+                             field(r, 'baseline_revision', 'comparator_revision'),
+                             field(r, 'baseline_arm_id', 'comparator_arm_id')])
+            facts.setdefault(sig, entry)
+        if len(facts) == 1:
+            accepted.append(next(iter(facts.values())))
+            continue
+        conflicts.append({
+            'observation_uid': uid, 'project_uid': project,
+            'revision': finite(group[0][0].get('revision')) or 0,
+            'ids': sorted({alias for r, _, _, _ in group for alias in run_ids(r)}),
+            'measurement_keys': sorted({row_key(r) for r, _, _, _ in group}),
+            'observations': [dict(id=_row_label(r), metric_name=name, value=val,
+                                  seed=field(vw, 'seed'), eval_seed=field(vw, 'eval_seed'))
+                             for r, vw, name, val in facts.values()],
+        })
+    return accepted, conflicts
+
+
+def comparison_view(records, index=None, invalid_ids=None, focus_ids=None,
+                    active_direction=None, primary_scope=None,
+                    require_eval_contract=False, focus_only=False):
+    """Build one complete, order-invariant, read-only cross-seed & multi-arm comparison view.
+
+    - Preserves global COMPARISON_AXES, compatible(), reference_matches(), and evidence_id untouched.
+    - Groups across the repeated random factor (seed vs eval_seed) ONLY in the presentation layer,
+      keeping the non-repeated random factor stratified and never averaging distinct configs.
+    - Separates three comparison strengths: explicit_paired, candidate_reference, single_arm.
+    - Computes ALL valid groups before any prompt truncation.
+    """
+    all_rows = [r for r in (records or ()) if isinstance(r, dict)]
+    caller_invalid = {str(x).strip() for x in (invalid_ids or ()) if str(x).strip()}
+    focus_set = {str(x).strip() for x in (focus_ids or ()) if str(x).strip()}
+    explicit_retracts = set()
+    max_rev_by_uid = {}
+    retracted_uids = set()
+    invalid_or_retracted_count = 0
+
+    for r in all_rows:
+        uid = _projection_uid(r)
+        rev = finite(r.get('revision'))
+        rev_num = rev if rev is not None else 0.0
+        if uid:
+            prev_rev = max_rev_by_uid.get(uid)
+            if prev_rev is None or rev_num > prev_rev:
+                max_rev_by_uid[uid] = rev_num
+        is_ret = bool(r.get('_retracted') or r.get('retracted') is True
+                      or str(r.get('status') or '').strip().lower() in ('retracted', 'withdrawn', 'superseded'))
+        if is_ret or invalid(r):
+            invalid_or_retracted_count += 1
+        for key in ('retracts', 'retracted_exp_id', 'retracted_exp_ids', 'invalidates'):
+            value = r.get(key)
+            for rid in value if isinstance(value, (tuple, list)) else [value]:
+                if isinstance(rid, str) and rid.strip():
+                    explicit_retracts.add((str(field(r, 'project_uid') or ''), rid.strip()))
+
+    # Check if latest revision of any observation_uid is invalid/retracted.
+    for r in all_rows:
+        uid = _projection_uid(r)
+        if not uid:
+            continue
+        rev = finite(r.get('revision'))
+        rev_num = rev if rev is not None else 0.0
+        if rev_num == max_rev_by_uid.get(uid) and (invalid(r) or r.get('_retracted')):
+            retracted_uids.add(uid)
+
+    valid_entries = []
+    qualitative_obs = []
+    for r in all_rows:
+        if pending(r) or invalid(r) or r.get('_retracted'):
+            continue
+        uid = _projection_uid(r)
+        rev = finite(r.get('revision'))
+        rev_num = rev if rev is not None else 0.0
+        if uid:
+            if uid in retracted_uids:
+                continue
+            if rev_num < max_rev_by_uid.get(uid, 0.0):
+                continue
+        rids = run_ids(r)
+        project = str(field(r, 'project_uid') or '')
+        if any((project, rid) in explicit_retracts for rid in rids):
+            continue
+        # Caller invalid_ids may include superseded revision IDs; keep an explicit newer valid revision.
+        is_newer_valid_rev = bool(uid and rev_num > 0.0 and rev_num == max_rev_by_uid.get(uid, 0.0))
+        if rids and not is_newer_valid_rev and rids.issubset(caller_invalid):
+            continue
+        vw = _projection_view(r)
+        m_name = _clean_metric_name(r, vw)
+        val = primary_value(r)
+        if val is None and m_name:
+            m_dict = obj(field(r, 'metrics'))
+            val = finite(m_dict.get(m_name))
+        if val is None or not m_name:
+            note = str(field(r, 'observation', 'conclusion', 'outcome', 'summary') or '').strip()
+            if note and (r.get('qualitative') or str(field(r, 'purpose', 'role') or '').lower() in ('qualitative', 'theory', 'system', 'analysis')):
+                if focus_only and not rids.intersection(focus_set):
+                    continue
+                qualitative_obs.append({
+                    'id': _row_label(r),
+                    'scope': str(field(vw, 'eval_contract') or field(vw, *AXES[0]) or field(vw, 'split') or 'general')[:80],
+                    'note': note[:200],
+                })
+            continue
+        contract = str(field(vw, 'eval_contract') or '').strip()
+        split = str(field(vw, 'split') or '').strip()
+        dataset = str(field(vw, *AXES[0]) or '').strip()
+        if require_eval_contract:
+            if not (contract and split and m_name):
+                continue
+        else:
+            if not (contract or split or dataset):
+                continue
+        valid_entries.append((r, vw, m_name, val))
+
+    valid_entries, conflicts = _fold_projection_rows(valid_entries)
+    # Keep the legacy index parameter for callers, but no unfiltered alias
+    # index may reintroduce withdrawn, conflicted or out-of-scope scores.
+    ref_index = index_records(r for r, _, _, _ in valid_entries)
+
+    # Step 1: Bucket by non-seed evaluation axes (including budget & comparison_group).
+    base_buckets = {}
+    for r, vw, m_name, val in valid_entries:
+        contract = str(field(vw, 'eval_contract') or '').strip()
+        split = str(field(vw, 'split') or '').strip()
+        dataset = str(field(vw, *AXES[0]) or '').strip()
+        direction = _norm_direction(vw)
+        eval_axes_vals = []
+        for axis in _PRESENTATION_EVAL_AXES:
+            if axis[0] in ('eval_contract', 'split', 'metric_name', 'direction', 'higher_is_better'):
+                continue
+            eval_axes_vals.append((axis[0], _norm_axis_val(field(vw, *axis))))
+        base_key = (
+            contract.lower(),
+            split.lower(),
+            m_name.lower(),
+            direction,
+            canonical(eval_axes_vals),
+        )
+        base_buckets.setdefault(base_key, []).append((r, vw, m_name, val))
+
+    active_dir_str = str(active_direction or '').strip()
+    primary_scope_tuple = tuple(str(x).lower() for x in primary_scope) if primary_scope else None
+
+    groups_out = []
+    # Step 2: Inside each base bucket, choose repeated random axis and stratify the other random axis.
+    for base_key in sorted(base_buckets.keys()):
+        items = base_buckets[base_key]
+        seed_vals = {canonical_seed(field(vw, 'seed')) for _, vw, _, _ in items} - {None}
+        eval_seed_vals = {canonical_seed(field(vw, 'eval_seed')) for _, vw, _, _ in items} - {None}
+        if seed_vals and (len(seed_vals) >= len(eval_seed_vals) or len(eval_seed_vals) <= 1):
+            repeated_axis, stratify_axis = 'seed', 'eval_seed'
+        elif eval_seed_vals:
+            repeated_axis, stratify_axis = 'eval_seed', 'seed'
+        else:
+            repeated_axis, stratify_axis = 'seed', 'eval_seed'
+
+        strata = {}
+        for item in items:
+            _, vw, _, _ = item
+            strat_val = canonical_seed(field(vw, stratify_axis))
+            strata.setdefault(strat_val, []).append(item)
+
+        for strat_val in sorted(strata.keys(), key=_seed_sort_key):
+            sg = strata[strat_val]
+            # Representative scope metadata (deterministic across row order).
+            sg_sorted = sorted(sg, key=lambda x: (_row_label(x[0]), _seed_sort_key(canonical_seed(field(x[1], repeated_axis))), canonical(x[0])))
+            rep_row, rep_vw, metric_name, _ = sg_sorted[0]
+            contract = str(field(rep_vw, 'eval_contract') or '').strip()
+            split = str(field(rep_vw, 'split') or '').strip()
+            dataset = str(field(rep_vw, *AXES[0]) or '').strip()
+            direction = _norm_direction(rep_vw)
+            eval_size_raw = field(rep_vw, *AXES[1])
+            eval_size_num = finite(eval_size_raw)
+            model_name = str(field(rep_vw, *AXES[2]) or '').strip()
+            protocol = str(field(rep_vw, *AXES[3]) or field(rep_vw, 'eval_protocol') or '').strip()
+            regime = str(field(rep_vw, *AXES[5]) or '').strip()
+            train_budget = field(rep_vw, 'training_budget')
+            eval_budget = field(rep_vw, 'eval_budget')
+            comp_group = field(rep_vw, 'comparison_group')
+            proj_uid = str(field(rep_vw, 'project_uid') or '').strip()
+
+            # Consistent ordered columns: primary metric ALWAYS first, then sorted finite secondary metrics.
+            extra_keys = set()
+            for r, _, _, _ in sg_sorted:
+                for k, v in obj(field(r, 'metrics')).items():
+                    if k != metric_name and finite(v) is not None:
+                        extra_keys.add(str(k))
+            cols = [metric_name] + sorted(extra_keys)[:5]
+
+            def _row_metrics_map(r, primary_v=None):
+                m = obj(field(r, 'metrics'))
+                vals = {}
+                for c in cols:
+                    if c == metric_name:
+                        v = primary_v if primary_v is not None else primary_value(r)
+                        if v is None and c in m:
+                            v = finite(m.get(c))
+                    else:
+                        v = finite(m.get(c))
+                    vals[c] = v
+                return vals
+
+            # Explicit reference targets inside this group (for deterministic ordering).
+            explicit_targets = set()
+            for r, _, _, _ in sg_sorted:
+                rid = reference_id(r)
+                if rid:
+                    ref_row, err = resolve_record(ref_index, rid, r)
+                    if not err and ref_row is not None and reference_matches(r, ref_row):
+                        explicit_targets.add(_row_label(ref_row))
+
+            ordered_sg = sorted(
+                sg_sorted,
+                key=lambda x: (
+                    0 if _row_label(x[0]) in explicit_targets else 1,
+                    _row_label(x[0]),
+                    _seed_sort_key(canonical_seed(field(x[1], repeated_axis))),
+                    canonical(x[0]),
+                ),
+            )
+
+            # Build condition tags (backward-compatible with 3.8.4 for single-seed/unseeded groups).
+            conds = []
+            if eval_size_raw is not None:
+                conds.append('n=%s' % eval_size_raw)
+            group_rep_seeds = [canonical_seed(field(vw, repeated_axis)) for _, vw, _, _ in ordered_sg]
+            non_null_rep_seeds = [s for s in group_rep_seeds if s is not None]
+            if non_null_rep_seeds and len(set(non_null_rep_seeds)) == 1 and len(non_null_rep_seeds) == len(ordered_sg):
+                conds.append('%s=%s' % (repeated_axis, non_null_rep_seeds[0]))
+            if strat_val is not None:
+                conds.append('%s=%s' % (stratify_axis, strat_val))
+            if contract and dataset and dataset.casefold() != contract.casefold():
+                conds.append('dataset=%s' % dataset[:48])
+            if regime:
+                conds.append('regime=%s' % regime[:40])
+            if train_budget is not None:
+                conds.append('train_budget=%s' % str(train_budget)[:32])
+            if eval_budget is not None:
+                conds.append('eval_budget=%s' % str(eval_budget)[:32])
+            if comp_group is not None:
+                conds.append('group=%s' % str(comp_group)[:32])
+
+            unknown_conditions = []
+            if train_budget is None:
+                unknown_conditions.append('training_budget')
+            if eval_budget is None:
+                unknown_conditions.append('eval_budget')
+            if eval_size_raw is None:
+                unknown_conditions.append('eval_size')
+
+            # Build variant arms (NEVER averaging distinct configs under the same family_id).
+            arm_buckets = {}
+            row_to_variant = {}
+            for r, vw, _, val in ordered_sg:
+                c_seed = canonical_seed(field(vw, repeated_axis))
+                vsig = _variant_signature(r, vw, canon_seed=c_seed)
+                vkey = vsig['key']
+                entry = arm_buckets.setdefault(vkey, {
+                    'vsig': vsig,
+                    'rows': [],
+                })
+                entry['rows'].append((r, vw, val, c_seed))
+                row_to_variant[id(r)] = vkey
+
+            # Disambiguate arms sharing base_label with different configs.
+            by_base_lbl = {}
+            for vkey, ab in arm_buckets.items():
+                by_base_lbl.setdefault(ab['vsig']['base_label'].casefold(), []).append(vkey)
+
+            variant_display_name = {}
+            for _, vkeys in by_base_lbl.items():
+                if len(vkeys) == 1:
+                    vk = vkeys[0]
+                    variant_display_name[vk] = arm_buckets[vk]['vsig']['base_label']
+                else:
+                    sorted_vks = sorted(vkeys)
+                    for idx_vk, vk in enumerate(sorted_vks):
+                        ab = arm_buckets[vk]
+                        others = [arm_buckets[ok]['vsig']['norm_cfg'] for ok in sorted_vks if ok != vk]
+                        tag = _diff_config_tag(ab['vsig']['norm_cfg'], others)
+                        if not tag:
+                            tag = ('role=' + ab['vsig']['role']) if ab['vsig']['role'] else ('cfg:' + (ab['vsig']['cfg_sig'][:6] or str(idx_vk + 1)))
+                        variant_display_name[vk] = '%s[%s]' % (ab['vsig']['base_label'], tag)
+                    # Truncating long distinguishing values must not make two arms
+                    # share a label or collide in the unlinked-reference lookup.
+                    labels = [variant_display_name[vk] for vk in sorted_vks]
+                    if len(set(labels)) < len(labels):
+                        for n, vk in enumerate(sorted_vks, 1):
+                            variant_display_name[vk] += '#%d' % n
+
+            has_any_seeded = bool(non_null_rep_seeds)
+            arms_out = []
+            arms_by_vkey = {}
+            for vkey in sorted(arm_buckets.keys(), key=lambda k: (0 if arm_buckets[k]['vsig']['is_reference'] else 1, variant_display_name[k].casefold(), k)):
+                ab = arm_buckets[vkey]
+                vname = variant_display_name[vkey]
+                obs_list = []
+                seed_counts = {}
+                for r, vw, val, c_seed in sorted(ab['rows'], key=lambda x: (_seed_sort_key(x[3]), _row_label(x[0]), canonical(x[0]))):
+                    mvals = _row_metrics_map(r, primary_v=val)
+                    obs_item = {
+                        'id': _row_label(r),
+                        'seed': _seed_display(c_seed),
+                        'canon_seed': c_seed,
+                        'value': val,
+                        'metrics': mvals,
+                    }
+                    out_txt = str(field(r, 'outcome', 'verdict') or '').strip()
+                    if out_txt:
+                        obs_item['outcome'] = out_txt[:100]
+                    obs_list.append(obs_item)
+                    if c_seed is not None:
+                        seed_counts[c_seed] = seed_counts.get(c_seed, 0) + 1
+
+                dup_seeds = sorted((s for s, cnt in seed_counts.items() if cnt > 1), key=_seed_sort_key)
+                all_seeded = all(o['canon_seed'] is not None for o in obs_list)
+                single_run_ref = bool(
+                    (ab['vsig']['is_reference'] or obs_list[0]['id'] in explicit_targets)
+                    and len(obs_list) == 1
+                    and obs_list[0]['canon_seed'] is None and has_any_seeded
+                )
+                arm_doc = {
+                    'variant': vname,
+                    'family': ab['vsig']['base_label'],
+                    'role': ab['vsig']['role'] or None,
+                    'is_reference': ab['vsig']['is_reference'],
+                    'single_run_reference': single_run_ref,
+                    'config_recorded': ab['vsig']['config_recorded'],
+                    'config_sig': ab['vsig']['cfg_sig'] or None,
+                    'n_obs': len(obs_list),
+                    'observations': [{k: v for k, v in o.items() if k != 'canon_seed'} for o in obs_list],
+                }
+                if dup_seeds:
+                    arm_doc['issue'] = 'duplicate_seed'
+                    arm_doc['duplicate_seeds'] = [_seed_display(s) for s in dup_seeds]
+                    arm_doc['summary'] = None
+                elif len(obs_list) >= 2 and all_seeded:
+                    arm_doc['summary'] = summarize_seed_values([o['value'] for o in obs_list])
+                    arm_doc['_exact_mean'] = sum(o['value'] for o in obs_list) / float(len(obs_list))
+                    sec_means = {}
+                    for c in cols[1:]:
+                        c_vals = [o['metrics'].get(c) for o in obs_list if o['metrics'].get(c) is not None]
+                        if len(c_vals) == len(obs_list):
+                            sec_means[c] = round(sum(c_vals) / float(len(c_vals)), 6)
+                    if sec_means:
+                        arm_doc['secondary_means'] = sec_means
+                elif len(obs_list) >= 2 and not all_seeded:
+                    arm_doc['issue'] = 'missing_seed_identity'
+                    arm_doc['summary'] = None
+                else:
+                    arm_doc['value'] = obs_list[0]['value']
+                arm_doc['_obs_internal'] = obs_list
+                arms_out.append(arm_doc)
+                arms_by_vkey[vkey] = arm_doc
+
+            # Tier 1: Formal explicit paired comparisons (strictly via resolve_record + reference_matches).
+            row_docs = []
+            explicit_diffs = []
+            unpaired_references = []
+            reference_issues = []
+            pair_buckets = {}
+            for r, vw, _, val in ordered_sg:
+                lbl = _row_label(r)
+                mvals = _row_metrics_map(r, primary_v=val)
+                c_seed = canonical_seed(field(vw, repeated_axis))
+                row_docs.append({'id': lbl, 'seed': _seed_display(c_seed), 'metrics': mvals,
+                                 'measurement_key': row_key(r)})
+                ref_id = reference_id(r)
+                if not ref_id:
+                    continue
+                ref_row, err = resolve_record(ref_index, ref_id, r)
+                if err == 'ambiguous_reference':
+                    explicit_diffs.append('%s vs %s: ambiguous_reference' % (lbl, ref_id))
+                    reference_issues.append({'id': lbl, 'ref': ref_id, 'issue': 'ambiguous_reference'})
+                    continue
+                if err or ref_row is None or not reference_matches(r, ref_row) or _clean_metric_name(ref_row) == '':
+                    reference_issues.append({
+                        'id': lbl,
+                        'ref': ref_id,
+                        'issue': err or 'incompatible_or_invalid_reference',
+                    })
+                    continue
+                # An explicit link identifies the intended comparator. Only
+                # observations in this exact scope can support a formal pair.
+                if id(ref_row) not in row_to_variant:
+                    reference_issues.append({'id': lbl, 'ref': ref_id, 'issue': 'different_comparison_scope'})
+                    continue
+                r_seed = canonical_seed(field(_projection_view(ref_row), repeated_axis))
+                # An explicitly linked single baseline can inform design.
+                # It cannot serve as one independent paired run per seed.
+                single = (c_seed is not None and r_seed is None and repeated_axis == 'seed')
+                if c_seed != r_seed and not single:
+                    reference_issues.append({'id': lbl, 'ref': ref_id, 'issue': 'unmatched_seed'})
+                    continue
+                cand_vk = row_to_variant[id(r)]
+                ref_vk = row_to_variant[id(ref_row)]
+                if any(_seed_display(c_seed) in arms_by_vkey[k].get('duplicate_seeds', ())
+                       for k in (cand_vk, ref_vk)):
+                    reference_issues.append({'id': lbl, 'ref': ref_id, 'issue': 'duplicate_seed_pair'})
+                    continue
+                ref_vals = _row_metrics_map(ref_row)
+                ref_lbl = _row_label(ref_row)
+                if single:
+                    if mvals.get(metric_name) is not None and ref_vals.get(metric_name) is not None:
+                        row_docs[-1].update(unpaired_reference=ref_id,
+                                            reference_measurement_key=row_key(ref_row))
+                        unpaired_references.append(dict(
+                            candidate=lbl, reference=ref_lbl, seed=_seed_display(c_seed),
+                            descriptive_delta=mvals[metric_name] - ref_vals[metric_name]))
+                    continue
+                deltas = []
+                sec_deltas = {}
+                for c in cols:
+                    if mvals.get(c) is not None and ref_vals.get(c) is not None:
+                        d_c = mvals[c] - ref_vals[c]
+                        deltas.append('%s %+.5g' % (c, d_c))
+                        if c != metric_name:
+                            sec_deltas[c] = round(d_c, 6)
+                if deltas:
+                    row_docs[-1]['resolved_reference'] = ref_id
+                    # Consumers must not resolve an alias again via a display label.
+                    row_docs[-1]['reference_measurement_key'] = row_key(ref_row)
+                    explicit_diffs.append('%s minus %s: %s' % (lbl, ref_lbl, ', '.join(deltas)))
+                # Explicit single-run contrasts without a seed stay visible as
+                # raw differences. They do not create seed replication.
+                if c_seed is not None and mvals.get(metric_name) is not None and ref_vals.get(metric_name) is not None:
+                    ref_vname = variant_display_name[ref_vk]
+                    pair_key = (cand_vk, ref_vk)
+                    pair_buckets.setdefault(pair_key, {'cand_name': variant_display_name[cand_vk], 'ref_name': ref_vname, 'pairs': []})
+                    pair_buckets[pair_key]['pairs'].append({
+                        'seed': _seed_display(c_seed),
+                        'canon_seed': c_seed,
+                        'ref_seed': _seed_display(r_seed),
+                        'cand_id': lbl,
+                        'ref_id': ref_lbl,
+                        'cand_value': mvals[metric_name],
+                        'ref_value': ref_vals[metric_name],
+                        'delta': round(mvals[metric_name] - ref_vals[metric_name], 6),
+                        'raw_delta': mvals[metric_name] - ref_vals[metric_name],
+                        'secondary_deltas': sec_deltas,
+                    })
+
+            paired_comparisons = []
+            linked_variant_pairs = set()
+            for pair_key in sorted(pair_buckets.keys(), key=lambda pk: (pair_buckets[pk]['cand_name'].casefold(), pair_buckets[pk]['ref_name'].casefold())):
+                pb = pair_buckets[pair_key]
+                cand_vk, ref_vk = pair_key
+                pairs = sorted(pb['pairs'], key=lambda x: (_seed_sort_key(x['canon_seed']), x['cand_id'], x['ref_id']))
+                linked_variant_pairs.add((cand_vk, ref_vk))
+
+                raw_deltas = [p['raw_delta'] for p in pairs]
+                n_p = len(pairs)
+                total_d = sum(raw_deltas)
+                mean_d = total_d / float(n_p)
+                better = worse = equal = 0
+                for d_val in raw_deltas:
+                    if abs(d_val) < 1e-12:
+                        equal += 1
+                    elif direction == 'minimize':
+                        if d_val < 0:
+                            better += 1
+                        else:
+                            worse += 1
+                    elif direction == 'maximize':
+                        if d_val > 0:
+                            better += 1
+                        else:
+                            worse += 1
+                pc = {
+                    'strength': 'explicit_paired',
+                    'candidate': pb['cand_name'],
+                    'reference': pb['ref_name'],
+                    'repeated_axis': repeated_axis,
+                    'n_pairs': n_p,
+                    'mean_delta': round(mean_d, 6),
+                    'per_seed': [
+                        {k: v for k, v in p.items() if k not in ('canon_seed', 'raw_delta') and (k != 'secondary_deltas' or v)}
+                        for p in pairs
+                    ],
+                }
+                if direction:
+                    pc['direction_counts'] = {'better': better, 'worse': worse, 'equal': equal}
+                    if better > 0 and worse > 0:
+                        pc['has_sign_reversal'] = True
+                # Secondary metric mean deltas across matched pairs.
+                sec_mean_deltas = {}
+                for c in cols[1:]:
+                    c_ds = [p['secondary_deltas'][c] for p in pairs if c in p['secondary_deltas']]
+                    if len(c_ds) == n_p:
+                        sec_mean_deltas[c] = round(sum(c_ds) / float(n_p), 6)
+                if sec_mean_deltas:
+                    pc['secondary_mean_deltas'] = sec_mean_deltas
+                # Unmatched seeds on either arm within this group.
+                cand_arm = arms_by_vkey.get(cand_vk)
+                ref_arm = arms_by_vkey.get(ref_vk)
+                matched_seeds = {p['canon_seed'] for p in pairs if p['canon_seed'] is not None}
+                if cand_arm and ref_arm and matched_seeds:
+                    c_all = {o['canon_seed'] for o in cand_arm['_obs_internal'] if o['canon_seed'] is not None}
+                    r_all = {o['canon_seed'] for o in ref_arm['_obs_internal'] if o['canon_seed'] is not None}
+                    c_only = sorted(c_all - matched_seeds, key=_seed_sort_key)
+                    r_only = sorted(r_all - matched_seeds, key=_seed_sort_key)
+                    if c_only:
+                        pc['unmatched_candidate_seeds'] = [_seed_display(s) for s in c_only]
+                    if r_only:
+                        pc['unmatched_reference_seeds'] = [_seed_display(s) for s in r_only]
+                # Leave-one-seed-out & seed contribution sensitivity when >= 2 paired seeds.
+                if n_p >= 2 and all(p['canon_seed'] is not None for p in pairs):
+                    loo = {}
+                    for p in pairs:
+                        loo[str(p['seed'])] = round((total_d - p['raw_delta']) / float(n_p - 1), 6)
+                    pc['leave_one_seed_out'] = loo
+                    # Max-influence seed (largest absolute shift in leave-one-seed-out mean).
+                    top_p = max(pairs, key=lambda p: (abs(p['raw_delta'] - mean_d), abs(p['raw_delta']), str(p['seed'])))
+                    influence = {
+                        'seed': top_p['seed'],
+                        'delta': top_p['delta'],
+                        'mean_without_seed': loo[str(top_p['seed'])],
+                    }
+                    if abs(total_d) > 1e-12:
+                        influence['share_of_net_delta'] = round(top_p['raw_delta'] / total_d, 6)
+                    # AUC, F1 and other bounded scores need not count examples.
+                    # Reconstruct counts only from exact, unweighted accuracies.
+                    if (metric_name.casefold() in ('acc', 'accuracy', 'exact_match')
+                            and eval_size_num is not None and eval_size_num > 0
+                            and eval_size_num.is_integer()):
+                        n_items = int(round(eval_size_num))
+                        if all(0.0 <= score <= 1.0 and abs(score * n_items - round(score * n_items)) < 1e-8
+                               for p in pairs for score in (p['cand_value'], p['ref_value'])):
+                            influence['item_delta'] = int(round(top_p['raw_delta'] * n_items))
+                            influence['total_item_delta'] = int(round(total_d * n_items))
+                    pc['max_influence_seed'] = influence
+                paired_comparisons.append(pc)
+
+            # Tier 2: Unlinked candidate references (factual side-by-side, NEVER formal paired verdict).
+            candidate_references = []
+            ref_arms = [a for a in arms_out if a['is_reference'] or a['single_run_reference']]
+            cand_arms = [a for a in arms_out if not a['single_run_reference']]
+            vkey_by_vname = {variant_display_name[vk]: vk for vk in arms_by_vkey}
+            for r_arm in ref_arms:
+                r_vk = vkey_by_vname[r_arm['variant']]
+                r_val = r_arm.get('_exact_mean') if r_arm.get('_exact_mean') is not None else ((r_arm.get('summary') or {}).get('mean') if r_arm.get('summary') else r_arm.get('value'))
+                if r_val is None:
+                    continue
+                for c_arm in cand_arms:
+                    if c_arm['variant'] == r_arm['variant']:
+                        continue
+                    c_vk = vkey_by_vname[c_arm['variant']]
+                    if (c_vk, r_vk) in linked_variant_pairs:
+                        continue
+                    c_val = c_arm.get('_exact_mean') if c_arm.get('_exact_mean') is not None else ((c_arm.get('summary') or {}).get('mean') if c_arm.get('summary') else c_arm.get('value'))
+                    if c_val is None:
+                        continue
+                    candidate_references.append({
+                        'strength': 'candidate_reference',
+                        'linked': False,
+                        'candidate': c_arm['variant'],
+                        'reference': r_arm['variant'],
+                        'single_run_reference': bool(r_arm.get('single_run_reference')),
+                        'candidate_value': round(float(c_val), 6),
+                        'reference_value': round(float(r_val), 6),
+                        'unlinked_diff': round(float(c_val) - float(r_val), 6),
+                    })
+
+            # Priority signals for rendering order (never alters computation).
+            group_run_ids = set()
+            group_dirs = set()
+            for r, _, _, _ in ordered_sg:
+                group_run_ids.update(run_ids(r))
+                d_id = str(r.get('direction_id') or '').strip()
+                if d_id:
+                    group_dirs.add(d_id)
+            has_focus = bool(focus_set and (group_run_ids & focus_set))
+            is_active_dir = bool(active_dir_str and active_dir_str in group_dirs)
+            scope_list = [contract or dataset or 'default', split, metric_name]
+            is_primary = bool(primary_scope_tuple and (
+                tuple(str(x).lower() for x in scope_list) == primary_scope_tuple[:3]
+                or (len(primary_scope_tuple) >= 3 and primary_scope_tuple[2] == metric_name.lower() and primary_scope_tuple[1] == split.lower())
+            ))
+            is_multi_seed = bool(
+                any(a['n_obs'] >= 2 for a in arms_out)
+                or any(pc.get('n_pairs', 0) >= 2 for pc in paired_comparisons)
+                or any(a.get('single_run_reference') for a in arms_out)
+            )
+            group_key = digest([base_key, strat_val])[:16]
+
+            # Clean internal keys from arm docs.
+            clean_arms = [{k: v for k, v in a.items() if not k.startswith('_')} for a in arms_out]
+
+            # Non-budget eval signature for external unbudgeted single-run reference discovery.
+            non_budget_axes = []
+            for axis in _PRESENTATION_EVAL_AXES:
+                if axis[0] in ('training_budget', 'comparison_group'):
+                    continue
+                non_budget_axes.append((axis[0], _norm_axis_val(field(rep_vw, *axis))))
+            non_budget_sig = canonical(non_budget_axes)
+
+            groups_out.append({
+                'group_key': group_key,
+                'scope': scope_list,
+                'eval_contract': contract or None,
+                'dataset': dataset or None,
+                'split': split or None,
+                'metric_name': metric_name,
+                'direction': direction or None,
+                'repeated_axis': repeated_axis,
+                'stratify_axis': stratify_axis,
+                'stratify_value': _seed_display(strat_val),
+                'conditions': conds,
+                'unknown_conditions': unknown_conditions,
+                'columns': cols,
+                'n_observations': len(ordered_sg),
+                'is_multi_seed': is_multi_seed,
+                'rows': row_docs,
+                'arms': clean_arms,
+                'explicit_comparisons': explicit_diffs,
+                'unpaired_references': unpaired_references,
+                'paired_comparisons': paired_comparisons,
+                'candidate_references': candidate_references,
+                'reference_issues': reference_issues,
+                'has_focus': has_focus,
+                'is_active_direction': is_active_dir,
+                'is_primary_scope': is_primary,
+                '_non_budget_sig': non_budget_sig,
+                '_train_budget': train_budget,
+                '_comp_group': comp_group,
+                '_run_ids': sorted(group_run_ids),
+            })
+
+    # Attach read-only external single-run untrained reference pointers across training_budget boundary
+    # WITHOUT merging the unbudgeted row into the budgeted group's arms or formal comparisons.
+    unbudgeted_single_refs = {}
+    for g in groups_out:
+        if g['_train_budget'] is not None or g.get('stratify_value') is not None:
+            continue
+        for a in g['arms']:
+            if a['is_reference'] and a['n_obs'] == 1 and a['observations'][0].get('seed') is None:
+                unbudgeted_single_refs.setdefault(g['_non_budget_sig'], []).append((g['_comp_group'], a))
+
+    for g in groups_out:
+        if g['_train_budget'] is None or g.get('stratify_value') is not None:
+            continue
+        ext_refs = unbudgeted_single_refs.get(g['_non_budget_sig']) or ()
+        for ref_cg, r_arm in ext_refs:
+            if ref_cg is not None and g['_comp_group'] is not None and ref_cg != g['_comp_group']:
+                continue
+            r_val = r_arm.get('value')
+            if r_val is None:
+                continue
+            for c_arm in g['arms']:
+                c_val = (c_arm.get('summary') or {}).get('mean') if c_arm.get('summary') else c_arm.get('value')
+                if c_val is None:
+                    continue
+                g['candidate_references'].append({
+                    'strength': 'candidate_reference',
+                    'linked': False,
+                    'external_single_run_reference': True,
+                    'ref_training_budget': 'unspecified',
+                    'single_run_reference': True,
+                    'candidate': c_arm['variant'],
+                    'reference': r_arm['variant'],
+                    'candidate_value': round(float(c_val), 6),
+                    'reference_value': round(float(r_val), 6),
+                    'unlinked_diff': round(float(c_val) - float(r_val), 6),
+                })
+
+    # Deterministic priority sorting (never depends on input order).
+    groups_out.sort(key=lambda g: (
+        0 if g['has_focus'] else 1,
+        0 if g['is_primary_scope'] else 1,
+        0 if g['is_active_direction'] else 1,
+        0 if g['paired_comparisons'] else 1,
+        0 if g['is_multi_seed'] else 1,
+        tuple(str(x or '').lower() for x in g['scope']),
+        g['group_key'],
+    ))
+
+    # Select whole groups *after* resolving references, conflicts and withdrawals.
+    # Filtering ledger rows first would silently turn a contrast into a single arm.
+    if focus_only:
+        groups_out = [g for g in groups_out if g['has_focus']]
+        conflicts = [c for c in conflicts if focus_set.intersection(c['ids'])]
+    clean_groups = [{k: v for k, v in g.items() if not k.startswith('_')} for g in groups_out]
+    covered_run_ids = sorted({rid for g in groups_out for rid in g['_run_ids']})
+    return {
+        'total_groups': len(clean_groups),
+        'total_valid_observations': sum(g['n_observations'] for g in groups_out),
+        'invalid_or_retracted_count': invalid_or_retracted_count,
+        'groups': clean_groups,
+        'qualitative_observations': sorted(qualitative_obs, key=canonical)[:6],
+        'conflicts': conflicts,
+        'covered_run_ids': covered_run_ids,
+    }
+
+
+def _render_single_group_block(g, compat_single_seed=True, focus_ids=None,
+                               max_rows_per_group=6, max_diffs_per_group=4, max_cols_display=4):
+    """Render one presentation group concisely without losing seed/arm identity or caveats."""
+    scope_head = [x for x in (g.get('eval_contract') or g.get('dataset') or 'default', g.get('split')) if x]
+    conds = list(g.get('conditions') or ())
+    all_cols = list(g.get('columns') or ())
+    disp_cols = all_cols[:max_cols_display]
+    omitted_cols = max(0, len(all_cols) - len(disp_cols))
+    focus_set = {str(x).strip() for x in (focus_ids or ()) if str(x).strip()}
+
+    # Backward-compatible 1-line rendering for single-seed / unseeded groups, bounded for wide groups.
+    if compat_single_seed and not g.get('is_multi_seed'):
+        header = ' | '.join(scope_head + conds)
+        all_rows_g = list(g.get('rows') or ())
+        ref_targets = {a['variant'] for a in (g.get('arms') or ()) if a.get('is_reference')}
+        if len(all_rows_g) > max_rows_per_group:
+            m_name = g.get('metric_name') or (disp_cols[0] if disp_cols else '')
+            direction = g.get('direction') or 'maximize'
+            scored_idx = []
+            for idx_r, rd in enumerate(all_rows_g):
+                v = (rd.get('metrics') or {}).get(m_name)
+                if v is not None:
+                    scored_idx.append((v, idx_r))
+            best_idx = None
+            if scored_idx:
+                best_idx = (min if direction == 'minimize' else max)(scored_idx, key=lambda pair: pair[0])[1]
+            picked_idx = []
+            for idx_r, rd in enumerate(all_rows_g):
+                if rd['id'] in focus_set or rd['id'] in ref_targets or idx_r == best_idx:
+                    picked_idx.append(idx_r)
+            for idx_r in range(len(all_rows_g)):
+                if len(picked_idx) >= max_rows_per_group:
+                    break
+                if idx_r not in picked_idx:
+                    picked_idx.append(idx_r)
+            picked_set = set(picked_idx[:max_rows_per_group])
+            shown_rows = [rd for idx_r, rd in enumerate(all_rows_g) if idx_r in picked_set]
+            omitted_rows = len(all_rows_g) - len(shown_rows)
+        else:
+            shown_rows = all_rows_g
+            omitted_rows = 0
+        row_strs = []
+        for rd in shown_rows:
+            vals = rd.get('metrics') or {}
+            val_str = ', '.join(
+                '%s=%s' % (c, _fmt_num(vals[c])) if vals.get(c) is not None else '%s=?' % c
+                for c in disp_cols
+            )
+            row_strs.append('%s (%s)' % (rd['id'], val_str))
+        if omitted_rows > 0:
+            row_strs.append('(+%d more rows)' % omitted_rows)
+        col_label = ', '.join(disp_cols) + ((' +%d' % omitted_cols) if omitted_cols > 0 else '')
+        line = '[%s] cols=(%s): %s' % (header[:120], col_label, ' ; '.join(row_strs))
+        exp_diffs = list(g.get('explicit_comparisons') or ())
+        if exp_diffs:
+            if len(exp_diffs) > max_diffs_per_group:
+                exp_diffs_sorted = sorted(
+                    exp_diffs,
+                    key=lambda s: (0 if any(fid and fid in s for fid in focus_set) else 1, s),
+                )
+                shown_diffs = exp_diffs_sorted[:max_diffs_per_group]
+                line += ' | explicit comparisons: ' + ' ; '.join(shown_diffs) + ' ; (+%d more)' % (len(exp_diffs) - len(shown_diffs))
+            else:
+                line += ' | explicit comparisons: ' + ' ; '.join(exp_diffs)
+        ref_issues = [ri for ri in (g.get('reference_issues') or ()) if ri.get('issue') != 'ambiguous_reference']
+        if ref_issues:
+            line += ' | ref issues: ' + ' ; '.join('%s->%s (%s)' % (ri['id'], ri['ref'], ri['issue']) for ri in ref_issues[:3])
+        return line
+
+    # Rich multi-seed / multi-reference compact block.
+    head_parts = list(scope_head)
+    m_tag = g.get('metric_name') or ''
+    if g.get('direction'):
+        m_tag = '%s (%s)' % (m_tag, g['direction'])
+    if m_tag:
+        head_parts.append(m_tag)
+    head_parts.extend(conds)
+    if g.get('repeated_axis') and g.get('repeated_axis') != 'seed':
+        head_parts.append('axis=%s' % g['repeated_axis'])
+    unk = [u for u in (g.get('unknown_conditions') or ()) if u in ('training_budget', 'eval_size')]
+    if unk:
+        head_parts.append('unknown:' + ','.join(unk))
+    col_label = ', '.join(disp_cols) + ((' +%d' % omitted_cols) if omitted_cols > 0 else '')
+    lines = ['[%s] cols=(%s)' % (' | '.join(head_parts)[:140], col_label)]
+    single = g.get('unpaired_references') or []
+    if single:
+        lines.append('  unpaired vs single reference (reference seed unknown): ' +
+                     ', '.join('%s vs %s %s' % (r['candidate'], r['reference'],
+                                                _fmt_signed(r['descriptive_delta']))
+                               for r in single[:max_diffs_per_group]))
+
+    # Tier 1: Formal explicit paired summaries.
+    all_pcs = list(g.get('paired_comparisons') or ())
+    for pc in all_pcs[:max_diffs_per_group]:
+        if pc.get('issue'):
+            lines.append('  paired %s vs %s: %s (seeds=%s)' % (
+                pc['candidate'], pc['reference'], pc['issue'], pc.get('duplicate_seeds')))
+            continue
+        ps = pc.get('per_seed') or []
+        seed_tags = ','.join(str(p['seed']) for p in ps if p.get('seed') is not None)
+        per_str = ', '.join('%s@%s' % (_fmt_signed(p['delta']), p['seed']) for p in ps[:6])
+        if len(ps) > 6:
+            per_str += ', +%d more' % (len(ps) - 6)
+        seg = '  paired %s vs %s (%d %s%s): %s mean %s (%s' % (
+            pc['candidate'], pc['reference'], pc['n_pairs'],
+            (pc.get('repeated_axis') or 'seed') + ('s' if pc['n_pairs'] != 1 else ''),
+            (': ' + seed_tags) if seed_tags and len(ps) <= 6 else '',
+            g.get('metric_name') or 'metric',
+            _fmt_signed(pc['mean_delta']),
+            per_str,
+        )
+        inf = pc.get('max_influence_seed')
+        if inf and pc['n_pairs'] >= 2:
+            loo_s = 'LOO drop %s->%s' % (inf['seed'], _fmt_signed(inf['mean_without_seed']))
+            if 'item_delta' in inf and inf.get('total_item_delta'):
+                pct = 100.0 * float(inf['item_delta']) / float(inf['total_item_delta'])
+                loo_s += ', seed %s=%d/%d [%.1f%%]' % (inf['seed'], inf['item_delta'], inf['total_item_delta'], pct)
+            elif 'share_of_net_delta' in inf:
+                loo_s += ', seed %s=%.1f%% of net' % (inf['seed'], 100.0 * inf['share_of_net_delta'])
+            seg += '; ' + loo_s
+        if pc.get('has_sign_reversal'):
+            dc = pc.get('direction_counts') or {}
+            seg += '; SIGN REVERSAL (%d better/%d worse)' % (dc.get('better', 0), dc.get('worse', 0))
+        if pc.get('secondary_mean_deltas'):
+            s_parts = ', '.join('%s %s' % (k, _fmt_signed(v)) for k, v in sorted(pc['secondary_mean_deltas'].items())[:3])
+            seg += '; other mean: ' + s_parts
+        unm = []
+        if pc.get('unmatched_candidate_seeds'):
+            unm.append('cand=%s' % pc['unmatched_candidate_seeds'])
+        if pc.get('unmatched_reference_seeds'):
+            unm.append('ref=%s' % pc['unmatched_reference_seeds'])
+        if unm:
+            seg += '; unmatched: ' + ', '.join(unm)
+        seg += ')'
+        lines.append(seg)
+    if len(all_pcs) > max_diffs_per_group:
+        lines.append('  (+%d more paired comparisons)' % (len(all_pcs) - max_diffs_per_group))
+
+    # Tier 3: Factual arm summaries (all arms bounded cleanly, config-separated, duplicate seeds flagged).
+    non_sref_arms = [a for a in (g.get('arms') or ()) if not a.get('single_run_reference')]
+    paired_names = {pc['candidate'] for pc in all_pcs} | {pc['reference'] for pc in all_pcs}
+    if len(non_sref_arms) > max_rows_per_group:
+        non_sref_sorted = sorted(
+            non_sref_arms,
+            key=lambda a: (
+                0 if any(o.get('id') in focus_set for o in (a.get('observations') or ())) else 1,
+                0 if a['variant'] in paired_names or a.get('is_reference') else 1,
+                -int(a.get('n_obs') or 0),
+                a['variant'].casefold(),
+            ),
+        )
+        shown_arms = non_sref_sorted[:max_rows_per_group]
+        omitted_arms = len(non_sref_arms) - len(shown_arms)
+    else:
+        shown_arms = non_sref_arms
+        omitted_arms = 0
+    arm_strs = []
+    for a in shown_arms:
+        obs = a.get('observations') or []
+        if a.get('issue') == 'duplicate_seed':
+            raw_s = ', '.join('%s=%s@%s' % (o['id'], _fmt_num(o['value']), o.get('seed')) for o in obs[:5])
+            arm_strs.append('%s [DUPLICATE seed=%s; unaveraged: %s]' % (a['variant'], a.get('duplicate_seeds'), raw_s))
+        elif a.get('summary'):
+            sm = a['summary']
+            per_o = ', '.join('%s:%s' % (o.get('seed'), _fmt_num(o['value'])) for o in obs[:6])
+            if len(obs) > 6:
+                per_o += ', +%d' % (len(obs) - 6)
+            extra = ''
+            if a.get('secondary_means'):
+                extra = '; ' + ', '.join('%s=%s' % (k, _fmt_num(v)) for k, v in sorted(a['secondary_means'].items())[:3])
+            arm_strs.append('%s mean=%s [n=%d: %s%s]' % (a['variant'], _fmt_num(sm['mean']), sm['n'], per_o, extra))
+        elif len(obs) == 1:
+            o = obs[0]
+            vals = o.get('metrics') or {}
+            v_str = ', '.join('%s=%s' % (c, _fmt_num(vals[c])) for c in disp_cols if vals.get(c) is not None)
+            s_tag = ('@%s' % o['seed']) if o.get('seed') is not None else ''
+            arm_strs.append('%s%s (%s)' % (a['variant'], s_tag, v_str))
+        else:
+            raw_s = ', '.join('%s=%s' % (o['id'], _fmt_num(o['value'])) for o in obs[:4])
+            if len(obs) > 4:
+                raw_s += ', +%d' % (len(obs) - 4)
+            arm_strs.append('%s [%s: %s]' % (a['variant'], a.get('issue') or 'unseeded', raw_s))
+    if omitted_arms > 0:
+        arm_strs.append('(+%d more arms)' % omitted_arms)
+    if arm_strs:
+        lines.append('  arms: ' + ' ; '.join(arm_strs))
+
+    # Tier 2: Unlinked candidate / single-run references (explicitly unlinked, NEVER uses ' minus ').
+    cref_strs = []
+    seen_sref = set()
+    for a in g.get('arms') or ():
+        if a.get('single_run_reference'):
+            seen_sref.add(a['variant'])
+            c_diffs = [cr for cr in (g.get('candidate_references') or ()) if cr.get('reference') == a['variant'] and not cr.get('external_single_run_reference')]
+            diff_s = ''
+            if c_diffs:
+                diff_s = ' (' + '; '.join('%s vs ref: %s' % (cr['candidate'], _fmt_signed(cr['unlinked_diff'])) for cr in c_diffs[:3]) + '; unlinked)'
+            cref_strs.append('%s=%s [single-run]%s' % (a['variant'], _fmt_num(a['value']), diff_s))
+    ext_by_ref = {}
+    for cr in g.get('candidate_references') or ():
+        if cr.get('external_single_run_reference'):
+            ext_by_ref.setdefault((cr['reference'], cr['reference_value']), []).append(cr)
+        elif cr['reference'] not in seen_sref:
+            cref_strs.append('%s vs unlinked ref %s: %s vs %s (%s; not formally paired)' % (
+                cr['candidate'], cr['reference'], _fmt_num(cr['candidate_value']),
+                _fmt_num(cr['reference_value']), _fmt_signed(cr['unlinked_diff'])))
+    for (rname, rval), crs in sorted(ext_by_ref.items()):
+        diff_s = '; '.join('%s vs ref: %s' % (cr['candidate'], _fmt_signed(cr['unlinked_diff'])) for cr in crs[:3])
+        cref_strs.append('%s=%s [single-run, train_budget=unspecified] (%s; unlinked)' % (rname, _fmt_num(rval), diff_s))
+    if cref_strs:
+        lines.append('  candidate ref: ' + ' ; '.join(cref_strs[:4]))
+
+    if g.get('reference_issues'):
+        lines.append('  ref issues: ' + ' ; '.join(
+            '%s->%s (%s)' % (ri['id'], ri['ref'], ri['issue']) for ri in g['reference_issues'][:4]))
+    return '\n'.join(lines)
+
+
+def render_comparison_view(view, max_groups=4, max_chars=2000,
+                           detail_path='work-unit.json#comparison_view',
+                           exclude_group_keys=None, compat_single_seed=True,
+                           focus_ids=None):
+    """Render prioritized groups from comparison_view within budget; never omit silently."""
+    if not isinstance(view, dict):
+        return [], [], 0
+    excluded = set(exclude_group_keys or ())
+    groups = [g for g in (view.get('groups') or ()) if g.get('group_key') not in excluded]
+    lines = []
+    shown_keys = []
+    total_chars = 0
+    omitted = 0
+    conflicts = view.get('conflicts') or ()
+    if conflicts:
+        examples = ', '.join('%s@%s' % (c['observation_uid'][:48], _fmt_num(c['revision']))
+                             for c in conflicts[:3])
+        lines.append('Conflicting observation versions excluded from comparisons (%d): %s. Details in %s.'
+                     % (len(conflicts), examples, detail_path))
+        total_chars = len(lines[0]) + 4
+    for idx, g in enumerate(groups):
+        if len(shown_keys) >= max_groups:
+            omitted = len(groups) - idx
+            break
+        blk = _render_single_group_block(g, compat_single_seed=compat_single_seed, focus_ids=focus_ids)
+        if lines and (total_chars + len(blk) + 4) > max_chars:
+            omitted = len(groups) - idx
+            break
+        lines.append(blk)
+        shown_keys.append(g['group_key'])
+        total_chars += len(blk) + 4
+    if omitted > 0:
+        lines.append('(+%d omitted comparison group(s), %d total valid obs; full index in %s)' % (
+            omitted, int(view.get('total_valid_observations') or 0), detail_path))
+    return lines, shown_keys, omitted
 
 
 SAMPLE_SCORE_KEYS = (

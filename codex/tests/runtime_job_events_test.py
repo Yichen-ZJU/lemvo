@@ -769,6 +769,27 @@ class JobEvents(unittest.TestCase):
         self.assertEqual(len(self.receipts()), 2)
         self.assertIsNone(worker.poll())
 
+    def test_archived_retry_does_not_resurrect_old_writer(self):
+        mirror = self.p / '.lemvo-jobs.json'
+        receipts = self.p / '.lemvo-receipts'
+        rt = self.p / '.runtime-events/jobs.json'
+        rt.parent.mkdir(exist_ok=True)
+        receipts.mkdir(exist_ok=True)
+        path = self.p / 'shared.json'
+        events.atomic(path, {'accuracy': .8})
+        old = dict(job_id='old', pid=8000001, start='100', registered_at=1,
+                   result_file=str(path), done_files=[str(path)])
+        new = dict(old, job_id='new', pid=8000002, start='200', registered_at=2)
+        events.atomic(rt, [old, new])
+        events.atomic(receipts / 'new.json', dict(new, pid_start='200', status='succeeded'))
+        for _ in range(4):
+            self.assertFalse(events.sync_runtime_event_jobs(mirror, receipts))
+            self.assertFalse(mirror.exists())
+        # A fresh attempt sharing the same output must still get through.
+        events.atomic(rt, [old, new, dict(old, job_id='next', pid=8000003, start='300', registered_at=3)])
+        self.assertTrue(events.sync_runtime_event_jobs(mirror, receipts))
+        self.assertEqual([j['job_id'] for j in events.load(mirror, [])], ['next'])
+
     def test_v309_sync_runtime_event_jobs_skips_lemvo_mirror_echo(self):
         worker, live = self.worker('worker', 'r1')
         jobs = self.journal([live])

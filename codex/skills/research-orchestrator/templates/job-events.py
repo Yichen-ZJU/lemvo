@@ -59,6 +59,7 @@ _NEW_CONTEXT_KEYS = frozenset(_OBSERVATION_KEYS + ('effective_config',)) - froze
     'split', 'seed', 'eval_contract', 'checkpoint', 'checkpoint_id', 'eval_version',
     'sample_range', 'sample_count', 'eval_settings', 'units', 'unit', 'retracts', 'replaces'))
 _SENTINEL_META_KEYS = frozenset((
+    'metric_directions',
     'run_id', 'job_id', 'status', 'state', 'exit_code', 'pid', 'pid_start', 'attempt_id',
     'resume_pid', 'resume_pid_start', 'resume_attempt_id',
     'settings', 'split', 'comparison', 'evidence_scope', 'seed', 'eval_contract',
@@ -597,6 +598,15 @@ def _compact_large_result_obj(obj, path_str, size_bytes, preserve_metric_keys=No
     return out
 
 
+def _metric_hints(obj):
+    # Presentation metadata, not a new result or a new wake signal.
+    raw = _ev.field(obj, 'metric_directions') if isinstance(obj, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in list(raw.items())[:MAX_SUMMARY_METRIC_KEYS]
+            if isinstance(k, str) and len(k) <= 128 and v in ('minimize', 'maximize')}
+
+
 def _extract_metrics_payload(obj):
     if not isinstance(obj, dict):
         return None
@@ -845,6 +855,9 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
         'result_size_bytes', 'result_summary_mode', 'omitted_large_fields',
         'omitted_metric_keys_count', 'record_counts', 'source_result_file', 'non_finite_fields')
               if k in obj and not _is_non_finite(obj[k])}
+    hints = _metric_hints(obj)
+    if hints:
+        result['metric_directions'] = hints
     if non_finite_fields:
         state = 'failed'
         result['invalidated'] = True
@@ -1327,6 +1340,9 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     ).hexdigest()
     out = {'milestone_id': mid, 'status': status, 'retracted': retracted, 'fingerprint': fp}
     out.update(facts)
+    hints = _metric_hints(res_obj) or _metric_hints(src_dict)
+    if hints:
+        out['metric_directions'] = hints
     for src in (src_dict, res_obj or {}):
         out.update({k: src[k] for k in _lc.JOB_ROUTING_KEYS if src.get(k) is not None})
     if attempt_val is not None:
@@ -2936,7 +2952,7 @@ def _scientific_payload(row, status):
             'timestamp', 'recorded_utc', 'updated_at', 'ts', 'name', 'notes', 'progress', 'heartbeat')}
     result = row.get('result')
     if isinstance(result, dict):
-        result = {k: v for k, v in result.items() if k not in _lc.JOB_ROUTING_KEYS}
+        result = {k: v for k, v in result.items() if k not in _lc.JOB_ROUTING_KEYS and k != 'metric_directions'}
         if status == 'succeeded':
             # A wrapper may write success first and backfill exit_code=0 later.
             for key in ('status', 'state', 'run_id', 'job_id'):
@@ -3366,6 +3382,7 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                 pass
 
         changed = False
+        owners = None
         for rj in rt_jobs:
             if not isinstance(rj, dict):
                 continue
@@ -3410,7 +3427,18 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                 continue
             if (str(pid_i), pstart_s) in receipted_anon_pids:
                 continue
-            cur.append(_lc.apply_runtime_job_fields({}, rj, 'runtime-events-sync'))
+            candidate = _lc.apply_runtime_job_fields({}, rj, 'runtime-events-sync')
+            # Superseded writers intentionally have no receipt. Recheck their
+            # ownership before restoring the mirror, including late named results.
+            slot = _output_slot(candidate)
+            if slot:
+                if owners is None:
+                    owners = retry_owners(cur, root)
+                reuse = owners.get(slot)
+                if (reuse and (str(pid_i), pstart_s) != reuse[0]
+                        and classify(candidate, owners=owners)['status'] == 'superseded'):
+                    continue
+            cur.append(candidate)
             changed = True
         if changed:
             atomic(p, cur)

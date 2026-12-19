@@ -1,12 +1,111 @@
 #!/usr/bin/env python3
 """Lemvo Peers — accepted-paper search, early local neighbor comparison, and authorized manuscript evaluation."""
 import json
+import hashlib
+import re
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import sys
+
+
+def _method_excerpt(markdown, parent):
+    """Stay inside the requested method section; use the real subsection locator."""
+    sections = re.split(r'(?m)^(#{1,4})[ \t]+([^\n]+)\n?', markdown)
+    depth = None
+    candidates = []
+    if sections[0].strip():
+        candidates.append((parent, sections[0]))
+    for i in range(1, len(sections), 3):
+        marks, title, content = sections[i:i+3]
+        if depth is None:
+            depth = len(marks)
+        elif len(marks) <= depth and not re.search(
+                r'\b(methods?|methodology|approach|architecture|algorithm|loss|objective)\b', title, re.I):
+            break
+        candidates.append((title.strip(), content))
+    for heading, content in candidates:
+        body = re.split(r'(?m)^>', content, maxsplit=1)[0]
+        body = ' '.join(body.split())
+        if body:
+            words = body.split()
+            excerpt = ' '.join(words[:25])
+            if len(words) > 25:
+                excerpt += '…'
+            yield heading, excerpt
+
+
+def _method_note(path):
+    """Local section excerpts and author notes are leads, never verified observations."""
+    if path.is_symlink() or not path.is_file():
+        return
+    with path.open('rb') as src:
+        raw = src.read(16385)
+    if path.suffix == '.json':
+        if len(raw) > 16384:
+            return
+        row = json.loads(raw.decode('utf-8-sig'))
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
+                for k in ('title', 'mechanism', 'url', 'scope', 'locator')):
+            return
+        if not re.match(r'https://[^/\s]+/\S+', row['url']) or re.search(
+                r'\b(?:abstract|overview|title only)\b', row['locator'], re.I):
+            return
+        kind = 'note'
+    else:
+        head = raw.decode('utf-8-sig', 'ignore').split('\n', 4)
+        if len(head) < 5:
+            return
+        src = re.match(r'<!-- paper_id=([\w./-]+) source=(arxiv-html|alphaxiv-full-md) ', head[0])
+        section = re.fullmatch(r'<!-- section_heading=(.+) -->', head[2].strip())
+        if not src or not section or not re.search(
+                r'\b(methods?|methodology|approach|architecture|algorithm|loss|objective)\b',
+                section[1], re.I):
+            return
+        excerpts = list(_method_excerpt(head[4], section[1]))
+        if not excerpts:
+            return
+        heading, body = max(excerpts, key=lambda pair: len(pair[1].split()))
+        row = dict(title='arXiv ' + src[1], url='https://arxiv.org/abs/' + src[1],
+                   locator=heading, mechanism=body,
+                   scope='Section excerpt only. Check conditions in full text.')
+        kind = 'excerpt'
+    note = {k: ' '.join(row[k].split()) for k in ('mechanism', 'scope', 'locator')}
+    # Do not silently cut a negation or limitation out of a long note.
+    if len(note['scope']) > 240 or len(note['mechanism']) > 420 or len(note['locator']) > 140:
+        return
+    keywords = row.get('terms')
+    terms = '\n'.join(' '.join(w.split()) for w in keywords[:16] if isinstance(w, str)) if isinstance(keywords, list) else ''
+    note['kind'] = kind
+    key = json.dumps([row['url'], note], sort_keys=True).encode('utf8')
+    note['ref'] = 'method:' + hashlib.sha256(key).hexdigest()[:16]
+    note['file'] = 'literature/' + path.name[:110]
+    return note, row['title'][:155], terms[:512]
+
+
+def local_methods(root):
+    folder = Path(root) / 'literature'
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    paths = []
+    for path in folder.iterdir():
+        if path.suffix == '.md' or path.match('peer*.json') or path.match('*.method.json'):
+            try:
+                if not path.is_symlink():
+                    paths.append((path.stat().st_mtime, path.name, path))
+            except OSError:
+                continue
+    # Scout reports / unrelated Markdown should not evict every method note.
+    for _, _, path in (sorted((p for p in paths if p[2].suffix == '.json'), reverse=True)[:12]
+                       + sorted((p for p in paths if p[2].suffix == '.md'), reverse=True)[:12]):
+        try:
+            item = _method_note(path)
+            if item:
+                yield item
+        except (ValueError, OSError, RecursionError):
+            continue
 
 
 def _peer_status():

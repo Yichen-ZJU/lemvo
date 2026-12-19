@@ -1402,15 +1402,18 @@ def doctor(controller, invoked=''):
     else:
         report['invoked_controller'] = str(invoked).strip() or str(current)
     report['sha256'] = hashlib.sha256(current.read_bytes()).hexdigest()
-    bundle=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
+    required=('lemvo-run.sh','autoloop-reference.sh','autoloop-helper.py','lemvo_common.py',
             'runtime-support.py','runtime-contract.py','runtime-idle.py','work-unit.py',
             'job-events.py','configure-event-runtime.py','event-wait.py','runtime-heartbeat.py',
             'native-event-owner.py','paper-search.py','insightpro-client.py','peer-catalog.py',
             'lemvo-lens.py','lemvo-peers.py','paper-pipeline.py',
             'research-strategy.py','research-evidence.py','research-brief.py','research-colleague.py')
+    # Report optional helpers and their drift without invalidating legacy installs.
+    experience_modules = ('experience-store.py', 'lens-experience.py')
+    bundle = required + experience_modules
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
-    report['complete_bundle']=all(report['bundle'].values())
+    report['complete_bundle']=all(report['bundle'][name] for name in required)
     peer_cat_dir = None
     for env_k in ('LEMVO_PEER_CATALOG_DIR', 'P_ACCEPT_PRESETS_DIR'):
         ev = str(os.environ.get(env_k) or '').strip()
@@ -1439,6 +1442,7 @@ def doctor(controller, invoked=''):
     tex_tools = {k: bool(shutil.which(k)) for k in ('pdflatex', 'latexmk', 'bibtex')}
     ext_peer_auth = str(os.environ.get('LEMVO_ALLOW_EXTERNAL_PEER_REVIEW') or '').strip().lower() in ('1', 'true', 'yes')
     report['retrieval_capabilities'] = {
+        'experience_modules_installed': all(report['bundle'][name] for name in experience_modules),
         'paper_search': bool(report['bundle'].get('paper-search.py')),
         'lemvo_lens': bool(report['bundle'].get('lemvo-lens.py') and report['bundle'].get('insightpro-client.py')),
         'lemvo_peers': bool(report['bundle'].get('lemvo-peers.py') and report['bundle'].get('peer-catalog.py')),

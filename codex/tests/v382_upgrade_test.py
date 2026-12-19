@@ -292,7 +292,11 @@ class Lemvo382UpgradeTests(unittest.TestCase):
             self.assertIn('lemvo-peers.py compare-local', prompt)
             self.assertTrue(plan.get('colleague_proactive'))
             self.assertEqual(plan.get('colleague_trigger'), 'divergent_evidence')
-            self.assertIn('INDEPENDENT COLLEAGUE PERSPECTIVE', prompt)
+            self.assertNotIn('INDEPENDENT COLLEAGUE PERSPECTIVE', prompt)
+            self.assertNotIn('Test label-free margin routing', prompt)
+            lens = wu._lc.load_sibling(wu.__file__, 'lemvo-lens.py')
+            answer = lens.deliver_challenge(self.root, 'route samples based on their margins', td)
+            self.assertIn('Test label-free margin routing', answer)
             self.assertEqual(col_mock.call_count, 1)
 
             # Second turn with identical evidence must reuse cached colleague advice (0 new invoke calls!)

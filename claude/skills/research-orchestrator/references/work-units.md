@@ -4,6 +4,8 @@
 
 ## 从一项具体工作推进
 
+Lens 在构思方法时先利用本题证据提出操作与预测。需要对照时按工作单运行 `lemvo-lens.py challenge --candidate "操作与预测"`。它可引用本机 Peers 材料和一条[授权经验](lens-experience.md)中的适用条件与区分性对照。跨项目经验默认关闭。工具不启动新模型，读到的内容占用当前会话的上下文。仅实际展示且交接成功的条目进入展示历史，普通等待与复现无需调用。
+
 控制器仍负责 owner、作业对账、等待、指导队列与运行结算；Orchestrator 决定下一项科研工作，执行端负责这项工作。`templates/work-unit.py` 由适配层调用 `prepare` / `settle`，将本轮任务与结果写入既有 `turns/<turn_id>/`，不会另建科学状态机。
 
 任务目标应是可以动手的内容，例如“修改已有选择器并运行已授权 A/B 对照”，而不是“重新审核整个方向”。用户指定的工作照常执行。开放研究中，上轮写下的下一步是建议：新结果改变了哪个解释、推导或方法更值得尝试，就直接改派。对当前问题仍有效的简单改进可以继续。交接沿用已有结果与字段。
@@ -72,11 +74,13 @@ writer(result_file, exp_id=run_id, metrics={"accuracy": measured_accuracy},
 
 ```bash
 brief=/path/to/research-orchestrator/templates/research-brief.py
+python3 "$brief" --comparison-view --run C
 python3 "$brief" --run C --run B --compare C B --log logs/train.jsonl --gpu
 python3 "$brief" --symbol src/train.py compute_loss --log logs/train.log
 python3 "$brief" --turn TURN_ID --activity
 ```
 
+- `--comparison-view --run C` 只取 C 所在的对照组，保留组内其他实验和种子。工具会合并账本与待处理回执，读取时不会确认消费。共用的单次基线单列，同一观测同版本的冲突值保留供核对，不参与均差。去掉 `--run C` 可查看全部组。
 - 默认显示最近的观察和作业。比较给出候选减对照的原始差，不自动判断胜负。存在重名或口径冲突时查看来源，能明确定位时改用 `observation_uid`。GPU 快照仅描述当时状态，不代表授权或占用。
 - 日志按窗口返回首个疑似错误和末尾片段，结构化曲线优先显示数值。用同一 `--log` 配合 `--cursor` 传回上次的 `next_cursor` 可继续读取。遇到文件替换或截断会标记 `reset`。详情按原件路径展开。
 - `--costs` 查近期已结算轮次，`--activity` 另读工具轨迹。缓存读、写、输出与非缓存输入分列，未知项保留为空。仅在所选轮次计费口径和费率明确时，可用 `--input-basis` 指定原始输入包含哪些缓存量，并以 `--prices INPUT READ WRITE OUTPUT` 传入每百万 token 美元单价估算。工具块数、CLI 轮数与消息 ID 均不能代替真实请求量。摘要只合计显示的轮次。

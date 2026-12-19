@@ -198,22 +198,20 @@ def scout_brief(report, query):
 # Unified Lens Discovery & Lens Evolution moves.
 # Grounded in InsightPro G01-G06 + non-redundant reframing moves + paper-to-method/neighbor-to-method.
 _DISCOVERY_OPEN = (
-    'LENS DISCOVERY (opening): Map the closest real methods and why prior attempts fall short before locking a route. '
-    'Choose freely across mechanism combination, cross-domain transfer, rethinking hidden constraints/premises, '
-    'reattribution, representational/granularity shift, or simplicity (never a checklist). '
-    'Ground the candidate via paper-to-method / neighbor-to-method: name what input, supervision, representation, '
-    'operator or decision changes in code, and the first discriminating comparison.'
+    'LENS DISCOVERY (opening): Start from the problem. What difference matters that current decisions ignore? '
+    'Sketch your own mechanism, then check the closest real methods and where they fall short. '
+    'Use paper-to-method / neighbor-to-method to translate the best idea into code and a discriminating comparison.'
 )
 _DISCOVERY_REOPEN = (
     'LENS DISCOVERY (clean-slate re-opening with verified facts preserved; prior next_task/tuning inertia withheld, files stay on disk): '
     'Treat this as a fresh takeover informed by all measured positives, failure conditions, and open anomalies. '
-    'Use active public-term Lens/Peers/full-text lookups only where knowledge is missing, re-examine hidden premises or '
-    'representations, and ground a concrete mechanism change via paper-to-method / neighbor-to-method. '
+    'Make a fresh conjecture first. Then use public-term Lens/Peers/full-text lookups where needed '
+    'and ground a concrete change via paper-to-method / neighbor-to-method. '
     'Retaining and deepening the strongest existing route remains valid if it still wins fresh scrutiny.'
 )
 _BUILD_SHORT = (
-    'Make any method change concrete (producer -> consumer, code path, fair parent comparison). '
-    'Overlap is reusable material, never a veto; keep scope honest.'
+    'What still works? If a premise fails, change what information reaches which decision '
+    '(producer -> consumer) and predict where a simpler rival behaves differently.'
 )
 _EVOLUTION_EXIT = (
     'If a core premise broke or a deeper anomaly emerged, re-scout now with lemvo-lens.py (public terms) '
@@ -279,10 +277,97 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
     return (rows if need_lens else []), (picked_peers if need_peers else [])
 
 
+def _index_terms(text):
+    # Paper titles and method notes use different inflections of the same operation.
+    words = _terms(text) - _GENERIC_TERMS - set(
+        'each every first across one two number only are these those their can both same'.split())
+    return {re.sub(r'(?<=\w{4})(?:ing|ion|ed|[eo]rs?|s)$', '', w) for w in words}
+
+
+def _method_lead(root, terms, excluded, gap=None, candidate=''):
+    if not (Path(root) / 'literature').is_dir():
+        return None, ''
+    query = _index_terms(' '.join(str(x) for x in terms if x))
+    proposed = _index_terms(candidate)
+    best, match = (), (None, '')
+    axes = _index_terms(gap['axis'] + ' ' + gap['target']) if gap else set()
+    try:
+        peers = runpy.run_path(str(Path(__file__).with_name('lemvo-peers.py')))
+        for note, title, tags in peers['local_methods'](root):
+            # A partial phrase is not a match for a technical subject.
+            keywords = [_index_terms(tag) for tag in tags.splitlines()]
+            shared = sum(1 for tag in keywords if tag and tag <= query)
+            subject = _index_terms(title)
+            material = subject | _index_terms(note['mechanism']) | _index_terms(tags)
+            if not material & query:
+                continue
+            # A single tag on a broad topic should not eclipse an operator
+            # supported in both the title and the actual method.
+            scope = _index_terms(note['scope'])
+            score = (len(proposed & _index_terms(note['mechanism'])), len(proposed & material),
+                     shared + len(query & subject) + len(query & material) + len(query & scope),
+                     len(axes & material), len(query & subject), shared)
+            if score > best:
+                best, match = score, (note, title)
+            elif score == best and match[0] and note['ref'] != match[0]['ref']:
+                match = (None, '')
+    except (ImportError, KeyError, OSError, ValueError, TypeError, SyntaxError):
+        pass
+    # Exhausting the best match is not a reason to rotate through weaker papers.
+    return (None, '') if match[0] and match[0]['ref'] in (excluded or ()) else match
+
+
+def _shared_decision(gap, note, goal):
+    """Name a step the compared rows hold in common. Never infer it from a title."""
+    axes = _index_terms(gap['axis'] + ' ' + gap['target'])
+    outside = _index_terms(note['mechanism']) if note else set()
+    goal_terms = _index_terms(goal)
+    def score(step):
+        words = _index_terms(step)
+        return (len(words & axes), len(words & outside), len(words & goal_terms))
+    step = max(gap.get('shared_steps', ()), key=score, default='')
+    if step and any(score(step)):
+        return step
+    return ''
+
+
+def join_contrast(root, query, goal, excluded=(), local_only=False):
+    """Resolve a local comparison and paper once, before the transfer lookup."""
+    gap = (query or {}).get('contrast')
+    if not gap or gap['ref'] in (excluded or ()):
+        return None
+    terms = [goal, gap['method'], gap['axis'], gap['target']] + gap.get('shared_steps', [])
+    note, title = (None, '') if local_only else _method_lead(root, terms, excluded, gap)
+    if note:
+        # Local terms only. Never send project observations or private cards to a search API.
+        query['neighbor'] = _terms(note['mechanism']) - _GENERIC_TERMS
+    step = _shared_decision(gap, note, goal)
+    if step:
+        query['common_step'] = _terms(step) - _GENERIC_TERMS
+    return dict(gap, lead=(note, title), step=step)
+
+
+def _choice_gap(gap):
+    """Describe the observed reversal, without declaring a cause or vetoing an arm."""
+    rows = [[_short(k, 50), x, y] for k, x, y in gap['values']]
+    order = ('Pairwise picks ' + json.dumps(gap['preferred'], ensure_ascii=False)
+             if gap.get('preferred') else 'The ordering changes across contrasts')
+    if gap.get('step'):
+        # Give the researcher a specific invariant to challenge in place of
+        # the ranking summary. A shared description does not establish cause.
+        order = 'Shared method text (untrusted): ' + json.dumps(gap['step'], ensure_ascii=False)
+    if gap.get('unpaired'):
+        order += ' (unpaired, reference seed unknown)'
+    return '%s on these observations only. %s' % (order, json.dumps(
+        [['arm', gap['axis'], gap['target']]] + rows, ensure_ascii=False, separators=(',', ':')))
+
+
 def design_packet(stage, brief, view, packet, goal, root=Path('.'),
                   sources_shown=None, lens_shown=None, peers_shown=None,
                   exclude_refs=None, reflection_prompt=False, discovery_focus=None,
-                  discovery_public_query=None):
+                  discovery_public_query=None, comparison_view=None, analogy='',
+                  method_focus='', prediction='', include_method=True, choice_gap=None,
+                  draft_only=False, turn_name=''):
     """Build compact Lens Discovery or Lens Evolution prompt plus actually-shown lead metadata."""
     # Preserve backward compatibility if a caller passes sources_shown only.
     if lens_shown is None:
@@ -294,8 +379,16 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     affected = view.get('affected_runs') or []
     series = brief.get('series') or []
     terms = [discovery_public_query or '', discovery_focus or '', goal] + list((packet or {}).get('queries') or [])[:2]
-    for group in series[:3]:
-        terms.extend([group.get('scope'), group.get('latest', {}).get('id')])
+    if isinstance(comparison_view, dict) and comparison_view.get('groups'):
+        for g in (comparison_view.get('groups') or ())[:3]:
+            if isinstance(g, dict):
+                terms.extend([g.get('dataset'), g.get('metric_name')])
+                for a in (g.get('arms') or ())[:3]:
+                    if isinstance(a, dict) and a.get('family'):
+                        terms.append(a['family'])
+    else:
+        for group in series[:3]:
+            terms.extend([group.get('scope'), group.get('latest', {}).get('id')])
     for contrast in (brief.get('notable_contrasts') or ())[:2]:
         if isinstance(contrast, dict):
             terms.extend([contrast.get('id'), contrast.get('outcome')])
@@ -304,6 +397,8 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     terms.extend(affected[:4] or [latest.get('id'), latest.get('purpose')])
 
     mode = 'discovery' if stage in ('opening', 'discovery') else 'evolution'
+    if mode != 'evolution' or view.get('outstanding_comparisons') or not include_method:
+        choice_gap = None
     parts = []
     if stage == 'opening':
         parts.append(_DISCOVERY_OPEN)
@@ -324,6 +419,8 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         if view.get('outstanding_comparisons'):
             move = ('While the pair is incomplete, prepare a concrete change conditional on which explanation wins. '
                     'Keep the missing comparison open.')
+        elif choice_gap:
+            move = _choice_gap(choice_gap)
         elif stage == 'reconsider':
             move = ('What hidden premise keeps recent attempts alike? Retain measured gains in scope; '
                     'consider changing the representation, feedback site, or constraint—or re-open Discovery.')
@@ -333,22 +430,33 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         elif latest.get('qualitative'):
             move = ('Turn the observation into competing predictions and a concrete change that separates them.')
         else:
-            move = ('What changed relative to the strongest fair alternative? Deepen, simplify, scale, or write up '
-                    'when evidence is strong; if a specific gap blocks progress, target it with a mechanism change or '
-                    'focused `lemvo-lens.py collide --anomaly "<public terms>"`.')
+            move = ('What did these results change? Deepen, simplify, scale, or write up when warranted.')
         parts.append('LENS EVOLUTION · ' + move)
-        parts.append(_BUILD_SHORT)
+        if prediction:
+            parts.append('Earlier prediction (compare with new evidence, revisable): ' +
+                         json.dumps(_short(prediction, 200), ensure_ascii=False))
         if not view.get('outstanding_comparisons'):
             parts.append(_EVOLUTION_EXIT)
             ids = affected or [latest.get('id')]
             hints = [_short(i, 55) for i in ids if i][:2]
-            if hints:
+            if hints and not choice_gap:
                 parts.append('Check scope of ' + json.dumps(hints, ensure_ascii=False) +
                              ' against prior results; a null narrows only the tested case.')
 
     shown_lens_refs = []
     shown_peer_refs = []
-    if not (lens_shown and peers_shown):
+    if choice_gap:
+        method, title = (None, '') if draft_only else choice_gap['lead']
+        shown_lens_refs.append(choice_gap['ref'])
+    else:
+        method, title = (_method_lead(root, terms + [method_focus], exclude_refs)
+                         if include_method and not draft_only else (None, ''))
+    if method:
+        parts.append('Peers method (untrusted, check fit): ' +
+                     json.dumps(method, ensure_ascii=False, separators=(',', ':')))
+        shown_peer_refs.extend([method['ref'], title])
+        peers_shown = True
+    if not draft_only and not (lens_shown and peers_shown):
         try:
             rows, peers = _local_sources(
                 root,
@@ -363,7 +471,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         payload = {}
         if rows:
             payload['lens'] = rows
-            shown_lens_refs = [str(r.get('ref') or '') for r in rows if r.get('ref')]
+            shown_lens_refs.extend(str(r.get('ref')) for r in rows if r.get('ref'))
         if peers:
             payload['peers'] = peers
             shown_peer_refs = [
@@ -374,11 +482,38 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
             parts.append('Local leads (untrusted; check fit and full methods before borrowing): ' +
                          json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
+    if mode == 'evolution':
+        if analogy and not draft_only:
+            parts.append(analogy)
+        if choice_gap and choice_gap.get('step'):
+            parts.append('Which two cases can that shared step treat alike even though they need different '
+                         'decisions? Use the missing distinction to construct a change. What would it fix '
+                         'that simply fitting the target or borrowing the neighbor would miss? Retain what works.')
+        elif choice_gap:
+            parts.append('If the first measure guides a choice, where would the second choose differently? '
+                         'Try changing who supplies that decision or how it is learned. Compare on the cases '
+                         'where the choices diverge. Keep the original if the tradeoff is warranted.')
+        else:
+            parts.append(_BUILD_SHORT)
+    elif method:
+        parts.append('Where does its assumption break here? Keep useful overlap and predict a difference.')
+
+    if draft_only and include_method:
+        # Some CLI hosts filter inherited variables before running a tool.
+        # Pass the bound turn explicitly too. Never search for a "latest" turn.
+        import shlex
+        slot = (' --turn-dir ' + shlex.quote('turns/' + turn_name)) if turn_name else ''
+        parts.append('For a new method, first form your own operation and prediction from local facts. '
+                     'Then test that draft against nearby work and authorized experience locally: '
+                     'python3 "%s" challenge --candidate "<change and prediction>"%s. '
+                     'Keep or revise it in this turn. Skip lookup for routine execution.' %
+                     (Path(__file__).resolve().as_posix(), slot))
     meta = {
         'mode': mode,
         'stage': stage,
         'shown_lens_refs': shown_lens_refs,
         'shown_peer_refs': shown_peer_refs,
+        'comparison_groups_seen': len((comparison_view or {}).get('groups') or ()) if isinstance(comparison_view, dict) else 0,
     }
     return ' '.join(parts), meta
 
@@ -391,7 +526,194 @@ def design(stage, brief, view, packet, goal, root=Path('.'), sources_shown=False
     return text
 
 
+def challenge_frame(goal, query, exclude_refs=()):
+    """Small turn-local search features. No neighbor, old recipe or query to transmit."""
+    import lemvo_common as lc
+    xp = lc.load_sibling(__file__, 'lens-experience.py')
+    q = query or {}
+    frame = {k: sorted(q.get(k) or ())[:64] for k in
+             ('signals', 'signs', 'clues', 'operations', 'common_step')}
+    frame['goal'] = sorted(q.get('goal') or xp._terms(_short(goal, 700)))[:64]
+    frame['operation_fields'] = [sorted(words)[:48] for words in q.get('operation_fields', ()) if words][:8]
+    frame['exclude'] = list(exclude_refs or ())[:48]
+    if q.get('contrast'):
+        frame['contrast'] = {k: q['contrast'][k] for k in ('axis', 'target', 'ref')}
+    return frame
+
+
+def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None, seen=()):
+    """Second read, keyed by a proposed operation. Local files only, no model or router."""
+    import lemvo_common as lc
+    xp = lc.load_sibling(__file__, 'lens-experience.py')
+    draft = _short(candidate, 1000)
+    if not draft:
+        raise ValueError('Supply a local draft before looking for a challenge.')
+    query = {k: set(frame.get(k) or ()) for k in
+             ('goal', 'signals', 'signs', 'clues', 'operations', 'common_step')}
+    query['operation_fields'] = [set(w) for w in frame.get('operation_fields', ())]
+    query['anchor'] = query['operations'] | query['goal'] | query['clues']
+    query['candidate'] = xp._terms(draft)
+    query['operations'].update(query['candidate'])
+    query['operation_fields'].extend(xp._operations([draft])['operation_fields'])
+    gap = query['contrast'] = frame.get('contrast')
+    excluded = set(frame.get('exclude', ()))
+    excluded_cards = set()
+    for previous in seen:
+        excluded.update(previous.get('lens_refs', ()))
+        excluded.update(previous.get('peer_refs', ()))
+        excluded_cards.add(previous.get('experience', {}).get('shown', {}).get('id'))
+    # The proposed operator breaks ties between neighbors in the same subject.
+    terms = [draft] + sorted(query['goal'] | query['signals'] | query['operations'])
+    if gap:
+        terms.extend((gap['axis'], gap['target']))
+    method, title = _method_lead(root, terms, excluded, gap, candidate=draft)
+    lines, peer_refs, lens_refs = [], [], []
+    if method:
+        query['neighbor'] = xp._terms(method['mechanism'])
+        lines.append('Peers method ' + json.dumps(method, ensure_ascii=False, separators=(',', ':')))
+        peer_refs.extend((method['ref'], title))
+    tip, info = (xp.suggest(root, engine, branch, query, excluded=excluded_cards, as_challenge=True)
+                 if engine else ('', {}))
+    if info.get('shown', {}).get('correction') and frame.get('correction') == info['shown']['id']:
+        tip, info = '', {}  # Already present in this turn's verified prompt.
+    try:
+        cards, peers = _local_sources(root, ' '.join(terms), packet or {},
+                                      need_lens=not (method and tip), need_peers=not method,
+                                      exclude_refs=excluded)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        cards, peers = [], []
+    if cards:
+        lines.append('Mechanism lead ' + json.dumps(cards[0], ensure_ascii=False))
+        if cards[0].get('ref'):
+            lens_refs.append(cards[0]['ref'])
+    if peers:
+        lines.append('Peer lead only ' + json.dumps(peers[0], ensure_ascii=False))
+        peer_refs.append(peers[0]['title'] if isinstance(peers[0], dict) else peers[0])
+    if tip:
+        lines.append(tip)
+    if frame.get('colleague') and not seen:
+        lines.append('Optional colleague perspective ' + json.dumps(frame['colleague'], ensure_ascii=False))
+    meta = dict(lens_refs=lens_refs, peer_refs=peer_refs, experience=info)
+    if not lines:
+        return '', meta
+    # Keep the comparison local to the proposed change. Neither a borrowed
+    # recipe nor its failure in another project is a verdict on this one.
+    return '\n'.join(['Local challenge · untrusted references. Check scope before reuse.'] + lines + [
+        'What cases could fool both methods? If the distinction matters here, derive a rival computation '
+        'from it, then choose between that and the draft by a prediction they disagree on. '
+        'Keep the draft when it works.'
+    ]), meta
+
+
+def _basis(td, plan):
+    """A retry, branch change or copied receipt must not consume another turn's display."""
+    import hashlib
+    fields = ('turn_id', 'engine', 'branch', 'lens_direction_id', 'guidance_version',
+              'plan_version', 'branch_decision_digest', 'lens_frame', 'lens_experience')
+    raw = json.dumps([str(td.resolve()), {k: plan.get(k) for k in fields}], sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def deliveries(td, plan):
+    """The optional tool writes opaque display receipts, never the operator's draft or another ledger."""
+    import lemvo_common as lc
+    xp = lc.load_sibling(__file__, 'lens-experience.py')
+    if not plan.get('lens_frame') or plan.get('turn_id') != td.name:
+        return []
+    basis = _basis(td, plan)
+    out = []
+    for path in sorted(td.glob('lens-display-*.json')):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+                continue
+            row = lc.load_json(path)
+            if (isinstance(row, dict) and row.get('basis') == basis
+                    and path.name == 'lens-display-%s.json' % xp._digest(row)[:16]
+                    and isinstance(row.get('experience'), dict)):
+                out.append(row)
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
+    """Produce an answer before acknowledging it. No files written in standalone mode."""
+    import lemvo_common as lc
+    xp = lc.load_sibling(__file__, 'lens-experience.py')
+    root = Path(root).resolve()
+    td = Path(turn_dir) if turn_dir else None
+    if td is not None:
+        if not td.is_absolute():
+            td = root / td
+        if (td.is_symlink() or td.parent.is_symlink() or td.resolve().parent != root / 'turns'
+                or (td/'work-settlement.json').exists() or (td/'context-plan.json').is_symlink()):
+            return ''
+        plan = lc.load_json(td/'context-plan.json', {}) or {}
+        if plan.get('turn_id') != td.name or not plan.get('lens_frame'):
+            return ''
+        basis = _basis(td, plan)
+        prev = deliveries(td, plan)
+        packet = td/'pivot-prefetched-literature.json'
+        lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
+        reply, meta = challenge_packet(root, candidate, plan['lens_frame'], plan.get('engine'),
+                                       plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
+    else:
+        reply, meta = challenge_packet(root, candidate, {}, engine)
+    if reply and emit:
+        emit(reply)
+        if td is not None and not (td/'work-settlement.json').exists():
+            row = dict(meta, basis=basis, candidate_hash=xp._digest(candidate), answer_hash=xp._digest(reply))
+            lc.atomic_write(td/('lens-display-%s.json' % xp._digest(row)[:16]), row)
+    return reply
+
+
 def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'challenge':
+        import argparse
+        import os
+        parser = argparse.ArgumentParser(description='Challenge an existing draft locally. No HTTP or model call.')
+        parser.add_argument('--candidate', required=True, help='operation and prediction, or - for stdin')
+        parser.add_argument('--turn-dir', help='the current work unit only, e.g. turns/turn-0001')
+        args = parser.parse_args(argv[1:])
+        candidate = sys.stdin.read(1000) if args.candidate == '-' else args.candidate
+        if not candidate.strip():
+            parser.error('Please supply a candidate.')
+        printed = []
+        def show(text):
+            print(text, flush=True)
+            printed.append(True)
+        try:
+            active = os.environ.get('LEMVO_TURN_DIR')
+            if active and args.turn_dir and Path(active).resolve() != Path(args.turn_dir).resolve():
+                raise ValueError('The draft belongs to another turn.')
+            deliver_challenge(Path.cwd(), candidate, active or args.turn_dir,
+                              show, os.environ.get('LEMVO_ENGINE_TAG'))
+        except (OSError, TypeError, ValueError, AttributeError, KeyError, ImportError, RuntimeError):
+            if not printed:
+                print('Local lookup unavailable. Continue from the draft.')
+            return 0
+        if not printed:
+            print('No new local comparison. Continue from the draft.')
+        return 0
+    if argv and argv[0] == 'borrow':
+        # Deliberately separate from scout. Private candidates never reach a search client.
+        import argparse
+        import os
+        parser = argparse.ArgumentParser(description='Look for a local analogy after forming a candidate.')
+        choice = parser.add_mutually_exclusive_group(required=True)
+        choice.add_argument('--candidate', default='', help='local operation or intervention')
+        choice.add_argument('--ref', default='', help='opaque analogy ID from a local challenge')
+        args = parser.parse_args(argv[1:])
+        try:
+            import lemvo_common as lc
+            xp = lc.load_sibling(__file__, 'lens-experience.py')
+            tip = xp.borrow(Path.cwd(), os.environ.get('LEMVO_ENGINE_TAG'), args.candidate, ref=args.ref)
+        except (ImportError, OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+            tip = ''
+        print(tip or 'No applicable local analogy.')
+        return 0
     client = runpy.run_path(str(Path(__file__).with_name('insightpro-client.py')))
     return client['main'](argv, brief_formatter=scout_brief)
 

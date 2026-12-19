@@ -27,7 +27,7 @@ mkdir -p "$FH/$CFG/skills/pre-skill" "$FH/$CFG/$INJECT"
 echo "pre-original" > "$FH/$CFG/skills/pre-skill/SKILL.md"
 run_install $FH $FH/bin:/usr/bin:/bin > /dev/null 2>&1
 [ -d "$FH/$CFG/skills/intro-drafter" ] || { bad "A: baseline install"; exit 1; }
-for tpl in lemvo-run.sh autoloop-reference.sh autoloop-helper.py lemvo_common.py runtime-idle.py job-events.py work-unit.py research-strategy.py research-evidence.py research-brief.py research-colleague.py paper-search.py insightpro-client.py peer-catalog.py lemvo-lens.py lemvo-peers.py paper-pipeline.py; do
+for tpl in lemvo-run.sh autoloop-reference.sh autoloop-helper.py lemvo_common.py runtime-idle.py job-events.py work-unit.py research-strategy.py research-evidence.py research-brief.py research-colleague.py paper-search.py insightpro-client.py peer-catalog.py lemvo-lens.py lemvo-peers.py paper-pipeline.py experience-store.py lens-experience.py; do
   [ -f "$FH/$CFG/skills/research-orchestrator/templates/$tpl" ] || { bad "A: missing template $tpl"; exit 1; }
 done
 [ -f "$FH/$CFG/skills/research-orchestrator/references/macro-strategy.md" ] || { bad "A: missing reference macro-strategy.md"; exit 1; }
@@ -38,7 +38,10 @@ grep -q "按事务清单回滚" "$LOGDIR/a.log" && grep -q "回滚完成且已�
   && ok "A: rollback triggered with verification" || bad "A: rollback triggered with verification"
 grep -q "pre-original" "$FH/$CFG/skills/pre-skill/SKILL.md" \
   && ok "A: original restored" || bad "A: original restored"
-rm -rf $FH
+# The deliberately read-only fixture can also be mirrored in the backup.
+# Restore directory permissions inside this disposable home after checking rollback.
+find "$FH" -type d -exec chmod u+w {} +
+rm -rf -- "$FH" || exit 1
 
 # ── B: relative symlink preserved ──
 FH=$(mktemp -d); STUB $FH

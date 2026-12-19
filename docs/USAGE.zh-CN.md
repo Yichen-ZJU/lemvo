@@ -2,7 +2,7 @@
 
 [English](USAGE.md) · **简体中文** · [英文主页](../README.md) · [中文主页](../README.zh-CN.md)
 
-本指南适用于 **Lemvo 3.8.4** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
+本指南适用于 **Lemvo 4.0** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
 
 安装技能后，可以直接在终端助手里对话。需要在离开电脑后继续推进，再按[常驻控制器](#controller)一节启动后台工作。
 
@@ -171,7 +171,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 
 ### 新结果回来，怎样让它继续构思？
 
-Orchestrator 负责把目标、可比结果和原始记录交到下一轮。Lens 在开题和收到新证据时都能参与构思，优先利用已有机制卡和同行线索。研究者可以换一种提问方式、检验原先默认的前提，或从其他领域借用机制。同一轮就能把想法落实到方法和实验，通常无需另外召集评审。
+Orchestrator 负责把目标、可比结果和原始记录交到下一轮。Lens 在开题和收到新证据时都能参与构思，先独立提出方法，再参照机制卡和同行线索。研究者可以换一种提问方式、检验原先默认的前提，或从其他领域借用机制。同一轮就能把想法落实到方法和实验，通常无需另外召集评审。
 
 以 Visual OPD 为例，假设学生的得分提高，答完率也提高了。可以这样接着问。
 
@@ -209,6 +209,22 @@ python3 "$STRAT" check-dup --root . --family blur --config-json '{"sigma":0.8,"s
 ---
 
 <a id="5-文献检索工具paper-searchpy-与-arxiv-mcp"></a>
+<a id="lens-4"></a>
+
+### 先独立构思，再用近邻工作挑战初稿
+
+在已有课题中直接说「先根据已有结果提出一个改动，说明什么观察会让你改变看法。再和最接近的方法比较，挑一个能区分两种解释的实验。」开放研究里，工作单会提供本地查阅入口。无需为每个实验单独启动一位评审。明确的复现与确认任务仍按原约定执行。
+
+也可以在项目目录使用第 4 节设置的 `T` 手动查看本机线索。
+
+```bash
+python3 "$T/lemvo-lens.py" challenge --candidate "Select papers by unanswered questions. Changing only the evidence should change the selection."
+```
+
+查询本身不联网。已有论文笔记或检索缓存时才可能出现同行参照。未命中时可继续构思，或在下一节用公开词检索。手动查询不会改变实验结果。工具返回的文字会占用当前模型上下文。
+
+可选的[跨项目经验库](../codex/skills/research-orchestrator/references/lens-experience.md)默认关闭。要共享时，先在项目外配置允许读取、提供经验的项目及引擎，设置 `LEMVO_EXPERIENCE_SPACE` 并执行 `python3 "$T/experience-store.py" build`。`shadow` 只检查匹配，确认合适后改为 `on`。旧项目的实测结果不能充当当前项目的证据。即使不启用经验库，Lens 也会使用当前研究的对照记录。
+
 <a id="research-tools"></a>
 
 ## 5. Lemvo Lens、Lemvo Peers 与全文检索

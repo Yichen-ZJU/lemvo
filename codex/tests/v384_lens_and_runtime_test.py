@@ -286,7 +286,9 @@ class LemvoV384Test(unittest.TestCase):
         # First turn: de-anchored reflection fires (no stale prefetch); settle to consume reflection.
         td1, p1, pr1 = self._prepare('p1')
         self.assertTrue(p1['deanchored_reflection'])
-        self.assertIn('relative activation steering', pr1)
+        self.assertNotIn('relative activation steering', pr1)
+        self.assertIn('relative activation steering', lens.deliver_challenge(
+            Path.cwd(), 'Use activation steering to preserve evidence', td1, lambda _: None))
         self._settle(td1, {'status': 'completed', 'summary': 'Checked reflection'})
 
         # Second turn: direction_pivot_suggested still true with Peers hits; saved Lens card still surfaced if not already excluded,
@@ -297,7 +299,9 @@ class LemvoV384Test(unittest.TestCase):
             exp_row('r2', 0.48, direction_id='D1'),
         )
         td2, p2, pr2 = self._prepare('p2')
-        self.assertIn('relative activation steering', pr2)
+        self.assertNotIn('relative activation steering', pr2)
+        self.assertIn('relative activation steering', lens.deliver_challenge(
+            Path.cwd(), 'Use activation steering to preserve evidence', td2, lambda _: None))
 
     # --- P1: Explicit Discovery re-opening, crash safety, one-shot consumption & user override ---
     def test_explicit_discovery_reopen_scrubs_anchors_consumes_once_and_respects_user(self):

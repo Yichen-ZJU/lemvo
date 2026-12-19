@@ -1,3 +1,10 @@
+# 4.0.0 - 2026-12-20
+
+- Lens Discovery and Evolution start a method from the project's own constraints and observations. An optional local `challenge` lookup compares a draft with a Peers method and a scoped observation from an authorized project. An explicit `borrow` can retrieve the earlier approach.
+- Compare runs across seeds and references in one read-only view. Separate paired comparisons, unpaired references and conflicting records. Keep the original ledger and wake-up identities intact.
+- Cross-project experience is off by default. Build an offline index from approved notes, restrict it by project and engine, inspect matches in shadow mode, and withdraw obsolete material. No extra agent, approval step or background model loop.
+- Only settle an actual display after a promoted turn. Preserve scoped predictions, pending comparisons and the researcher's ability to keep a useful method.
+
 # 3.8.4 - 2026-12-17
 
 - Share one review record across Lens Discovery, direction supervision and fresh reflection. Deliver new measurements without resetting the session for every flat seed.

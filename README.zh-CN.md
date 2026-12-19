@@ -5,9 +5,15 @@
 
 <p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">研究案例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">构思方法</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="docs/USAGE.zh-CN.md">使用教程</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a> &nbsp;·&nbsp; <a href="#wechat">微信用户群</a></p>
 
-**Lemvo 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 你可以交给它一个问题、一篇论文，或一组没跑完的实验。内循环负责写代码、跑对照，外循环根据实测结果重新判断哪种解释站得住、下一步该改什么。
+**Lemvo 4.0 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 给它一个问题、一篇论文，或一组没跑完的实验。内循环写代码、跑对照，外循环用新结果重新判断，哪种解释还站得住，下一步该改什么。
 
-[从零开始](docs/USAGE.zh-CN.md#first-project) · [拿到结果后怎么继续](docs/USAGE.zh-CN.md#result-to-method) · [根据评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [3.8.4 更新记录](CHANGELOG.md)
+[体验 4.0 交互演示](https://yichen-zju.github.io/lemvo/?lang=zh#release) · [从零开始](docs/USAGE.zh-CN.md#first-project) · [启用跨项目经验](docs/USAGE.zh-CN.md#lens-4) · [按评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [更新记录](CHANGELOG.md)
+
+## 一个观察，怎么变成一种方法？
+
+假如只能读三篇论文，相关性最高的两篇却都在讲同一件事。按主题去重看似合理，可如果其中一篇测了运行成本呢？**主题相近，提供的证据可能不同。** 于是有了另一种选法，每选一篇就划掉它能回答的问题，优先补齐还缺的证据。
+
+4.0 把这样的推敲放进研究过程。**Lens** 先从本题出发，提出改动和预测。**Peers** 找到相近方法，帮助定位两者共用的假设。开启[跨项目经验](codex/skills/research-orchestrator/references/lens-experience.md)后，Lens 还可以借用旧研究中容易混淆的现象和区分它们的对照。**Orchestrator** 再把值得验证的分歧带到下一次实验。跨项目经验默认关闭，只有获准分享的材料才会进入检索。
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>

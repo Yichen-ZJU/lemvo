@@ -2,7 +2,7 @@
 
 **English** · [简体中文](USAGE.zh-CN.md) · [Repository Home](../README.md) · [中文主页](../README.zh-CN.md)
 
-This guide covers **Lemvo 3.6** for Claude Code and Codex CLI. It explains how to start a study, use Lemvo Lens and Lemvo Peers, interpret results and run experiments across turns. Each CLI has 114 skills.
+This guide covers **Lemvo 4.0** for Claude Code and Codex CLI. It explains how to start a study, use Lemvo Lens and Lemvo Peers, interpret results and run experiments across turns. Each CLI has 114 skills.
 
 ---
 
@@ -144,13 +144,29 @@ The last command compares an example configuration with existing records. For re
 
 ### Reading the recommendations
 
-Lemvo 3.6 defaults to `advisory` for `macro_review_mode` and `idea_checkpoint_mode`. The PI arbiter and ideation tournament are off by default. Earlier projects can retain explicit settings in `.lemvo-strategy-policy.json`.
+Lemvo 4.0 defaults to `advisory` for `macro_review_mode` and `idea_checkpoint_mode`. The PI arbiter and ideation tournament are off by default. Earlier projects can retain explicit settings in `.lemvo-strategy-policy.json`.
 
 Tier labels (`T0`–`T3`), repeated diagnostics, proxy scale and plateaus help identify where work may be stuck. They do not impose a universal sequence of experiment sizes. New results can justify a different mechanism, a stronger comparison, another diagnostic, or a draft. Explicit replication and confirmation protocols still apply. See [research decisions](../codex/skills/research-orchestrator/references/macro-strategy.md) and [task handoffs](../codex/skills/research-orchestrator/references/work-units.md).
 
 ---
 
 <a id="5-literature-retrieval-paper-searchpy--arxiv-mcp"></a>
+<a id="lens-4"></a>
+
+### Design a method before consulting other projects
+
+Ask Lemvo to propose an operation from the current results, predict when it should help and compare it with the closest implementation. The next test should expose where the predictions differ. In an open study, the work unit provides a local lookup. A requested replication or confirmation keeps its original protocol.
+
+You can also try it manually from your project, using `T` from section 4.
+
+```bash
+python3 "$T/lemvo-lens.py" challenge --candidate "Select papers by unanswered questions. Changing only the evidence should change the selection."
+```
+
+The command uses local material. A match depends on the papers or notes already available. An empty result leaves you free to proceed or look up public terms in section 5. The lookup starts no model of its own. Its output still uses context in your current session.
+
+[Cross-project experience](../codex/skills/research-orchestrator/references/lens-experience.md) is off by default. To opt in, set `LEMVO_EXPERIENCE_SPACE` to a private configuration outside your projects, authorize source, target and engine, then run `python3 "$T/experience-store.py" build`. Use `shadow` to inspect matching before switching to `on`. Source observations can suggest a test. Your project's own results determine what it can claim.
+
 <a id="research-tools"></a>
 
 ## 5. Lemvo Lens, Lemvo Peers and full-text retrieval

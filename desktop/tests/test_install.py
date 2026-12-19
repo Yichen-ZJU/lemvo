@@ -56,6 +56,8 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(p.returncode,0,p.stderr)
                 installed=dest/'fixture-work-unit-runtime'
                 self.assertEqual((installed/'templates/work-unit.py').read_bytes(),helper.read_bytes())
+                for name in ('experience-store.py', 'lens-experience.py'):
+                    self.assertEqual((installed/'templates'/name).read_bytes(),(original/'templates'/name).read_bytes())
                 reference=Path('references/work-units.md')
                 self.assertEqual((installed/reference).read_bytes(),(original/reference).read_bytes())
                 help_result=subprocess.run([sys.executable,str(installed/'templates/work-unit.py'),'--help'],

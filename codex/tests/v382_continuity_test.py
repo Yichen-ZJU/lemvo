@@ -109,6 +109,10 @@ class Continuity(unittest.TestCase):
             write_ledger(*rows)
             td, plan, _ = self.prepare(1)
             self.assertEqual(plan['colleague_usage']['input_tokens'], 123)
+            lens = load('lemvo-lens')
+            self.assertNotIn('Compare matched subsets.', (td/'prompt.md').read_text(encoding='utf8'))
+            self.assertIn('Compare matched subsets.', lens.deliver_challenge(
+                Path.cwd(), 'separate subsets using a local representation', td, lambda _: None))
             self.settle(td, contribution_update={'missing_evidence': ['Need stronger baseline']})
             td, plan, prompt = self.prepare(2)
             self.assertTrue(plan['colleague_cached'])
@@ -478,6 +482,9 @@ class Continuity(unittest.TestCase):
         t, _, first = self.prepare('a')
         self.assertIn('LENS EVOLUTION', first)
         self.assertIn('manipulable', first)
+        self.assertNotIn('recover missing coordinates', first)
+        first = load('lemvo-lens').deliver_challenge(
+            Path.cwd(), 'recover coordinates from geometry under occlusion', t, lambda _: None)
         self.assertIn('recover missing coordinates', first)
         self.assertIn('occlusion breaks correspondence', first)
         self.assertIn('Geometry benchmark', first)

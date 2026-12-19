@@ -501,7 +501,7 @@ class LemvoV36Tests(unittest.TestCase):
             (root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in exps), encoding='utf-8')
 
             snap = self.strategy.analyze(root)
-            self.assertEqual(snap['strategy_version'], '3.8.4')
+            self.assertEqual(snap['strategy_version'], '4.0.0')
             self.assertEqual(snap['direction_frontier']['active_direction']['public_query'], 'visual contrastive decoding object hallucination')
             self.assertTrue(snap['direction_pivot_suggested'])
 
@@ -527,10 +527,15 @@ class LemvoV36Tests(unittest.TestCase):
             self.assertNotIn('SECRET_PRIVATE_LESSON_ABC', joined_reqs)
             self.assertNotIn('SECRET_EXIT_TOKEN_999', joined_reqs)
 
-            # Prompt carries compact valid JSON with BOTH InsightPro entry IDs AND accepted peers AND exact turn path
+            # Keep the location visible but deliver mechanisms and peer titles only after a draft.
             self.assertIn('turns/t_piv/pivot-prefetched-literature.json', prompt_txt.replace('\\', '/'))
-            self.assertIn('domain-shift-adaptation-I0468', prompt_txt)
-            self.assertIn('The Mirage of Performance Gains', prompt_txt)
+            self.assertNotIn('domain-shift-adaptation-I0468', prompt_txt)
+            self.assertNotIn('The Mirage of Performance Gains', prompt_txt)
+            lens = _load_tpl('lemvo-lens.py', 'turn_lens')
+            reply = lens.deliver_challenge(root, 'Matched counterfactual pairs isolate spurious prior shift '
+                                           'from visual grounding in contrastive decoding', td)
+            self.assertIn('domain-shift-adaptation-I0468', reply)
+            self.assertIn('The Mirage of Performance Gains', reply)
             self.assertIn('--lens-status checked_hits --lens-checked', prompt_txt)
 
     def test_chinese_only_project_skips_external_api_without_leaking_or_failing(self):
@@ -583,7 +588,10 @@ class LemvoV36Tests(unittest.TestCase):
                 prompt_txt = (td / 'prompt.md').read_text(encoding='utf-8')
             finally:
                 os.chdir(old_cwd)
-            self.assertIn('The Mirage of Performance Gains', prompt_txt)
+            self.assertNotIn('The Mirage of Performance Gains', prompt_txt)
+            lens = _load_tpl('lemvo-lens.py', 'turn_lens')
+            self.assertIn('The Mirage of Performance Gains', lens.deliver_challenge(
+                root, 'contrastive decoding to mitigate object hallucinations', td))
             # Must NOT claim --insightpro-checked when InsightPro was disabled!
             self.assertIn('--lens-status not_checked', prompt_txt)
             self.assertNotIn('--lens-checked', prompt_txt)
@@ -939,7 +947,7 @@ class LemvoV36Tests(unittest.TestCase):
                 prompt_txt = (td / 'prompt.md').read_text(encoding='utf-8')
             finally:
                 os.chdir(old_cwd)
-            self.assertIn('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected: literature/scout-initial.md)', prompt_txt)
+            self.assertIn('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected)', prompt_txt)
             self.assertNotIn('OPEN-EXPLORATION SCOUTING WORKFLOW', prompt_txt)
 
             # Doctor check detects missing insightpro-client.py / peer-catalog.py in an isolated copy

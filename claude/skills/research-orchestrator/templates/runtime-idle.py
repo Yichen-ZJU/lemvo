@@ -192,6 +192,7 @@ _LEMVO_INFRA_TOKENS = frozenset((
     'lemvo-run.sh', 'autoloop-reference.sh', 'autoloop-helper.py', 'runtime-idle.py',
     'runtime-support.py', 'runtime-contract.py', 'job-events.py', 'event-wait.py',
     'native-event-owner.py', 'work-unit.py', 'research-strategy.py', 'research-evidence.py', 'research-brief.py', 'paper-search.py',
+    'experience-store.py', 'lens-experience.py',
     'runtime-heartbeat.py', 'run_tests.sh',
 ))
 _EXCLUDED_BINS = frozenset((

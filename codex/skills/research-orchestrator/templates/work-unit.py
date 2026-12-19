@@ -487,22 +487,51 @@ def _research_view(fixed, locked, active, pending, strategy, previous):
                 evidence_id=facts.get('evidence_id'))
 
 
-def _prompt_evidence(brief):
-    view = {k:v for k,v in brief.items() if k not in ('evidence_id', 'unassigned_reports', 'last_observation')}
+def _prompt_evidence(brief, omit_recent=False, covered_scopes=None):
+    view = {k: v for k, v in brief.items() if k not in ('evidence_id', 'unassigned_reports', 'last_observation')}
     # A configured tolerance is not a measurement of sampling uncertainty.
     if view.get('series'):
-        view['series'] = [{k:v for k,v in group.items()
-                           if k not in ('n', 'breakthroughs', 'noise_band', 'observed_advances')}
-                          for group in view['series']]
+        drop_keys = ('n', 'breakthroughs', 'noise_band', 'observed_advances') + (('recent',) if omit_recent else ())
+        covered = set(covered_scopes or ())
+        series_out = []
+        for group in view['series']:
+            if covered and isinstance(group, dict):
+                sc = group.get('scope') or ()
+                if len(sc) >= 3 and (str(sc[1]).lower(), str(sc[2]).lower()) in covered:
+                    continue
+            series_out.append({k: v for k, v in group.items() if k not in drop_keys})
+        if series_out:
+            view['series'] = series_out
+        else:
+            view.pop('series', None)
     return view
 
 
-def _receipt_preview(receipts):
+def _receipt_preview(receipts, covered_keys=None, receipt_keys=None):
     """Bound each observation separately. No sliced JSON or silent tail loss."""
+    covered = set(covered_keys or ())
     rows = []
     for i, item in enumerate(receipts):
+        st = str(item.get('status') or '').strip().lower()
+        keys = receipt_keys[i] if receipt_keys else None
+        # The run_id on a batch envelope can be just its last arm. Fold only
+        # when every observation in this precise delivery has a shown group.
+        if (keys and keys.issubset(covered)
+                and st in ('succeeded', 'completed', 'milestone')
+                and not item.get('has_retraction')
+                and not item.get('measurement_notice')
+                and not item.get('unverified_exit')):
+            record = {k: item[k] for k in (
+                'run_id', 'attempt_uid', 'attempt_id', 'trigger', 'status',
+                'exit_code', 'result_file', 'done_file', 'delivery_batch_id', 'milestone_count',
+            ) if k in item}
+            record['in_comparison_view'] = True
+            rows.append(record)
+            continue
         record = {k: v for k, v in item.items() if k != 'event_key'}
-        if len(_ev.canonical(record)) > max(450, 4700 // max(1, len(receipts))):
+        if item.get('measurement_notice'):
+            record['read_full'] = 'work-unit.json#delivered_receipts[%d]' % i
+        elif len(_ev.canonical(record)) > max(450, 4700 // max(1, len(receipts))):
             record = {k: str(item[k])[:110] for k in
                       ('run_id', 'attempt_id', 'status', 'trigger', 'has_retraction', 'milestone_count')
                       if k in item}
@@ -511,9 +540,20 @@ def _receipt_preview(receipts):
     return _ev.canonical(rows)
 
 
+def _receipt_payload(receipt):
+    # job-events may store only the terminal envelope in result and the
+    # actual measurements in metrics.result. Never walk arbitrary arrays
+    # (predictions, samples, etc.) or infer arms from the envelope's ID.
+    payload = receipt.get('milestones') or receipt.get('result')
+    nested = _ev.obj(receipt.get('metrics')).get('result')
+    if isinstance(nested, list) and not isinstance(payload, list):
+        return nested
+    return payload
+
+
 def _receipt_rows(receipt):
     """Accept controller envelopes and historical inline lists without mixing arms."""
-    payload = receipt.get('milestones') or receipt.get('result')
+    payload = _receipt_payload(receipt)
     batch = isinstance(payload, list)
     unusable = _ev.invalid(receipt) or _ev.pending(receipt) or receipt.get('unverified_exit')
     rows = []
@@ -540,16 +580,16 @@ def _receipt_rows(receipt):
     return rows
 
 
-def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None):
+def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None, include_ledger=False):
     """Resolve the receipt preview, comparison index and prior note against one read-only view."""
     smod = _load_strategy_module()
     invalid_ids = {str(r) for k in ('retracted_ids', 'retracted_run_ids')
                    for r in (_ev.obj(strategy).get(k) or ()) if r}
     if ledger_rows is None:
-        if not receipts and isinstance(strategy, dict) and 'retracted_ids' in strategy:
+        if not receipts and not include_ledger and isinstance(strategy, dict) and 'retracted_ids' in strategy:
             return dict(rows=[], ledger=[], receipts=[], invalid_ids=invalid_ids)
         try:
-            ledger_rows = smod.load_experiments(Path(root)) if smod else []
+            ledger_rows = smod.load_experiments(Path(root)) if (smod and root is not None) else []
         except (OSError, ValueError, TypeError):
             ledger_rows = []
     uid = _ev.project_uid(root) if root else ''
@@ -561,14 +601,30 @@ def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None):
         records = [r if r.get('project_uid') else dict(r, project_uid=uid)
                    for r in records if not r.get('project_uid') or r['project_uid'] == uid]
     if smod and delivered:
+        before_merge = records
         records = smod._consolidate_records(records)
+        # A correction may arrive in this delivery before the old ledger is
+        # updated. Retain aliases of replaced rows for stale summary filtering.
+        if any(row.get('observation_uid') and row.get('revision') for row in delivered):
+            versions = {_ev._projection_uid(r): _ev.finite(r.get('revision')) or 0
+                        for r in records if r.get('observation_uid')}
+            for row in before_merge:
+                if row.get('observation_uid') and versions.get(_ev._projection_uid(row), 0) > (
+                        _ev.finite(row.get('revision')) or 0):
+                    invalid_ids.update(_ev.run_ids(row))
     index = _ev.index_records(records)
     for row in records:
         if _ev.invalid(row):
             invalid_ids.update(_ev.run_ids(row))
-    rows, previews, replaced = {}, [], set()
+        for key in ('retracts', 'retracted_exp_id', 'retracted_exp_ids', 'invalidates'):
+            aliases = row.get(key)
+            if aliases:
+                invalid_ids.update(str(alias).strip() for alias in
+                                   (aliases if isinstance(aliases, (tuple, list)) else [aliases]) if alias)
+    rows, previews, replaced, receipt_keys = {}, [], set(), []
     for receipt, batch in zip(receipts, batches):
-        stale = False
+        stale, keys = False, set()
+        payload = _receipt_payload(receipt)
         for original in batch:
             if uid and original.get('project_uid') not in (None, '', uid):
                 stale = True
@@ -583,6 +639,10 @@ def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None):
                 invalid_ids.update(_ev.run_ids(original))
             replaced.update(id(r) for r in mirrors)
             rows[_ev.digest(current)] = current
+            keys.add(_ev.row_key(current))
+        # Non-record entries and unresolved rows keep their source visible.
+        complete = not stale and (not isinstance(payload, list) or len(batch) == len(payload))
+        receipt_keys.append(keys if complete else None)
         if stale:
             # Retain receipt identity and error state. Full records remain on disk for diagnosis.
             receipt = {k: receipt[k] for k in ('run_id', 'attempt_uid', 'trigger', 'status',
@@ -594,7 +654,130 @@ def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None):
     effective = [{k: v for k, v in row.items() if k not in ('_ambiguous_reference', '_reference_error')}
                  for row in rows.values()]
     return dict(rows=effective, ledger=[r for r in records if id(r) not in replaced] + effective,
-                receipts=previews, invalid_ids=invalid_ids)
+                receipts=previews, invalid_ids=invalid_ids, receipt_keys=receipt_keys)
+
+
+def _display_projection(root, receipts, strategy, include_ledger=True):
+    """Use one set of observations for the terminal index and the rest of the handoff."""
+    strategy = strategy or {}
+    brief = strategy.get('evidence_brief') or {}
+    delivery = _delivery_evidence(root, receipts, strategy, include_ledger=include_ledger)
+    focus = {alias for row in delivery['rows'] for alias in _ev.run_ids(row)}
+    focus.update(_ev._row_label(row) for row in delivery['rows'])
+    view = _ev.comparison_view(
+        delivery['ledger'], invalid_ids=delivery['invalid_ids'], focus_ids=focus,
+        active_direction=(strategy.get('direction_frontier') or {}).get('active_direction_id'),
+        primary_scope=(brief.get('series') or [{}])[0].get('scope'),
+    )
+    for conflict in view.get('conflicts') or ():
+        delivery['invalid_ids'].update(conflict['ids'])
+    if brief.get('implementation_issues'):
+        # The ledger may have received the candidate before its comparator.
+        # The combined view verifies links against both sources.
+        delivery['resolved_links'] = {
+            (row['id'], row['resolved_reference']) for group in view['groups']
+            for row in group['rows'] if row.get('resolved_reference')}
+    return delivery, view, focus
+
+
+def _display_brief(brief, delivery):
+    """A pre-receipt summary may still quote a withdrawn observation or its baseline.
+
+    Do not edit the strategy snapshot or recompute either event fingerprint.
+    Raw surviving observations remain in the comparison view even when their
+    former comparison is no longer meaningful.
+    """
+    invalid_ids = delivery.get('invalid_ids') or set()
+    links = delivery.get('resolved_links')
+    if not (invalid_ids or links):
+        return brief
+
+    def stale(row):
+        if not isinstance(row, dict):
+            return False
+        names = [row.get('id'), row.get('paired_with')]
+        for field in ('reference', 'best_observed'):
+            item = row.get(field)
+            if isinstance(item, (list, tuple)) and item:
+                names.append(item[0])
+        return any(str(name) in invalid_ids or str(name).partition('@')[0] in invalid_ids
+                   for name in names if name)
+
+    visible = dict(brief)
+    if links and brief.get('implementation_issues'):
+        visible['implementation_issues'] = [
+            item for item in brief['implementation_issues']
+            if not (item.get('reason') in ('unknown_reference', 'ambiguous_reference', 'invalid_reference')
+                    and item.get('keys') and (item.get('exp_id'), item['keys'][0]) in links)]
+    if not invalid_ids:
+        return visible
+    for key in ('notable_contrasts', 'latest_qualitative', 'unassigned_reports'):
+        if key in brief:
+            visible[key] = [item for item in brief[key] if not stale(item)]
+    if stale(brief.get('last_observation')):
+        visible.pop('last_observation', None)
+    if 'series' in brief:
+        series = []
+        for entry in brief['series']:
+            if stale(entry) or stale(entry.get('latest')):
+                continue
+            # Bare recent values have no source identifiers for a correction.
+            current = dict(entry)
+            current.pop('recent', None)
+            if current.get('diagnostic_highlights'):
+                current['diagnostic_highlights'] = [d for d in current['diagnostic_highlights'] if not stale(d)]
+            series.append(current)
+        visible['series'] = series
+    return visible
+
+
+def _comparable_receipt_summary_with_meta(receipts, ledger_rows=None, delivery=None,
+                                          full_view=None, max_groups=4, max_chars=2400,
+                                          detail_path='work-unit.json#comparison_view'):
+    """Order-invariant, cross-seed-aware display of delivered comparable observations.
+
+    Computes the FULL structured groups before prompt truncation (zero silent 4-group loss),
+    preserves exact 3.8.4 single-seed compatibility, and never fabricates implicit pairings.
+    """
+    if delivery is None:
+        delivery = _delivery_evidence(None, [r for r in receipts or () if isinstance(r, dict)],
+                                      ledger_rows=ledger_rows or [])
+    valid = delivery.get('rows') or []
+    if not valid:
+        return [], [], [], set()
+    delivered_ids = set()
+    for row in valid:
+        delivered_ids.update(_ev.run_ids(row))
+        lbl = str(row.get('exp_id') or row.get('run_id') or row.get('arm_id') or row.get('name') or '').strip()
+        if lbl:
+            delivered_ids.add(lbl)
+    if full_view is None:
+        cv = _ev.comparison_view(
+            delivery.get('ledger') or [],
+            invalid_ids=delivery.get('invalid_ids'),
+            focus_ids=delivered_ids,
+            require_eval_contract=False,
+        )
+    else:
+        cv = full_view
+    # Select ALL groups touching any delivered observation (compute first, truncate only when rendering).
+    rcpt_groups = []
+    for g in cv.get('groups') or ():
+        row_ids_in_g = {str(rd.get('id') or '') for rd in (g.get('rows') or ())}
+        if g.get('has_focus') or (delivered_ids and (row_ids_in_g & delivered_ids)):
+            rcpt_groups.append(g)
+    if not rcpt_groups:
+        return [], [], [], set()
+    sub_view = dict(cv, groups=rcpt_groups, total_groups=len(rcpt_groups), conflicts=[])
+    lines, shown_keys, _ = _ev.render_comparison_view(
+        sub_view, max_groups=max_groups, max_chars=max_chars,
+        detail_path=detail_path, compat_single_seed=True,
+        focus_ids=delivered_ids,
+    )
+    shown_set = set(shown_keys)
+    covered_keys = {rd['measurement_key'] for g in rcpt_groups if g.get('group_key') in shown_set
+                    for rd in g.get('rows') or () if rd.get('measurement_key')}
+    return lines, rcpt_groups, shown_keys, covered_keys
 
 
 def _comparable_receipt_summary(receipts, ledger_rows=None, delivery=None):
@@ -604,117 +787,9 @@ def _comparable_receipt_summary(receipts, ledger_rows=None, delivery=None):
     Only computes paired differences when a record declares an explicit, unambiguous
     compatible reference resolvable via research-evidence.py.
     """
-    if delivery is None:
-        delivery = _delivery_evidence(None, [r for r in receipts or () if isinstance(r, dict)],
-                                      ledger_rows=ledger_rows or [])
-    valid = delivery['rows']
-    if not valid:
-        return [], []
-    index = _ev.index_records(delivery['ledger'])
-    groups = {}
-    for row in valid:
-        view = _ev.evaluation_view(row)
-        contract = str(_ev.field(view, 'eval_contract') or '')
-        split = str(_ev.field(view, 'split') or '')
-        metric_name = str(_ev.field(view, 'metric_name') or '')
-        if not (contract and split and metric_name):
-            continue
-        # Missing conditions form their own scope. They cannot bridge two different sample sizes.
-        scope_key = (contract, split, metric_name, _ev.canonical(
-            [_ev.field(view, *axis) for axis in _ev.COMPARISON_AXES]))
-        groups.setdefault(scope_key, []).append((row, view))
-
-    lines = []
-    structured = []
-    for scope_key in sorted(groups.keys()):
-        contract, split, metric_name, _ = scope_key
-        sg = groups[scope_key]
-        # Consistent ordered metric columns: primary metric ALWAYS first, then sorted secondary metrics
-        extra_keys = set()
-        for row, _ in sg:
-            for k, v in _ev.obj(_ev.field(row, 'metrics')).items():
-                if k != metric_name and _ev.finite(v) is not None:
-                    extra_keys.add(str(k))
-        cols = [metric_name] + sorted(extra_keys)[:5]
-
-        # Deterministic row ordering: explicit reference targets first, then lexical ID
-        explicit_targets = set()
-        for row, _ in sg:
-            rid = _ev.reference_id(row)
-            if rid:
-                ref_row, err = _ev.resolve_record(index, rid, row)
-                if not err and ref_row is not None:
-                    explicit_targets.add(str(ref_row.get('exp_id') or ref_row.get('run_id') or ''))
-
-        def _row_label(r):
-            return str(r.get('exp_id') or r.get('run_id') or r.get('arm_id') or r.get('name') or 'obs')[:80]
-
-        def _row_metrics(r):
-            m = _ev.obj(_ev.field(r, 'metrics'))
-            vals = {}
-            for c in cols:
-                v = (_ev.measurement_view(r) or {}).get('value') if c == metric_name else _ev.finite(m.get(c))
-                if v is None and c in m:
-                    v = _ev.finite(m.get(c))
-                vals[c] = v
-            return vals
-
-        ordered = sorted(sg, key=lambda pair: (0 if _row_label(pair[0]) in explicit_targets else 1,
-                                                _row_label(pair[0]), _ev.canonical(pair[0])))
-        # Shared condition tags (uniform across subgroup)
-        conds = []
-        for label, keys in (('n', _ev.AXES[1]), ('seed', ('seed', 'eval_seed'))):
-            vals = []
-            for _, vw in ordered:
-                val = _ev.field(vw, *keys)
-                if val is not None:
-                    vals.append(str(val))
-            if vals and len(set(vals)) == 1 and len(vals) == len(ordered):
-                conds.append('%s=%s' % (label, vals[0]))
-        header_parts = [contract, split] + conds
-        header = ' | '.join(header_parts)
-
-        row_strs = []
-        row_docs = []
-        explicit_diffs = []
-        for row, _ in ordered:
-            lbl = _row_label(row)
-            vals = _row_metrics(row)
-            val_str = ', '.join(
-                '%s=%.5g' % (c, vals[c]) if vals.get(c) is not None else '%s=?' % c
-                for c in cols
-            )
-            row_strs.append('%s (%s)' % (lbl, val_str))
-            row_docs.append({'id': lbl, 'metrics': vals})
-            ref_id = _ev.reference_id(row)
-            if ref_id:
-                ref_row, err = _ev.resolve_record(index, ref_id, row)
-                if err == 'ambiguous_reference':
-                    explicit_diffs.append('%s vs %s: ambiguous_reference' % (lbl, ref_id))
-                elif (not err and ref_row is not None and _ev.reference_matches(row, ref_row)
-                      and all(_ev.field(ref_row, key) is not None for key in ('eval_contract', 'split', 'metric_name'))):
-                    ref_vals = _row_metrics(ref_row)
-                    ref_lbl = _row_label(ref_row)
-                    deltas = []
-                    for c in cols:
-                        if vals.get(c) is not None and ref_vals.get(c) is not None:
-                            deltas.append('%s %+.5g' % (c, vals[c] - ref_vals[c]))
-                    if deltas:
-                        explicit_diffs.append('%s minus %s: %s' % (lbl, ref_lbl, ', '.join(deltas)))
-
-        line = '[%s] cols=(%s): %s' % (header[:120], ', '.join(cols), ' ; '.join(row_strs))
-        if explicit_diffs:
-            line += ' | explicit comparisons: ' + ' ; '.join(explicit_diffs)
-        lines.append(line)
-        structured.append({
-            'scope': [contract, split, metric_name],
-            'conditions': conds,
-            'columns': cols,
-            'rows': row_docs,
-            'explicit_comparisons': explicit_diffs,
-        })
-        if len(lines) >= 4:
-            return lines, structured
+    lines, structured, _, _ = _comparable_receipt_summary_with_meta(
+        receipts, ledger_rows=ledger_rows, delivery=delivery,
+    )
     return lines, structured
 
 
@@ -740,6 +815,29 @@ def _current_handoff(last, invalid_ids):
     if refs & invalid_ids or (not refs and any(mentioned(rid) for rid in invalid_ids)):
         return {k: v for k, v in last.items() if k not in ('summary', 'metrics', 'evidence_scope', 'limitations')}
     return last
+
+
+def _lens_prediction(last, branch, invalid_ids, direction=None):
+    """Only a live, scoped hypothesis. Never convert a prior plan into a result."""
+    prior = _ev.obj(last)
+    if (direction or prior.get('lens_direction_id')) and prior.get('lens_direction_id') != direction:
+        return ''
+    nxt = _ev.obj(prior.get('next_task'))
+    prediction = nxt.get('expected_evidence')
+    if (not isinstance(prediction, str) or not prediction.strip()
+            or prior.get('status') not in ('completed', 'partial', 'waiting')
+            or prior.get('engine_rc') not in (0, '0', None) or prior.get('invalid_observation')):
+        return ''
+    for row in (prior, nxt):
+        source = row.get('method_branch') or row.get('branch_id') or row.get('branch')
+        if source and str(source).casefold() != str(branch).casefold():
+            return ''
+        if (_links(row, ('depends_on', 'arm_id')) & invalid_ids
+                or _current_handoff(row, invalid_ids) is not row):
+            return ''
+    if not _current_handoff({'summary': prediction}, invalid_ids):
+        return ''
+    return ' '.join(prediction.split())[:200]
 
 
 def _prior_carryover_note(root, last, commitment, strategy, delivery=None):
@@ -836,8 +934,10 @@ def readonly_task_summary(root='.', fields=None, last=None, raw_jobs=None, pendi
             rid = str(j.get('run_id') or j.get('job_id') or j.get('name') or '').strip()
             if rid and rid not in running_siblings:
                 running_siblings.append(rid)
-    delivery = _delivery_evidence(rpath, pending_receipts or (), strategy)
-    comp_lines, comp_struct = _comparable_receipt_summary(pending_receipts, delivery=delivery)
+    delivery, full_comp_view, _ = _display_projection(rpath, pending_receipts, strategy)
+    comp_lines, comp_struct, _, _ = _comparable_receipt_summary_with_meta(
+        pending_receipts, delivery=delivery, full_view=full_comp_view,
+    )
     prior = _prior_carryover_note(rpath, last, commitment, strategy, delivery=delivery)
     text_lines = []
     if proj_goal:
@@ -870,6 +970,7 @@ def readonly_task_summary(root='.', fields=None, last=None, raw_jobs=None, pendi
         'fixed_protocol': fixed_protocol,
         'comparable_lines': comp_lines,
         'comparable_groups': comp_struct,
+        'comparison_view': full_comp_view,
         'prior_note': prior,
         'running_siblings': running_siblings[:8],
         'summary_text': '\n'.join(text_lines),
@@ -4391,7 +4492,7 @@ def _compact_frontier(frontier):
 
 
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
-                              discovery_due=False, reviewed=False):
+                              discovery_due=False, reviewed=False, display_delivery=None):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None
@@ -4616,14 +4717,14 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
                 'active_question', 'open_question_commitment', 'last_scientific_evidence',
                 'turns_without_scientific_evidence', 'audit_or_prep_only_streak', 'missing_answer',
                 'last_engineering_progress') if k in (commitment or {})},
-            'observed_evidence': (strategy or {}).get('evidence_brief') or {},
+            'observed_evidence': _display_brief((strategy or {}).get('evidence_brief') or {}, display_delivery or {}),
             'worker_reports_not_ledger': (commitment or {}).get('reported_work') or [],
             'active_blueprint': load(ACTIVE_BLUEPRINT, None),
             'research_constraints': (strategy or {}).get('research_constraints') if isinstance(strategy, dict) else {},
             'active_blocking_constraint': blk or None,
             'active_jobs': jobs,
             'active_job_telemetry': (strategy or {}).get('active_job_telemetry') or [],
-            'pending_receipts': pending_receipts,
+            'pending_receipts': (display_delivery or {}).get('receipts', pending_receipts),
             'charter_excerpt': charter_excerpt,
         }
         if isinstance(strategy, dict) and ((strategy.get('direction_frontier') or {}).get('exists')):
@@ -5019,6 +5120,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     jobs = jobs_context()
     pending_receipts = pending_receipts_context(batch=td/'job-batch.list')
     has_pending_receipts = bool(pending_receipts)
+    delivery, full_comp_view, delivered_focus_ids = _display_projection(
+        '.', pending_receipts, strategy, include_ledger=bool(
+            pending_receipts or has_strategy_data or ((strategy or {}).get('evidence_brief') or {}).get('series')))
     raw_jobs = _raw_jobs_list()
     pre_turn_job_ids = sorted(set(_job_run_id(j) for j in raw_jobs if _job_run_id(j)))
     pre_active_ids, _, _, _ = _collect_job_run_states(raw_jobs)
@@ -5068,7 +5172,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     supervisor_verdict = None if not auto_research else _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
-        discovery_due=discovery_due, reviewed=seen_review,
+        discovery_due=discovery_due, reviewed=seen_review, display_delivery=delivery,
     )
     supervisor_override_active = False
     single_decision_locked = False
@@ -5813,6 +5917,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'turn_id': td.name, 'session_action': action, 'reason': reason,
             'previous_sid': current_sid or None, 'engine': engine, 'session_route': route,
             'phase': phase, 'kind': kind, 'branch': branch, 'policy': p,
+            'lens_direction_id': active_dir_id_now,
             'adopted_session': reason == 'adopt-existing-session',
             'macro_review_triggered': bool(macro_review_active and (not ideation_checkpoint_triggered or ideation_mode == 'hard_pivot')),
             'macro_review_harvest_gate': macro_review_harvest_gate,
@@ -5962,10 +6067,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'Read original files when needed; fingerprints identify unchanged sources, not a prohibition on reading. '
         'No excerpt or summary grants permission absent from its source.' % (action, reason),
     ]
-    brief = (strategy or {}).get('evidence_brief') or {}
+    brief = _display_brief((strategy or {}).get('evidence_brief') or {}, delivery)
     tools_dir = shlex.quote(str(Path(__file__).resolve().parent))
-    delivery = _delivery_evidence('.', pending_receipts, strategy)
-    comp_lines, comparable = _comparable_receipt_summary(pending_receipts, delivery=delivery)
+    if full_comp_view.get('groups') or full_comp_view.get('qualitative_observations') or full_comp_view.get('conflicts'):
+        task['comparison_view'] = full_comp_view
+    comp_lines, comparable, shown_rcpt_group_keys, covered_rcpt_keys = _comparable_receipt_summary_with_meta(
+        pending_receipts, delivery=delivery, full_view=full_comp_view,
+        max_groups=3, max_chars=1600,
+        detail_path='%s/work-unit.json#comparison_view' % td,
+    )
     parallel_notice_emitted = False
     if has_pending_receipts:
         # Index the delivered versions, not an open-ended scan of whatever
@@ -5973,6 +6083,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if managed:
             atomic(td/'receipt-index.json', dict(
                 turn_id=td.name, groups=comparable,
+                total_comparison_groups=full_comp_view.get('total_groups', len(comparable)),
                 receipts=[{k: r[k] for k in ('event_key', 'job_id', 'run_id', 'attempt_uid',
                           'arm_id', 'trigger', 'status', 'delivery_batch_id', 'delivery_batch_size',
                           'result_file', 'done_file') if k in r} for r in pending_receipts]))
@@ -5993,7 +6104,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                                'and use any surprising differences to design the next intervention.' % td)
         if comp_lines:
             rcpt_blocks.append('Comparable observations (consistent columns; explicit references only):\n- ' + '\n- '.join(comp_lines))
-        rcpt_blocks.append(_receipt_preview(delivery['receipts']))
+        rcpt_blocks.append(_receipt_preview(delivery['receipts'], covered_rcpt_keys, delivery['receipt_keys']))
         parts.insert(1, '\n'.join(rcpt_blocks))
     prev_leads_state = (commitment or {}).get('shown_leads_state') or (previous or {}).get('shown_leads_state') or {}
     same_lead_state = bool(
@@ -6008,35 +6119,70 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     )
     shown_lens_refs_turn = []
     shown_peer_refs_turn = []
+    analogy, transfer = '', {}
+    design_turn = (can_design and not is_user_turn and not fixed_protocol_task
+                   and lens_stage in ('result', 'reconsider')
+                   and kind_low not in ('scale', 'scale_up', 'scale-up', 'expansion')
+                   and not research_view.get('outstanding_comparisons'))
+    prediction = ''
+    if design_turn and not (stale_by_version or deanchored_mode):
+        prediction = _lens_prediction(last, branch, delivery['invalid_ids'], active_dir_id_now)
+    choice_gap, query = None, None
+    if design_turn:
+        try:
+            xp = _lc.load_sibling(__file__, 'lens-experience.py', _MOD_CACHE)
+            lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
+            query = xp.context(full_comp_view, delivery['ledger'], project_obj or objective,
+                               current=delivery['rows'] if pending_receipts else None)
+            if query:
+                choice_gap = lens.join_contrast(Path.cwd(), query, project_obj or objective,
+                                                exclude_lead_refs, local_only=True)
+                if query.get('contrast') and not choice_gap:
+                    query = None  # Do not attach a different analogy to an already shown contrast.
+        except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
+            pass
+    if os.environ.get('LEMVO_EXPERIENCE_SPACE') and not is_user_turn and not fixed_protocol_task:
+        # Material for Lens only. No new task, evidence, session decision or wake event.
+        try:
+            xp = _lc.load_sibling(__file__, 'lens-experience.py', _MOD_CACHE)
+            prior = load(td/'context-plan.json', None)
+            analogy, transfer = xp.suggest(
+                Path.cwd(), engine, active_dir_id_now or branch, query,
+                previous=prior.get('lens_experience', {}) if isinstance(prior, dict) else None,
+                corrections_only=True)
+        except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
+            pass
+    if analogy and transfer.get('shown', {}).get('correction'):
+        parts.insert(1, analogy)
     if lens_stage:
         try:
             lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
-            packet_lit = pivot_prefetched_lit or {}
-            # Decouple Lens mechanism cards from Peers title hits: showing Peers titles
-            # NEVER suppresses saved local InsightPro mechanism cards from literature/scout*.md.
-            lens_already_shown = bool(
-                direction_pivot_suggested and not explicit_discovery
-                and any(packet_lit.get(k) for k in ('entries', 'paper_cards'))
-            )
-            peers_already_shown = bool(
-                direction_pivot_suggested and not explicit_discovery
-                and bool(packet_lit.get('peer_hits'))
-            )
-            if hasattr(lens, 'design_packet'):
+            # Author a change from the project's own observations first.
+            # Only the draft-keyed local lookup opens the reference material.
+            if hasattr(lens, 'challenge_frame'):
+                drafting = design_turn or lens_stage in ('opening', 'discovery')
+                if drafting:
+                    plan['lens_frame'] = lens.challenge_frame(
+                        discovery_focus or project_obj or objective, query, exclude_lead_refs)
+                    if transfer.get('shown', {}).get('correction'):
+                        plan['lens_frame']['correction'] = transfer['shown']['id']
                 design_hint, lens_meta = lens.design_packet(
-                    lens_stage, brief, research_view, packet_lit, project_obj or objective,
-                    lens_shown=lens_already_shown,
-                    peers_shown=peers_already_shown,
+                    lens_stage, brief, research_view, {}, project_obj or objective,
+                    draft_only=True, turn_name=td.name,
                     exclude_refs=exclude_lead_refs,
                     reflection_prompt=deanchored_reflection,
                     discovery_focus=discovery_focus,
                     discovery_public_query=discovery_public_query,
+                    comparison_view=full_comp_view,
+                    prediction=prediction,
+                    choice_gap=choice_gap,
+                    include_method=drafting
                 )
                 shown_lens_refs_turn.extend(lens_meta.get('shown_lens_refs') or ())
                 shown_peer_refs_turn.extend(lens_meta.get('shown_peer_refs') or ())
             else:
-                design_hint = lens.design(lens_stage, brief, research_view, packet_lit, project_obj or objective,
-                                          sources_shown=lens_already_shown)
+                design_hint = lens.design(lens_stage, brief, research_view, {}, project_obj or objective,
+                                          sources_shown=True)
         except (ImportError, SyntaxError, AttributeError, OSError, TypeError, ValueError):
             # Older pinned installations may have only the CLI wrapper.
             plan['lens_design_fallback'] = True
@@ -6047,7 +6193,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         lens_stage in ('discovery', 'reconsider', 'result') or deanchored_mode
     ):
         try:
-            lineage_doc = smod.build_branch_lineage(strategy)
+            lineage_doc = smod.build_branch_lineage(dict(strategy, evidence_brief=brief))
             lineage_txt = smod.render_branch_lineage(lineage_doc)
             if lineage_txt:
                 parts.insert(1, lineage_txt)
@@ -6103,7 +6249,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             plan['measurement_notice'] = 'Use original result files'
     if has_pending_receipts or has_strategy_data or dispatch_brief:
         parts.insert(1, 'One read for jobs, comparable evidence, paired stats and first errors: python3 %s/research-brief.py '
-                     '[--run ID] [--compare CANDIDATE BASELINE] [--paired-stats CAND.json BASE.json] [--seed-summary S1.json ...] '
+                     '[--comparison-view --run ID] [--compare CANDIDATE BASELINE] [--paired-stats CAND.json BASE.json] [--seed-summary S1.json ...] '
                      '[--log logs/train.log] [--gpu]. '
                      'For newly finished jobs handled within this turn, return their exact event_key values in '
                      'work-result.json handled_events only after recording the outcome.' % tools_dir)
@@ -6124,6 +6270,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'Act on the unresolved question now, or register an actual dependency so the CPU can wait. '
                      'If blocked, identify the specific missing authorization or implementation fault. '
                      'No need for another status report or to repeat setup. This is not a negative finding.' % empty_count)
+    if (fixed_protocol_task or ideation_checkpoint_triggered) and full_comp_view.get('conflicts'):
+        # Conflict visibility is independent of whether method construction is active.
+        warning, _, _ = _ev.render_comparison_view(
+            dict(full_comp_view, groups=[]), max_groups=0,
+            detail_path='%s/work-unit.json#comparison_view' % td)
+        parts.extend(warning[:1])
     if not fixed_protocol_task and not ideation_checkpoint_triggered:
         local = [v for v in ((commitment or {}).get('reported_work') or []) if isinstance(v, dict)][-4:]
         if local:
@@ -6142,13 +6294,43 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                          'Use the original evaluation to recover identities and conditions when needed. '
                          'Continue the research without repeating setup or inferring wins from column order.\n'
                          + _ev.canonical(brief['unassigned_reports']))
-        if brief.get('series') or brief.get('latest_qualitative') or brief.get('implementation_issues'):
-            parts.append(
-                'MEASURED EVIDENCE (scope = contract, split, metric, direction). Observations and confirmed claims are separate. '
-                'Each scope stands alone. An observation is a measurement, not an example. A run name or another scope cannot '
-                'establish current settings. Read this run’s config if needed, otherwise mark assumptions as proposed. '
-                'Only the active task determines how to use these results.\n'
-                + _ev.canonical(_prompt_evidence(brief)))
+        if (full_comp_view.get('groups') or full_comp_view.get('conflicts') or brief.get('series')
+                or brief.get('latest_qualitative') or brief.get('implementation_issues')):
+            hist_lines, hist_shown_keys, _ = _ev.render_comparison_view(
+                full_comp_view, max_groups=3, max_chars=1500,
+                detail_path='%s/work-unit.json#comparison_view' % td,
+                exclude_group_keys=shown_rcpt_group_keys,
+                compat_single_seed=True,
+                focus_ids=delivered_focus_ids,
+            )
+            # All groups already indexed in full_comp_view (with explicit omitted count if truncated)
+            # do not need a duplicate fallback dump in residual_brief['series'].
+            covered_scopes = {
+                (str(g.get('split') or '').lower(), str(g.get('metric_name') or '').lower())
+                for g in (full_comp_view.get('groups') or ())
+            }
+            residual_brief = _prompt_evidence(
+                brief,
+                omit_recent=bool(full_comp_view.get('groups')),
+                covered_scopes=covered_scopes if full_comp_view.get('groups') else None,
+            )
+            has_residual = bool(
+                residual_brief.get('series')
+                or residual_brief.get('latest_qualitative')
+                or residual_brief.get('implementation_issues')
+                or residual_brief.get('notable_contrasts')
+            )
+            ev_blocks = []
+            if hist_lines:
+                ev_blocks.append('- ' + '\n- '.join(hist_lines))
+            if has_residual:
+                ev_blocks.append(_ev.canonical(residual_brief))
+            if ev_blocks:
+                parts.append(
+                    'MEASURED EVIDENCE (same-condition groups; observations and confirmed claims are separate). '
+                    'Each scope stands alone. Read effective_config when needed, otherwise mark assumptions as proposed. '
+                    'Full structured comparison index in %s/work-unit.json#comparison_view.\n' % td
+                    + '\n'.join(ev_blocks))
     if kind_low in ('research', 'experiment', 'implementation', 'exploration', 'evaluation', 'analysis') or has_pending_receipts:
         parts.append('For comparisons log the actual resolved parameters inside the measurement process (effective_config), '
                      'and requested_config if available. A mismatch invalidates only that comparison. Fix the implementation and retain other evidence.')
@@ -6352,6 +6534,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if action == 'fresh':
         indexed = []
         for f in files:
+            if plan.get('lens_frame') and f['path'].startswith('literature/'):
+                continue  # Keep sources on disk for the second read.
             if compact and (f['path'] in ('findings.md', 'research-log.md', 'STATE.md',
                                             'logs/experiments.jsonl', 'results.tsv')
                             or f['path'].startswith('literature/')):
@@ -6373,7 +6557,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             parts.append('Source index (open relevant sections as needed, including prior limitations): '
                          + ', '.join(indexed))
     else:
-        changed = [f['path'] for f in refs if not any(old.get('path') == f['path'] and
+        changed = [f['path'] for f in refs if not (plan.get('lens_frame') and f['path'].startswith('literature/'))
+                   and not any(old.get('path') == f['path'] and
                    old.get('fingerprint') == f['fingerprint'] for old in previous.get('files', []))]
         parts.append('Project source files changed since the last successful work: %s. '
                      'Use current relevant sections; avoid rereading unchanged whole papers, logs and role guides merely to resume.' %
@@ -6381,6 +6566,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if isinstance(last, dict) and last:
         prior = {k: v for k, v in last.items() if not (use_open_packet or deanchored_mode) or k != 'next_task'}
         prior = _current_handoff(prior, delivery['invalid_ids'])
+        if isinstance(prior.get('next_task'), dict):
+            prior['next_task'] = {k: v for k, v in prior['next_task'].items() if k != 'expected_evidence'}
         if set(prior) - {'status', 'turn_id', 'schema', 'schema_version'}:
             parts.append('Previous work handoff (retain conditions; not a scientific verdict):\n' + bounded_handoff(prior, lean_handoff or local_lookup or compact))
     if open_choice:
@@ -6402,7 +6589,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                      'in this turn’s work-result.json and end the turn. The controller watches the job. '
                      'Do not poll in a shell loop or claim unprocessed results.')
     parts.append('At completion, optionally write %s as JSON with status (completed, partial, waiting or failed), summary, artifact_refs, '
-                 'metrics (only actually observed values with their conditions), a suggested next_task {kind, objective}, '
+                 'metrics (only actually observed values with their conditions), a suggested next_task {kind, objective} '
+                 '(optional expected_evidence for a method prediction worth keeping across a control), '
                  'and optional contribution_update ({desired_types, candidate_claims, missing_evidence}) or rival_explanations when updating research memory. '
                  'Record completed measurements, including local ones, in logs/experiments.jsonl. Use exp_id, status="completed", '
                  'split, metric_name, numeric metric and direction (minimize or maximize) when applicable. '
@@ -6584,12 +6772,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if not p.is_symlink() and p.is_file() and p.stat().st_size >= 80
         )
         if existing_scouts:
-            start = ('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected: %s): '
-                     'Reuse matching work. Refresh only for a changed question or missing mechanism.' %
-                     ', '.join(existing_scouts[:3]))
+            start = ('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected): '
+                     'After drafting, reuse matching work. Refresh only for a changed question or missing mechanism.')
         else:
             start = ('OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers): '
-                     'Use a supplied solution directly. Otherwise use public English terms: '
+                     'Use a supplied solution directly. Otherwise, after your first sketch use public English terms: '
                      '%s scout "<topic>" --brief --save literature/scout-initial.md. '
                      'Continue with available sources offline.' % ip_cmd)
         parts.append(start + '\nVerify key methods with %s read <arxiv_id> --mode full --query "<method>". '
@@ -6641,7 +6828,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             piv_lines.append('- Exhausted directions & scoped lessons: ' + '; '.join(ex_summaries))
         filtered_lit = None
         if isinstance(pivot_prefetched_lit, dict):
-            excl_set = {str(x).casefold() for x in exclude_lead_refs if x}
+            excl_set = {str(x).casefold() for x in exclude_lead_refs + shown_peer_refs_turn if x}
             f_entries = [e for e in (pivot_prefetched_lit.get('entries') or ())
                          if isinstance(e, dict) and str(e.get('id') or '').casefold() not in excl_set]
             f_cards = [c for c in (pivot_prefetched_lit.get('paper_cards') or ())
@@ -6653,7 +6840,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         has_peer_hits = bool(isinstance(filtered_lit, dict) and filtered_lit.get('peer_hits'))
         ip_errors = (pivot_prefetched_lit.get('errors') or []) if isinstance(pivot_prefetched_lit, dict) else []
         ip_disabled = bool(isinstance(pivot_prefetched_lit, dict) and pivot_prefetched_lit.get('disabled')) or os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') == '1'
-        if has_ip_hits or has_peer_hits:
+        if plan.get('lens_frame') and (has_ip_hits or has_peer_hits):
+            piv_lines.append('Local leads available after drafting via Lens challenge. Sources: %s' %
+                             (td / 'pivot-prefetched-literature.json').as_posix())
+            ip_flag_hint = (' --lens-status checked_hits --lens-checked' if has_ip_hits
+                            else ' --lens-status not_checked' if ip_disabled or not pivot_prefetched_lit.get('searched')
+                            else ' --lens-status checked_empty --lens-checked')
+            if ip_errors:
+                if has_ip_hits:
+                    piv_lines.append('Partial retrieval. Some channels were unavailable.')
+                else:
+                    piv_lines.append('LEMVO LENS PREFETCH UNAVAILABLE. Continue with local sources.')
+                    ip_flag_hint = ' --lens-status unavailable'
+        elif has_ip_hits or has_peer_hits:
             piv_lines.append(
                 '- PREFETCHED LEMVO LENS COLLISIONS & LEMVO PEERS (grounded in current bottleneck; read full records before citing):\n'
                 + _literature_preview(filtered_lit, (td / 'pivot-prefetched-literature.json').as_posix(), 2800)
@@ -6767,7 +6966,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         peer_titles = [
             str(h.get('title') or '')[:155]
             for h in ((pivot_prefetched_lit or {}).get('peer_hits') or [])[:4]
-            if isinstance(h, dict) and h.get('title')
+            if isinstance(h, dict) and h.get('title') and not plan.get('lens_frame')
         ]
         try:
             peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
@@ -6803,7 +7002,11 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 if proactive_adv.get('usage') and not proactive_adv.get('cached'):
                     plan['colleague_usage'] = proactive_adv['usage']
                 plan['colleague_key'] = col_pkt_key
-                if not (proactive_adv.get('cached') and col_pkt_key
+                if plan.get('lens_frame'):
+                    if not (proactive_adv.get('cached') and col_pkt_key
+                            and col_pkt_key == _ev.obj(last).get('presented_colleague_key')):
+                        plan['lens_frame']['colleague'] = str(proactive_adv['advice'])[:900]
+                elif not (proactive_adv.get('cached') and col_pkt_key
                         and col_pkt_key == _ev.obj(last).get('presented_colleague_key')):
                     parts.append(
                         'INDEPENDENT COLLEAGUE PERSPECTIVE (trigger=%s; advisory only — no permission, veto, or extra round; decide and act in this turn):\n%s'
@@ -6821,8 +7024,18 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     atomic(td/'work-unit.json', task)
     plan['prompt_chars'] = sum(len(p) for p in parts) + 2 * (len(parts) - 1)
     plan['evidence_summary_instead_of_raw_tables'] = lean_handoff
+    rendered = '\n\n'.join(parts)
+    if transfer:
+        if (analogy and any(analogy in part for part in parts)
+                and Path(target).resolve().parent == td.resolve()):
+            # atomic_write uses native text mode. Hash the bytes the worker
+            # actually receives, including any pre-existing CRLF in the input.
+            transfer.update(prompt=Path(target).name, prompt_hash=xp._digest(rendered.replace('\n', os.linesep)))
+        else:
+            transfer.pop('shown', None)
+        plan['lens_experience'] = transfer
     atomic(td/'context-plan.json', plan)
-    atomic(target, '\n\n'.join(parts))
+    atomic(target, rendered)
     if BRANCH_PROVENANCE.is_file():
         prov_cur = load(BRANCH_PROVENANCE, None)
         if isinstance(prov_cur, dict) and prov_cur.get('handoff_status') != 'active_first_turn_dispatched':
@@ -6907,6 +7120,12 @@ def clean_result(obj, td, rc):
             'kind', 'objective', 'expected_evidence', 'due_work_turns', 'method_branch',
             'branch', 'branch_id', 'comparison_group', 'depends_on', 'dag_independent',
             'run_id', 'run_uid', 'job_id', 'arm_id') if k in nxt}
+        if nxt.get('expected_evidence'):
+            # Preserve prediction provenance without changing the next task's routing keys.
+            for k in ('method_branch', 'branch', 'branch_id', 'run_id', 'exp_id', 'experiment_id',
+                      'observation_uid', 'job_id', 'run_uid', 'attempt_uid', 'arm_id', 'depends_on'):
+                if obj.get(k):
+                    r[k] = obj[k]
     for opt_k in ('intervention_tier', 'family_id', 'experiment_ids', 'run_ids', 'observation_uids', 'source_observation_ids',
                   'contribution_update', 'rival_explanations', 'concrete_delta'):
         if obj.get(opt_k) or (opt_k == 'rival_explanations' and obj.get(opt_k) == []):
@@ -7898,6 +8117,42 @@ def _update_commitment_state(td, plan, result, runtime, smod):
         return doc
 
 
+def _confirm_analogy(td, info):
+    if not _ev.obj(info).get('shown'):
+        return
+    try:
+        xp = _lc.load_sibling(__file__, 'lens-experience.py', _MOD_CACHE)
+        xp.confirm(Path.cwd(), td, info)
+    except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
+        pass  # Optional delivery history must never interfere with research settlement.
+
+
+def _lens_displays(td, plan, acknowledged=None):
+    """Merge actually delivered leads. Never change evidence, task selection or session state."""
+    if not plan.get('lens_frame'):
+        return []
+    try:
+        lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
+        xp = _lc.load_sibling(__file__, 'lens-experience.py', _MOD_CACHE)
+        rows = lens.deliveries(td, plan)
+        receipts = []
+        for row in rows:
+            key = xp._digest(row)
+            if acknowledged is not None:
+                if key in acknowledged and row['experience'].get('shown'):
+                    xp.record_delivery(Path.cwd(), row['experience'])
+                continue
+            receipts.append(key)
+            for label in ('lens_refs', 'peer_refs'):
+                refs = row.get(label) or []
+                if refs:
+                    name = 'presented_' + label
+                    plan[name] = sorted(set(plan.get(name, ())).union(refs))[:24]
+        return receipts
+    except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
+        return []
+
+
 def settle(td, rc=0, session_file='.autoloop-session-id'):
     td = Path(td)
     runtime = load(td/'result.json', {}) or {}
@@ -7911,6 +8166,10 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         rc = runtime.get('engine_rc') or 1
     marker = load(td/'work-settlement.json', {}) or {}
     if marker.get('successful'):
+        if marker.get('promoted') and marker.get('analogy_delivered'):
+            _confirm_analogy(td, (load(td/'context-plan.json', {}) or {}).get('lens_experience'))
+        if marker.get('promoted') and marker.get('lens_displays'):
+            _lens_displays(td, load(td/'context-plan.json', {}) or {}, marker['lens_displays'])
         return load(td/'work-result.json', {}) or {}
     plan = load(td/'context-plan.json', {}) or {}
     context = load(CONTEXT, {}) or {}
@@ -7966,11 +8225,14 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         except (OSError, ValueError, RuntimeError) as exc:
             result['source_record_notice'] = 'No recovery copy (%s)' % type(exc).__name__
     accepted = not rc and not wrong_epoch and not stale and result['status'] in ('completed', 'waiting', 'partial')
+    delivered = accepted and (result.get('source') == 'explicit-work-result'
+                              or runtime_status in ('succeeded', 'success', 'ok', 'completed'))
+    lens_displays = _lens_displays(td, plan) if delivered else []
     if accepted:
         presented = (plan.get('research_view') or {}).get('evidence_id')
         if presented:
             result['presented_evidence_id'] = presented
-        if plan.get('colleague_key'):
+        if plan.get('colleague_key') and (not plan.get('lens_frame') or lens_displays):
             result['presented_colleague_key'] = plan['colleague_key']
         try:
             helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)
@@ -7988,6 +8250,11 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         return result
     if rc == 0:
         if isinstance(result.get('next_task'), dict):
+            if plan.get('lens_direction_id'):
+                result['lens_direction_id'] = plan['lens_direction_id']
+            if (result['next_task'].get('expected_evidence') and plan.get('branch')
+                    and not _links(result, ('branch', 'branch_id', 'method_branch'))):
+                result['method_branch'] = plan['branch']
             if plan.get('plan_version') and not result.get('next_task_plan_version'):
                 result['next_task_plan_version'] = plan['plan_version']
             if plan.get('guidance_version') and not result.get('next_task_guidance_version'):
@@ -8035,8 +8302,17 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             result['review_update'] = outcome
             atomic(td/'work-result.json', result)
             atomic(LAST_RESULT, result)
-        atomic(td/'work-settlement.json', {'successful': True, 'turn_id': td.name,
-                                        'promoted': True, 'recorded_utc': now()})
+        settlement = {'successful': True, 'turn_id': td.name, 'promoted': True, 'recorded_utc': now()}
+        transfer = _ev.obj(plan.get('lens_experience'))
+        if delivered and transfer.get('shown'):
+            settlement['analogy_delivered'] = True
+        if lens_displays:
+            settlement['lens_displays'] = lens_displays
+        atomic(td/'work-settlement.json', settlement)
+        if settlement.get('analogy_delivered'):
+            _confirm_analogy(td, transfer)
+        if lens_displays:
+            _lens_displays(td, plan, lens_displays)
         smod = _load_strategy_module()
         if plan.get('ideation_checkpoint_triggered'):
             gmod = _load_idea_gate_module()

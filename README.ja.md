@@ -3,24 +3,40 @@
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-ja-still.svg"><img src="assets/lemvo-ja.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="#quickstart">始め方</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough">実験を再生 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献検索</a> &nbsp;·&nbsp; <a href="#run-modes">実行モード</a> &nbsp;·&nbsp; <a href="#commands">114 のスキル</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja">公式サイト ↗</a></p>
+<p align="center"><a href="#quickstart">始め方</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough">研究事例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献検索</a> &nbsp;·&nbsp; <a href="#run-modes">実行モード</a> &nbsp;·&nbsp; <a href="#commands">スキル</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja">公式サイト ↗</a></p>
 
-**Lemvo は Claude Code と Codex CLI で使える研究支援 AI です。** 研究の問いや論文、途中まで進んだプロジェクトを渡すと、文献を調べ、コードを書き、手元の環境で実験します。内側のループで変更の効果を測り、外側のループで結果をもとに次の一手を考えます。
+**Lemvo 4.0 は Claude Code と Codex CLI で使える研究支援 AI です。** 問い、論文、進行中のプロジェクトから始められます。内側のループで実装と比較実験を進め、外側のループで結果を説明できる仮説と次の一手を考えます。
+
+[4.0 を体験する](https://yichen-zju.github.io/lemvo/?lang=ja#release) · [はじめる](#quickstart) · [設定ガイド（英語）](docs/USAGE.md#lens-4) · [更新履歴](CHANGELOG.md)
+
+## 観察を新しい手法につなげるには？
+
+読む論文を3本に絞るとします。関連度の高い2本が同じ手法を扱っていても、片方だけが実行コストを測っていたらどうでしょう。**テーマが重なっても、得られる証拠は違います。** そこで、論文を選ぶたびに答えが得られた問いを消し、残る問いに答えられる論文を優先する方法が考えられます。
+
+**Lens** が研究対象から変更案と予測を考え、**Peers** が比較対象を探します。[プロジェクト間の知見の共有](codex/skills/research-orchestrator/references/lens-experience.md)を有効にすると、過去の解法を読む前に、許可された観察や検証方法を参照できます。**Orchestrator** は予測が分かれる条件を次の実験に生かします。共有は初期設定でオフです。
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>
 
-## 正解率が 98.04% に達したのに、なぜ実験を続けたのか
+## 結果が次の実験をどう変えるか
+
+| 研究設計の例 | 最初の比較 | 次の一手 |
+|---|---|---|
+| [マルチモーダルモデルの事後学習で画像の理解が深まったか](https://yichen-zju.github.io/lemvo/?lang=ja#post-training) | 学習前後に画像ありと画像なしで比較する。 | 両方とも改善したら、質問を固定し、答えを左右する画像の手がかりだけを変える。 |
+| [Visual OPD で推論が改善したのか、回答が早く終わったのか](https://yichen-zju.github.io/lemvo/?lang=ja#visual-opd) | 生成予算を固定し、完答率と両者が完答した問題の正解率を比較する。 | 主な変化が完答率なら、終了と内容に関する教師信号を分ける。 |
+
+<details>
+<summary><strong>CPU で再現できる例 · ぼけた手書き数字</strong></summary>
 
 [Codex で実際に行った実験](demonstration/example/)では、ぼけた手書き数字を識別できるか調べました。評価時と同じ強さのぼけを加えた例で学習すると、開発セットの正解率が **91.76% から 98.04%** に上がりました。
 
 **想定より強くぼけたらどうなるでしょうか。** 同じモデルの正解率は **91.63%** まで下がりました。そこで、二つの強度を組み合わせて学習しました。元の条件では少し劣るものの、強いぼけでは **96.99%** に達し、三段階の平均でも上回りました。
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough"><img src="assets/digits-ja.svg" alt="強いぼけでの正解率は単一強度が 91.63%、複数強度が 96.99%。独立したテストセットでは元のモデルより誤りが 63 件減りました。" width="100%"></a></p>
+<p align="center"><a href="demonstration/example/"><img src="assets/digits-ja.svg" alt="強いぼけでの正解率は単一強度が 91.63%、複数強度が 96.99%。独立したテストセットでは元のモデルより誤りが 63 件減りました。" width="100%"></a></p>
 
 Lemvo は開発セットでの成績から後者を選びました。σ = 0.8 の **独立したテストセット** で元のモデルは **90.26%**、選んだモデルは **93.77%** を記録し、1,797 件中の誤りが **63 件** 減りました。
 
-[実験を再生](https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough) · [コード](demonstration/example/outer_trial.py) · [測定結果](demonstration/example/results.json) · [グラフ](demonstration/example/comparison.png) · [自分で実行](demonstration/)
+[実験を再生](demonstration/example/) · [コード](demonstration/example/outer_trial.py) · [測定結果](demonstration/example/results.json) · [グラフ](demonstration/example/comparison.png) · [自分で実行](demonstration/)
 
 <details>
 <summary><strong>実験条件と開発セットの全結果</strong></summary>
@@ -33,6 +49,8 @@ Lemvo は開発セットでの成績から後者を選びました。σ = 0.8 �
 [実験コード](demonstration/example/outer_trial.py)では UCI 手書き数字の 8×8 特徴量にガウスぼかしをかけ、RBF カーネルの SVM で分類しました。元の学習例に、単一強度では σ = 0.8、複数強度では σ = 0.4 と 1.2 の例を加えたため、学習例の総数は異なります。実際のカメラのピンぼけでも同じ効果が得られるかは未検証です。
 
 記録の再生にモデル呼び出しは不要です。新しいライブ実験には設定済みの Codex アカウントを使います。
+
+</details>
 
 </details>
 
@@ -89,7 +107,7 @@ bash setup.sh install
 |---|---|
 | 最近の論文を調べ、手法が働く仕組み、根拠となる研究、効果が出ない条件をたどります。 | 手元の採択論文リストを会議と年で検索し、比較するベースラインと評価条件を選びます。 |
 
-[3.6 の新機能](CHANGELOG.md) · 実験を決める前に原論文の手法と限界を確認しましょう。近い先行研究は比較対象にして、未解決の部分を検証できます。
+[4.0 の新機能](CHANGELOG.md) · 実験を決める前に原論文の手法と限界を確認しましょう。近い先行研究は比較対象にして、未解決の部分を検証できます。
 
 <details>
 <summary><strong>プロジェクトから Lens と Peers を使う</strong></summary>

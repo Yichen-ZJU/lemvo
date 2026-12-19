@@ -3,24 +3,40 @@
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=en"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-en-still.svg"><img src="assets/lemvo-en.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="#quickstart">Get started</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en#walkthrough">Watch the replay ↗</a> &nbsp;·&nbsp; <a href="#research-tools">Research tools</a> &nbsp;·&nbsp; <a href="#run-modes">Run modes</a> &nbsp;·&nbsp; <a href="#commands">114 skills</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en">Website ↗</a></p>
+<p align="center"><a href="#quickstart">Get started</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en#walkthrough">Research cases ↗</a> &nbsp;·&nbsp; <a href="#research-tools">Research tools</a> &nbsp;·&nbsp; <a href="#run-modes">Run modes</a> &nbsp;·&nbsp; <a href="#commands">Skills</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en">Website ↗</a></p>
 
-**Lemvo is a research agent for Claude Code and Codex CLI.** Give it a question, a paper or a project in progress. It can read related work, write code and run experiments on your own hardware. The inner loop tests a change. The outer loop asks whether the result changes the plan.
+**Lemvo 4.0 is a research agent for Claude Code and Codex CLI.** Give it a question, a paper or a project in progress. The inner loop writes code and runs experiments. The outer loop asks which explanation still fits the evidence and what to try next.
+
+[Try the interactive study](https://yichen-zju.github.io/lemvo/?lang=en#release) · [Get started](#quickstart) · [Guide to 4.0](docs/USAGE.md#lens-4) · [Release notes](CHANGELOG.md)
+
+## How does an observation turn into a method?
+
+Imagine choosing three papers for a review. Two high-scoring papers explain the same mechanism. Dropping one looks sensible until it turns out to be the only strong source on cost. **A topic can recur while the evidence changes.** That suggests a different selection rule. Track the questions already answered and prefer a paper that fills a gap.
+
+In 4.0, **Lens** starts with a working idea and a prediction. **Peers** brings in a close alternative. If you enable [cross-project experience](codex/skills/research-orchestrator/references/lens-experience.md), a previous project can contribute an observation and a test without giving away its solution first. **Orchestrator** carries the most useful comparison into the next experiment.
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>
 
-## Why keep going after 98.04%?
+## What should change after an experiment?
+
+| Illustrative study | First comparison | Next design decision |
+|---|---|---|
+| [Does multimodal post-training improve visual reasoning?](https://yichen-zju.github.io/lemvo/?lang=en#post-training) | Compare answers with and without images before and after training. | If both improve, keep the question fixed and change only the visual evidence that should flip the answer. |
+| [Does Visual OPD improve reasoning or help the student finish?](https://yichen-zju.github.io/lemvo/?lang=en#visual-opd) | Hold the generation budget fixed. Compare completion and accuracy on jointly completed items. | If completion explains the gain, separate stopping signals from content feedback. |
+
+<details>
+<summary><strong>Reproducible CPU demo · handwritten digits under blur</strong></summary>
 
 In a [recorded Codex session](demonstration/example/), Lemvo tested whether a classifier could still read blurred handwritten digits. Adding blurred examples to training raised development accuracy from **91.76% to 98.04%** when the training and evaluation blur matched.
 
 **What if the blur changes?** On more heavily blurred digits, that same model fell to **91.63%**. Training at two strengths gave up a little accuracy at the original setting, but reached **96.99%** under heavier blur. It won on average across all three settings.
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=en#walkthrough"><img src="assets/digits-en.svg" alt="Accuracy at the strongest blur was 91.63% for single-strength training and 96.99% for multiscale training. On the separate test set the selected model made 112 errors, down from 175 for the original baseline." width="100%"></a></p>
+<p align="center"><a href="demonstration/example/"><img src="assets/digits-en.svg" alt="Accuracy at the strongest blur was 91.63% for single-strength training and 96.99% for multiscale training. On the separate test set the selected model made 112 errors, down from 175 for the original baseline." width="100%"></a></p>
 
 Lemvo selected the second model on development data. On the **independent test set** at σ = 0.8, it scored **93.77%** against the original baseline’s **90.26%**. That’s **63 fewer errors in 1,797 cases**.
 
-[Play the experiment](https://yichen-zju.github.io/lemvo/?lang=en#walkthrough) · [Code](demonstration/example/outer_trial.py) · [Results](demonstration/example/results.json) · [Plots](demonstration/example/comparison.png) · [Run it yourself](demonstration/)
+[Play the experiment](demonstration/example/) · [Code](demonstration/example/outer_trial.py) · [Results](demonstration/example/results.json) · [Plots](demonstration/example/comparison.png) · [Run it yourself](demonstration/)
 
 <details>
 <summary><strong>Study design and development scores</strong></summary>
@@ -33,6 +49,8 @@ Lemvo selected the second model on development data. On the **independent test s
 The [experiment](demonstration/example/outer_trial.py) applies Gaussian blur to the 8×8 feature grids of UCI handwritten digits and uses an RBF SVM. The baseline used the original training data. Single-strength training added copies at σ = 0.8, and multiscale training added copies at σ = 0.4 and 1.2. The training sets therefore differ in size. The results describe synthetic blur on this dataset. They do not establish a gain on real camera blur.
 
 Playback uses no model calls. Starting a new live run uses your configured Codex account.
+
+</details>
 
 </details>
 
@@ -89,7 +107,7 @@ Imagine a paper reports an improvement after adding a new loss. **Did the loss h
 |---|---|
 | Search recent work for the proposed mechanism, the papers behind it and the conditions where it breaks down. | Search a local index of accepted papers by venue and year to choose a baseline and evaluation protocol. |
 
-[New in 3.6](CHANGELOG.md) · Read the original methods before committing to an experiment. If a paper already answers part of your question, use it as a control and test what remains open.
+[New in 4.0](CHANGELOG.md) · Read the original methods before committing to an experiment. If a paper already answers part of your question, use it as a control and test what remains open.
 
 <details>
 <summary><strong>Try Lens and Peers from your project</strong></summary>

@@ -60,8 +60,9 @@ python3 "$T/research-strategy.py" direction-pivot --root . --from A --to B \
 - **Lemvo Peers** 在本地检索 [P-Accept](https://github.com/mikutyan4/P-Accept) 格式的已录用论文目录。默认搜索无需联网。`--enrich` 会向论文检索服务查询公开题名或编号。仅在用户授权外部处理稿件后，`lemvo-peers.py evaluate` 可调用另行安装的 `p-accept`，参数和退出码沿用外部程序。自动预取不会提交稿件。
 - 旧版 `insightpro-client.py` 与 `peer-catalog.py` 命令继续可用。旧项目的配置、证据账本和方向记录无需迁移。
 
-## Lemvo 3.8.4 · Discovery / Evolution, Branch Lineage & Deterministic Stats
+## Lemvo 4.0 · Discovery / Evolution, Branch Lineage & Deterministic Stats
 
+- **方法构思**。先用本项目的证据提出一个会改变决策的操作和预测。再用工作单的 `challenge` 在本地查近邻机制、适用边界与反例。让不同解释在同一条件下做出可区分的预测，保留经得起比较的部分。跨项目经验需要[显式授权](lens-experience.md)。
 - **Lens Discovery vs. Evolution**：开题及主动重开题走 `Discovery`（`next_task: {"kind": "discovery", "objective": "..."}` + 可选公开英文 `public_query`），保留实测正反事实、约束、资产与分支谱系，移出旧 `next_task` 与调参惯性；日常结果回流走轻量 `Evolution`，不重复加载两本交互构思教材，并优先引用 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 将机制落到真实代码。
 - **无锚定单次反思与方向指针一致**：同一段停滞由主动重开题、方向监督复盘或一次 `fresh` 反思中的一种处理，成功交接后共用记录。追加种子和其他分支的新结果仍交给 Evolution。方向重新激活、取得正信号后再次停滞或进入原有升级阶段时可重新判断。权限、作业异常与真实阻塞仍独立处理。更新或搁置方向时保持 `active_direction_id` 与真实活跃状态一致。
 - **大结果文件与零 LLM 工具**：作业包装器分离 `done.json`（退出码）、紧凑 `summary.json` 与原始逐样本预测 JSON；多 Seed 复现可用 `job-events.py run-seeds`，样本级 McNemar / Bootstrap CI 与多 Seed 统计直接用 `research-brief.py --paired-stats` / `--seed-summary`。

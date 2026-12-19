@@ -6,7 +6,9 @@
 
 # Lemvo · Codex CLI 版
 
-在项目目录里打开 `codex`，直接说出你想研究的问题。[研究总控](skills/research-orchestrator/SKILL.md)会结合文献和项目记录，帮你设计对照、在自己的计算环境里运行实验，再根据结果决定下一步。
+在项目目录里打开 `codex`，告诉 Lemvo 你要研究什么。[研究总控](skills/research-orchestrator/SKILL.md)统筹内外循环。4.0 让 Lens 先提出改动和预测，再借助 Peers 和可选的跨项目经验找出盲点，设计下一组对照。
+
+[互动演示](https://yichen-zju.github.io/lemvo/?lang=zh#release) · [4.0 使用方法](../docs/USAGE.zh-CN.md#lens-4)
 
 <a id="quickstart"></a>
 

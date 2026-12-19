@@ -6,7 +6,9 @@
 
 # Lemvo for Codex CLI
 
-Open `codex` in your project and describe what you want to find out. [Research Orchestrator](skills/research-orchestrator/SKILL.md) draws on [114 research skills](https://yichen-zju.github.io/lemvo/?lang=en#skills) to design comparisons, run experiments on your compute, and help you interpret the results.
+Open `codex` in your project and describe your question. [Research Orchestrator](skills/research-orchestrator/SKILL.md) coordinates both loops. In 4.0, Lens drafts a change and a prediction, then draws on Peers and optional cross-project experience to challenge it.
+
+[Interactive example](https://yichen-zju.github.io/lemvo/?lang=en#release) · [Using 4.0](../docs/USAGE.md#lens-4)
 
 <a id="quickstart"></a>
 

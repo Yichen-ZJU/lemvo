@@ -37,15 +37,16 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **通用交接与常用技能路由**：任何后端调用必须在 `research-state.yaml` `backend_ledger` 记下后端身份、局部预算、停止条件及 `research_plan`（`stage` / `plan_version` / 约束 ID / `active_confirmation_ref`），禁止下游自建更严准入门；授权边界按实际用户授权下传，不对已授权项重复确认。常用路由：`literature-review` + arXiv MCP、`lemvo-lens.py scout/collide/papers`、`summarize` / `pdf-explore`、`experiment-forge`、`autoresearch`、`peft` / `unsloth` / `pytorch-fsdp2` / `deepspeed`、`lm-evaluation-harness`、`paper-production` / `ml-paper-writing`、`figure-composer`、`reviewer`。
 
-## 从研究问题到下一步（Lemvo 3.8.4）
+## 从研究问题到下一步（Lemvo 4.0）
 
 同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。结果文件和完成标志分开时指定 --result-file，并将退出状态（`done.json`）、小型标量指标摘要与逐样本原始预测分开落盘，避免超大预测 JSON 阻塞结算。确定性多 Seed 复现可用 `job-events.py run-seeds`（零 LLM 漂移），配对样本统计与多 Seed 汇总可用 `research-brief.py --paired-stats / --seed-summary`。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
 
 托管执行时，先用工作单的 RESEARCH BRIEF、BRANCH LINEAGE、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
 
-**Lemvo Lens 是自动研究中开题（`Discovery`）与结果演进（`Evolution`）的统一构思内核。**
-- **Lens Discovery（开题与主动重开题）**：初次开放选题或需要清空长上下文重新审视问题时，主动用公开英文词运行 `lemvo-lens.py scout "<topic>" --brief --peers 5 --save literature/scout-initial.md`（按需补读 `domains` / `domain <id> --limit 15` 了解领域问题与机制，并用 `paper-search.py read` 核对关键原文方法）；自由选用 G01–G06 与约束/重表征/极简核视角，并通过 `shared-references/paper-to-method.md`、`neighbor-to-method.md`、`grounded-ideation.md` 把构思落实到真实代码操作与区分性对照。
-- **Lens Evolution（日常结果回流）**：实验返回后，结合新对照、分支谱系与本地机制卡自主决定深化、消融、简化、定向 `lemvo-lens.py collide --anomaly "<public terms>"` 补机制，或成文。若核心前提动摇或出现更值得深挖的异常，可当轮直接重调研，或通过 `next_task: {"kind": "discovery", "objective": "..."}`（可选 `public_query`）申请下一轮纯净 `Discovery` 重开题（保留全部实测事实与资产，移出旧计划惯性；原路线若经受重审依然最优仍可保留）。`brainstorming-research-ideas` 与 `creative-thinking-for-research` 作为独立交互入口按需使用，自动循环不重复加载。明确复现或确认任务时按约定执行。
+**Lemvo Lens 把方法构思放在同一个研究回合。** 开放探索先从本题的约束、有效观测和预期落差勾勒一个操作，预测它在哪些情况下会改变决定。再用工作单里的 `lemvo-lens.py challenge --candidate "<操作与预测>"` 对照本地 Peers 与[授权经验](references/lens-experience.md)。找出初稿和近邻可能共同忽略的区别，值得改就改，并用能区分两者的对照验证。已有方法够好也可以继续。常规执行、复现和确认按约定推进。
+
+- **Lens Discovery（开题与主动重开题）**。有初步想法后用公开词检索 `lemvo-lens.py scout "<topic>" --brief --peers 5 --save literature/scout-initial.md`，需要时补读 `domains`、`domain <id> --limit 15` 和 `paper-search.py read`。按需借助 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 将方法落到代码。
+- **Lens Evolution（日常结果回流）**。在同口径下比较对照、种子和代价。只把负结果用于其测试范围，保留有效的部分。可以深化、简化、消融、定向补读或成文。若原前提动摇，当轮用公开词重新调研，或以 `next_task: {"kind":"discovery","objective":"..."}` 请求下一轮保留实测事实和资产、移出旧计划的干净重开题。可另附公开的 `public_query`。自动循环不重复加载两本交互构思技能。
 
 **内循环把想法变成可观察的差异。** 找到影响结论的瓶颈，设计能改变判断的对照。一次小改动能区分因果解释时就用小改动。若现有输入、目标或测量根本看不到预期效果，优先改变信息来源、方法或测量条件。按问题选择实验规模，允许直接跑有判别力的完整实验。记录实际运行配置、比较对象、可比指标和代价。区分实现失败、测量不足与假说不符。
 

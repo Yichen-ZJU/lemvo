@@ -438,13 +438,27 @@ def _split_markdown_sections(content):
     return sections
 
 
-def _filter_by_section(content, pattern, max_chars):
+def _filter_by_section(content, pattern, max_chars, matched_headings=None):
     sections = _split_markdown_sections(content)
     try:
         rx = re.compile(pattern, re.I)
     except re.error:
         rx = re.compile(re.escape(pattern), re.I)
-    matched = [body for heading, body in sections if rx.search(heading) and body]
+    # Keep the descendants of selected sections, even if the parent has
+    # no prose of its own. Do not duplicate nested matches or take siblings.
+    found, selected_depth = [], None
+    for heading, body in sections:
+        match = re.match(r'^(#{1,4})\s+', body)
+        depth = len(match[1]) if match else 0
+        if selected_depth is not None and depth <= selected_depth:
+            selected_depth = None
+        if body and (selected_depth is not None or rx.search(heading)):
+            found.append((heading, body))
+            if selected_depth is None and depth:
+                selected_depth = depth
+    matched = [body for _, body in found]
+    if matched_headings is not None:
+        matched_headings.extend(h for h, _ in found)
     if not matched:
         headings = ['- ' + h for h, _ in sections if h and h != 'Preamble']
         outline = '\n'.join(headings[:40]) if headings else '(no markdown headings found)'
@@ -556,8 +570,9 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
     if not content:
         raise RuntimeError('Failed to fetch paper %s: %s' % (pid, '; '.join(errors)))
 
+    headings = []
     if section:
-        excerpt, truncated, full_chars = _filter_by_section(content, section, max_chars)
+        excerpt, truncated, full_chars = _filter_by_section(content, section, max_chars, headings)
     elif query:
         excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars)
     else:
@@ -569,6 +584,7 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
         'paper_id': pid,
         'source': source,
         'mode_requested': mode,
+        'section_heading': headings[0] if headings and source in ('arxiv-html', 'alphaxiv-full-md') else '',
         'total_chars': full_chars,
         'truncated': truncated,
         'alphaxiv_url': 'https://www.alphaxiv.org/abs/' + bare_paper_id(pid),
@@ -614,6 +630,9 @@ def format_read_markdown(data):
         '',
         data['content'],
     ]
+    if data.get('section_heading'):
+        heading = ' '.join(data['section_heading'].split()).replace('--', ' ')[:120]
+        lines.insert(2, '<!-- section_heading=%s -->' % heading)
     if data['truncated']:
         lines.extend([
             '',

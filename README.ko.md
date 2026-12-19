@@ -3,24 +3,40 @@
 
 <p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/lemvo-ko-still.svg"><img src="assets/lemvo-ko.svg" alt="Lemvo · Claude Code &amp; Codex CLI" width="100%"></picture></a></p>
 
-<p align="center"><a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough">실험 다시 보기 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬 114개</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트 ↗</a></p>
+<p align="center"><a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough">연구 사례 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트 ↗</a></p>
 
-**Lemvo는 Claude Code와 Codex CLI에서 쓰는 AI 연구 에이전트입니다.** 연구 질문이나 논문, 진행 중인 프로젝트를 건네면 문헌을 찾고 코드를 작성해 내 컴퓨터에서 실험합니다. 안쪽 루프는 변경의 효과를 측정하고, 바깥쪽 루프는 결과를 보고 다음 실험을 정합니다.
+**Lemvo 4.0은 Claude Code와 Codex CLI에서 쓰는 AI 연구 도우미입니다.** 질문이나 논문, 진행 중인 프로젝트로 시작하세요. 안쪽 루프는 코드를 작성하고 대조 실험을 진행합니다. 바깥쪽 루프는 새 결과를 설명할 수 있는 가설과 다음 실험을 검토합니다.
+
+[4.0 체험하기](https://yichen-zju.github.io/lemvo/?lang=ko#release) · [시작하기](#quickstart) · [설정 안내서(영어)](docs/USAGE.md#lens-4) · [변경 기록](CHANGELOG.md)
+
+## 관찰한 현상에서 어떻게 새 방법을 만들까요?
+
+세 편만 읽을 수 있다고 합시다. 관련도가 높은 두 논문이 같은 방법을 다뤄도 한 편만 실행 비용을 측정했다면 어떨까요? **주제가 같아도 얻을 수 있는 근거는 다릅니다.** 한 편을 고를 때마다 답을 얻은 질문을 지우고, 남은 질문에 답할 수 있는 논문을 먼저 고르는 방법을 생각해 볼 수 있습니다.
+
+**Lens**는 연구 질문에서 변경안과 예측을 도출하고 **Peers**는 비교할 방법을 찾습니다. [프로젝트 간 경험 공유](codex/skills/research-orchestrator/references/lens-experience.md)를 켜면 과거 해법을 보기 전에 공유를 허용한 관찰과 대조 실험을 참고할 수 있습니다. **Orchestrator**는 예측이 갈리는 지점을 다음 실험에 반영합니다. 공유는 기본적으로 꺼져 있습니다.
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>
 
-## 정확도가 98.04%인데 왜 실험을 계속했을까?
+## 결과에 따라 다음 실험은 어떻게 달라질까요?
+
+| 연구 설계 예시 | 첫 번째 비교 | 다음 단계 |
+|---|---|---|
+| [멀티모달 모델이 사후 학습으로 이미지를 더 잘 이해할까?](https://yichen-zju.github.io/lemvo/?lang=ko#post-training) | 학습 전후에 이미지를 보여 준 경우와 가린 경우를 비교합니다. | 두 경우 모두 개선되면 질문은 그대로 두고 답을 바꾸는 시각적 단서만 바꿉니다. |
+| [Visual OPD가 추론을 개선했을까, 답을 더 일찍 마치게 했을까?](https://yichen-zju.github.io/lemvo/?lang=ko#visual-opd) | 생성 예산을 고정하고 완답률과 양쪽 모두 완답한 문항의 정확도를 비교합니다. | 주된 변화가 완답률이라면 종료 신호와 내용 피드백을 분리합니다. |
+
+<details>
+<summary><strong>CPU 재현 예제 · 흐릿한 손글씨 숫자</strong></summary>
 
 [Codex로 진행한 실험](demonstration/example/)에서는 흐릿한 손글씨 숫자를 얼마나 정확하게 읽을 수 있는지 살펴봤습니다. 평가할 때와 같은 강도로 흐리게 만든 예시를 학습에 넣자 개발 세트 정확도가 **91.76%에서 98.04%**로 올랐습니다.
 
 **예상보다 더 흐릿한 이미지라면 어떨까요?** 같은 모델의 정확도가 **91.63%**까지 떨어졌습니다. 두 가지 강도를 섞어 학습한 모델은 원래 조건에서는 조금 뒤졌지만, 더 흐릿한 조건에서 **96.99%**를 기록해 세 조건의 평균에서도 앞섰습니다.
 
-<p align="center"><a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough"><img src="assets/digits-ko.svg" alt="강한 흐림 조건에서 한 가지 강도로 학습한 모델은 91.63%, 여러 강도로 학습한 모델은 96.99%를 기록했습니다. 독립 테스트 세트에서 선택한 모델은 기존 모델보다 오류가 63건 적었습니다." width="100%"></a></p>
+<p align="center"><a href="demonstration/example/"><img src="assets/digits-ko.svg" alt="강한 흐림 조건에서 한 가지 강도로 학습한 모델은 91.63%, 여러 강도로 학습한 모델은 96.99%를 기록했습니다. 독립 테스트 세트에서 선택한 모델은 기존 모델보다 오류가 63건 적었습니다." width="100%"></a></p>
 
 Lemvo는 개발 세트 결과를 보고 두 번째 모델을 골랐습니다. σ = 0.8인 **독립 테스트 세트**에서 기존 모델의 정확도는 **90.26%**, 선택한 모델은 **93.77%**였습니다. 1,797건 중 오류가 **63건** 줄었습니다.
 
-[실험 다시 보기](https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough) · [코드](demonstration/example/outer_trial.py) · [원본 결과](demonstration/example/results.json) · [그래프](demonstration/example/comparison.png) · [직접 실행하기](demonstration/)
+[실험 다시 보기](demonstration/example/) · [코드](demonstration/example/outer_trial.py) · [원본 결과](demonstration/example/results.json) · [그래프](demonstration/example/comparison.png) · [직접 실행하기](demonstration/)
 
 <details>
 <summary><strong>실험 설계와 개발 세트 결과 보기</strong></summary>
@@ -33,6 +49,8 @@ Lemvo는 개발 세트 결과를 보고 두 번째 모델을 골랐습니다. σ
 [실험 코드](demonstration/example/outer_trial.py)는 UCI 손글씨 숫자 데이터의 8×8 특징 격자에 가우시안 흐림을 적용하고 RBF 커널 SVM으로 분류합니다. 원래 학습 데이터에 단일 강도 모델은 σ = 0.8인 예시를, 다중 강도 모델은 σ = 0.4와 1.2인 예시를 추가해 학습량이 서로 다릅니다. 실제 카메라의 초점 흐림에도 효과가 있는지는 추가 검증이 필요합니다.
 
 기록 재생은 모델을 호출하지 않습니다. 새 실험을 실시간으로 실행하면 설정한 Codex 계정을 사용합니다.
+
+</details>
 
 </details>
 
@@ -89,7 +107,7 @@ bash setup.sh install
 |---|---|
 | 최근 논문에서 방법이 작동하는 원리와 근거가 된 연구, 효과가 사라지는 조건을 살펴봅니다. | 로컬에 저장한 채택 논문 목록을 학회와 연도별로 검색해 베이스라인과 평가 조건을 정합니다. |
 
-[3.6의 새 기능](CHANGELOG.md) · 실험을 설계하기 전에 원문의 방법과 한계를 확인하세요. 비슷한 선행 연구를 비교 대상으로 삼아 아직 풀리지 않은 부분을 실험할 수 있습니다.
+[4.0의 새 기능](CHANGELOG.md) · 실험을 설계하기 전에 원문의 방법과 한계를 확인하세요. 비슷한 선행 연구를 비교 대상으로 삼아 아직 풀리지 않은 부분을 실험할 수 있습니다.
 
 <details>
 <summary><strong>프로젝트에서 Lens와 Peers 실행하기</strong></summary>

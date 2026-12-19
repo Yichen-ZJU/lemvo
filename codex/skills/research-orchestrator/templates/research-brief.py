@@ -1014,24 +1014,20 @@ def seed_summary(files=None, metric_key=None, ledger_rows=None, seed_family=None
         return out_dup
 
     vals = [x['value'] for x in public_items if x.get('value') is not None]
-    if not vals:
+    stats = ev.summarize_seed_values(vals) if hasattr(ev, 'summarize_seed_values') else None
+    if not stats:
         out_empty = {'issue': 'no_numeric_values', 'metric': chosen_metric, 'entries': public_items}
         if excluded:
             out_empty['excluded_entries'] = excluded
         return out_empty
-    n = len(vals)
-    mean_v = sum(vals) / float(n)
-    std_v = math.sqrt(sum((v - mean_v) ** 2 for v in vals) / float(n - 1)) if n > 1 else 0.0
-    svals = sorted(vals)
-    med = svals[n // 2] if n % 2 == 1 else 0.5 * (svals[n // 2 - 1] + svals[n // 2])
     out = {
         'metric': chosen_metric,
-        'n_seeds': n,
-        'mean': round(mean_v, 6),
-        'std': round(std_v, 6),
-        'min': round(svals[0], 6),
-        'median': round(med, 6),
-        'max': round(svals[-1], 6),
+        'n_seeds': stats['n'],
+        'mean': stats['mean'],
+        'std': stats['std'],
+        'min': stats['min'],
+        'median': stats['median'],
+        'max': stats['max'],
         'per_seed': public_items,
     }
     if excluded:
@@ -1062,6 +1058,8 @@ def main(argv=None):
                    help='aggregate mean/std/min/median/max across seed result files')
     p.add_argument('--seed-family', help='exact family first, otherwise prefix (use NAME* for explicit prefix)')
     p.add_argument('--metric', help='metric name for --seed-summary / --seed-family')
+    p.add_argument('--comparison-view', action='store_true',
+                   help='compare active measurements including pending receipts. Add --run ID to read only its comparison groups')
     p.add_argument('--run', action='append', metavar='ID', help='exact run/observation alias, repeatable')
     p.add_argument('--compare', nargs=2, metavar=('CANDIDATE', 'BASELINE'))
     p.add_argument('--symbol', nargs=2, metavar=('FILE.py', 'NAME'), help='definition and same-file call sites')
@@ -1107,6 +1105,15 @@ def main(argv=None):
             rows = strategy.load_experiments(Path.cwd())
             res_sf = seed_summary(metric_key=args.metric, ledger_rows=rows, seed_family=args.seed_family)
             print(json.dumps({'seed_summary': res_sf}, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
+            return 0
+        if args.comparison_view:
+            rows = strategy.load_experiments(Path.cwd())
+            wu = lc.load_sibling(__file__, 'work-unit.py')
+            receipts = wu.pending_receipts_context()
+            delivery = wu._delivery_evidence(Path.cwd(), receipts, ledger_rows=rows, include_ledger=True)
+            cv = ev.comparison_view(delivery['ledger'], invalid_ids=delivery['invalid_ids'],
+                                    focus_ids=args.run, focus_only=bool(args.run))
+            print(json.dumps({'comparison_view': cv}, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
             return 0
         rows = strategy.load_experiments(Path.cwd())
         runs = set(args.run or [])
