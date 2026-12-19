@@ -1,8 +1,8 @@
 window.RESEARCH_DATA = {
- "checkedAt": "2026-12-17",
+ "checkedAt": "2026-12-20",
  "commits": {
-  "claude": "6cc9b73f99bd33215f2b18a50885ecea2185284d",
-  "codex": "6cc9b73f99bd33215f2b18a50885ecea2185284d"
+  "claude": "3b60e0edfce74e4fcb735e4300e8563117544fc4",
+  "codex": "3b60e0edfce74e4fcb735e4300e8563117544fc4"
  },
  "sharedCount": 114,
  "groups": [

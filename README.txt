@@ -1,4 +1,4 @@
-LEMVO 3.8.3  /  PROJECT SITE
+LEMVO 4.0.0  /  PROJECT SITE
 https://yichen-zju.github.io/lemvo/
 https://github.com/Yichen-ZJU/lemvo
 
@@ -13,6 +13,7 @@ Languages
 
 Reading the site
   index.html, styles.css and app.js provide navigation and interaction.
+  #release runs a local, interactive method comparison in method-lab.js.
   #orchestrator explains the two loops. #routes has four starting points.
   #literature shows the principles of #lens and #peers side by side.
   #experiments describes Experiment Forge and Autoresearch.

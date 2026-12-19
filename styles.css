@@ -1,4 +1,4 @@
-/* Lemvo 3.7 · The research engine and an annotated field study */
+/* Lemvo 4.0 · The research engine and an annotated field study */
 :root{--paper:#f8f7f2;--ink:#122d2b;--body:#405550;--muted:#5b6c67;--rule:#ced4cb;--red:#d4421b;--soft:#efeee7;--green:#13685b;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--serif:Georgia,"Times New Roman",serif;--pad:clamp(28px,6.2vw,112px)}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:82px;color:var(--ink);background:var(--paper)}

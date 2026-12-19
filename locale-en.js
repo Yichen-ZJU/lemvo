@@ -1,5 +1,8 @@
 window.LEMVO_EN = {
-  "loopSteps": ["Build → Test","Interpret → Decide"],
+  "loopSteps": [
+    "Build → Test",
+    "Interpret → Decide"
+  ],
   "researchMap": [
     "Research map",
     "How do the loops work together?",
@@ -13,7 +16,7 @@ window.LEMVO_EN = {
     [
       "Explore directions",
       "Turn a question into a method.",
-      "Lens Discovery draws on mechanisms, prior attempts and open problems in related papers to propose methods and controls. If a premise breaks down, it can reopen the question with earlier evidence intact."
+      "Lens Discovery proposes a testable change from the research question, then checks nearby work. If an assumption fails, it can reopen the question with earlier evidence intact."
     ],
     [
       "Refine methods",
@@ -47,12 +50,12 @@ window.LEMVO_EN = {
   "lang": "Language",
   "menu": "Menu",
   "skip": "Skip to content",
-  "title": "Lemvo — AI research in two loops",
-  "desc": "An open-source research agent for Claude Code and Codex CLI. Lemvo turns papers into experiments and uses the results to shape the next idea.",
+  "title": "Lemvo 4.0 · AI research in two loops",
+  "desc": "Start with a research question in Claude Code or Codex CLI. Design a method, challenge it with prior work and opt-in project experience, run experiments and write from evidence.",
   "eyebrow": "Open-source research agent",
   "line1": "Run experiments.",
   "line2": "Refine the idea.",
-  "sub": "Leave an experiment running. Come back to a better question. Start with a paper, an idea or your own code in Claude Code or Codex CLI.",
+  "sub": "Bring a question to Claude Code or Codex CLI. Lemvo designs a method, writes the code and runs comparisons. New results, related work and the lessons you choose to share inform the next experiment.",
   "start": "Get started",
   "watch": "Explore the studies",
   "figure": [
@@ -252,8 +255,8 @@ window.LEMVO_EN = {
   "opdPrompt": "I want to study visual on-policy distillation (OPD). Does the student reason more accurately, or does it control the length of its answers better? Find related work and design an experiment that can tell the two apart.",
   "strap": [
     "Coordinate the two loops",
-    "Find mechanisms in papers",
-    "Compare with accepted work"
+    "Design from evidence",
+    "Find comparable work"
   ],
   "overview": "One project, two decisions.",
   "lead": "Orchestrator starts with your question, code and existing results. It chooses a route, sends a concrete task to the inner loop and brings the evidence back to the outer loop.",
@@ -298,25 +301,25 @@ window.LEMVO_EN = {
   ],
   "delivers": "What you get",
   "literature": "Literature and ideation",
-  "litTitle": "How it works. How it compares.",
-  "litLead": "Read the nearest work for what it establishes and which assumptions still need a test.",
+  "litTitle": "Turn an idea into a testable method.",
+  "litLead": "Lens works from the question and the measurements. Peers helps find the closest method and the conditions under which the two make different predictions.",
   "tools": [
     [
-      "Find the mechanism",
-      "Lens searches recent papers and structured research cards for related methods within and across fields. Source links let you check why a method might work, where it was tested and where it falls short.",
+      "Draft a change and test its premise",
+      "Discovery starts with a change you can implement. Evolution compares the prediction with what happened and keeps the parts that worked. If the premise breaks, reopen the question with the evidence intact.",
       [
-        "Paper search",
-        "Mechanisms and limits",
-        "Sources"
+        "Draft a method",
+        "Compare predictions",
+        "Reopen the question"
       ]
     ],
     [
-      "Choose a fair comparison",
-      "Peers ranks papers from a local catalog of accepted work by relevance, with filters for venue and year. Use it offline to select baselines and align evaluation conditions. Full manuscript comparison requires separate setup and permission.",
+      "Choose a revealing comparison",
+      "Peers searches a local catalog of accepted papers. With methods and scope from the texts you have read, it helps identify shared assumptions, stronger baselines and missing evidence.",
       [
-        "Accepted papers",
-        "Relevance ranking",
-        "Peer comparison"
+        "Find neighbors",
+        "Read the source",
+        "Pick a baseline"
       ]
     ]
   ],
@@ -511,5 +514,60 @@ window.LEMVO_EN = {
         "Stable answers"
       ]
     }
-  ]
+  ],
+  "lab": {
+    "link": "Explore 4.0",
+    "tag": "New in 4.0",
+    "heading": "Draft a method. Find its blind spot.",
+    "lead": "Lens starts with an independent proposal. Peers brings in a nearby method. A lesson from another project can expose a distinction both methods miss. Where would the predictions diverge? Start the next experiment there.",
+    "case": "Interactive study · simulated data",
+    "question": "You can read three papers. Which ones?",
+    "labels": [
+      "Paper · relevance",
+      "Questions",
+      "Covered",
+      "Selected",
+      "papers"
+    ],
+    "targets": [
+      "Mechanism",
+      "Limits",
+      "Cost"
+    ],
+    "stages": [
+      [
+        "First idea",
+        "Take the top three scores",
+        "A and B are the most relevant papers, yet both explain the mechanism. One slot remains for two questions about limits and cost."
+      ],
+      [
+        "Challenge from related work",
+        "Drop a paper on the same topic?",
+        "A common diversity baseline drops B in favor of D because A and B share a topic. An observation from another project suggests that similar documents can answer distinct questions."
+      ],
+      [
+        "Revised method",
+        "Choose the evidence still missing",
+        "After each selection, cross off the question it answers. Prefer an unanswered question, using relevance to break ties. Now change only what B covers. Which method changes its choice?"
+      ]
+    ],
+    "flip": "Make B report cost instead",
+    "back": "Restore B’s original topic",
+    "comparison": [
+      "Two papers cover the mechanism. Cost is missing.",
+      "All three are covered. What if B reports cost too?",
+      "B repeats A. Pick D for the missing cost evidence."
+    ],
+    "alternate": [
+      "B adds cost, so the top three now cover everything.",
+      "B still gets dropped, even though it outranks D on cost.",
+      "B supplies missing evidence and outranks D. Keep B."
+    ],
+    "note": "This illustration runs in your browser. Cross-project experience is off by default and uses only approved materials from projects you specify.",
+    "guide": "Enable project experience",
+    "changes": "Release notes",
+    "test": "Change one condition",
+    "choose": "Compare selection methods",
+    "newQuestion": "Only the evidence from B changed. The relevance scores stayed fixed. The top three papers now answer all three questions. Would dropping a similar topic still help?"
+  }
 };
