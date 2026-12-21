@@ -10,6 +10,8 @@ const html=document.documentElement;
 html.lang=lang==='zh'?'zh-CN':lang;
 document.title=t.title;
 q('meta[name="description"]').content=t.desc;
+q('meta[property="og:description"]').content=t.desc;
+q('meta[property="og:title"]').content=t.title;
 const manual=base+'README'+({en:'',zh:'.zh-CN',ja:'.ja',ko:'.ko'})[lang]+'.md';
 const icons={
  arrow:'<path d="M3 12h17m-7-7 7 7-7 7"/>',
@@ -153,7 +155,7 @@ ${brand}
 <main id="main">
 <section class="hero wrap">
  <div class="intro">
-   <div class="eyebrow"><a class="v4" href="#release"><i></i>${t.lab.link} ${ico("arrow",14)}</a><b></b>${t.eyebrow}</div>
+   <div class="eyebrow"><a class="evolution-link" href="#evolution"><i></i>${t.lab.link} ${ico("arrow",14)}</a><b></b>${t.eyebrow}</div>
    <h1>${t.line1}<br><em>${t.line2}</em></h1>
    <p>${t.sub}</p>
    <div class="ctas"><a class="btn primary" href="#start">${t.start} ${ico('arrow',20)}</a><a class="btn ghost" href="#walkthrough" id="replay">${ico('play',16)} ${t.watch}</a></div>
@@ -171,7 +173,7 @@ ${brand}
 <div class="wrap selector" id="capabilities">
  ${engines.map((name,i)=>`<a data-module="${i}" href="#${anchors[i]}">${seal(i)}<span><b>${name}</b><small>${t.strap[i]}</small></span>${ico('arrow',20)}</a>`).join('')}
 </div>
-<section id="release" aria-labelledby="lab-title"></section>
+<section id="evolution" aria-labelledby="lab-title"></section>
 <section class="wrap feature" id="workflow">
  <div class="split decision" id="orchestrator">
   <div>${kicker('01','Orchestrator')}
@@ -306,7 +308,7 @@ ${brand}
   ${t.licenseNote ? `<div class="license-note">${t.licenseNote} Cheng-I Wu 的 ${ext(base+'codex/skills/academic-research-suite/ars/LICENSE','Academic Research Skills')} 采用 CC BY-NC 4.0，限非商业使用。 ${ext(manual+'#license',t.licenseLink)}</div>` : ''}</div>
  ${ext('https://github.com/Yichen-ZJU','Yichen-ZJU')}</div></div></footer>`;
 
-window.LemvoMethodLab(q('#release'),t.lab,ref('lens-experience'),base+'CHANGELOG.md');
+window.LemvoMethodLab(q('#evolution'),t.lab,ref('lens-experience'));
 // Accessible navigation. Language links keep the current section.
 const menu=q('#menu'), nav=q('#nav'), languagesMenu=q('.languages');
 function openMenu(open){
@@ -372,6 +374,7 @@ function drawing(index){
  return svg+'</svg>';
 }
 const paths=new Map([
+ ['release','evolution'],
  ['research-tools','literature'],['example','walkthrough'],['install','start'],['direction-panel','orchestrator'],
  ['writing-title','writing'],['prepare','lens'],['narrative-lenses-title','writing'],['continuity-title','continuity'],
  ['write','writing'],['demo-player','walkthrough'],['instrument','orchestrator'],['forge','experiments']

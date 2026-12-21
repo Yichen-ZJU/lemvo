@@ -16,7 +16,7 @@ window.LEMVO_EN = {
     [
       "Explore directions",
       "Turn a question into a method.",
-      "Lens Discovery proposes a testable change from the research question, then checks nearby work. If an assumption fails, it can reopen the question with earlier evidence intact."
+      "Lens Discovery surveys the problem, drafts a testable change and checks it against related work. If the premise changes, it can reopen the question and keep the evidence."
     ],
     [
       "Refine methods",
@@ -51,11 +51,11 @@ window.LEMVO_EN = {
   "menu": "Menu",
   "skip": "Skip to content",
   "title": "Lemvo 4.0 · AI research in two loops",
-  "desc": "Start with a research question in Claude Code or Codex CLI. Design a method, challenge it with prior work and opt-in project experience, run experiments and write from evidence.",
+  "desc": "Lemvo is an open-source research agent for Claude Code and Codex CLI. It revises methods as evidence comes in and carries lessons you choose to share into new projects.",
   "eyebrow": "Open-source research agent",
   "line1": "Run experiments.",
   "line2": "Refine the idea.",
-  "sub": "Bring a question to Claude Code or Codex CLI. Lemvo designs a method, writes the code and runs comparisons. New results, related work and the lessons you choose to share inform the next experiment.",
+  "sub": "Bring a question to Claude Code or Codex CLI. Lemvo designs a method, writes code and runs comparisons. Each result can change the next step. Lessons you choose to share can shape a new project.",
   "start": "Get started",
   "watch": "Explore the studies",
   "figure": [
@@ -305,12 +305,12 @@ window.LEMVO_EN = {
   "litLead": "Lens works from the question and the measurements. Peers helps find the closest method and the conditions under which the two make different predictions.",
   "tools": [
     [
-      "Draft a change and test its premise",
-      "Discovery starts with a change you can implement. Evolution compares the prediction with what happened and keeps the parts that worked. If the premise breaks, reopen the question with the evidence intact.",
+      "From papers to a testable method",
+      "Discovery surveys the problem from several angles, sketches a method, then compares it with the closest work. Evolution revises the approach as results arrive. When an assumption breaks, Discovery can revisit the question with the evidence intact.",
       [
-        "Draft a method",
-        "Compare predictions",
-        "Reopen the question"
+        "Explore",
+        "Design",
+        "Test and revise"
       ]
     ],
     [
@@ -516,58 +516,51 @@ window.LEMVO_EN = {
     }
   ],
   "lab": {
-    "link": "Explore 4.0",
-    "tag": "New in 4.0",
-    "heading": "Draft a method. Find its blind spot.",
-    "lead": "Lens starts with an independent proposal. Peers brings in a nearby method. A lesson from another project can expose a distinction both methods miss. Where would the predictions diverge? Start the next experiment there.",
-    "case": "Interactive study · simulated data",
-    "question": "You can read three papers. Which ones?",
-    "labels": [
-      "Paper · relevance",
-      "Questions",
-      "Covered",
-      "Selected",
-      "papers"
+    "link": "How research evolves",
+    "tag": "Research that evolves",
+    "heading": [
+      "One discovery.",
+      "A new starting point."
     ],
-    "targets": [
-      "Mechanism",
-      "Limits",
-      "Cost"
-    ],
-    "stages": [
+    "lead": "Lemvo revises a method as results come in. With your permission, it can also carry a useful question from one project into another.",
+    "steps": [
       [
-        "First idea",
-        "Take the top three scores",
-        "A and B are the most relevant papers, yet both explain the mechanism. One slot remains for two questions about limits and cost."
+        "Notice a surprise",
+        "A vision model sees the same bird against snow and then against trees. It changes its answer."
       ],
       [
-        "Challenge from related work",
-        "Drop a paper on the same topic?",
-        "A common diversity baseline drops B in favor of D because A and B share a topic. An observation from another project suggests that similar documents can answer distinct questions."
+        "Keep the useful comparison",
+        "Hold the subject fixed and change only the background. Does the prediction still hold?"
       ],
       [
-        "Revised method",
-        "Choose the evidence still missing",
-        "After each selection, cross off the question it answers. Prefer an unanswered question, using relevance to break ties. Now change only what B covers. Which method changes its choice?"
+        "Try it on a new problem",
+        "For a birdsong classifier, Lens can adapt the comparison. Keep the same call and replace the sound of wind with rain."
       ]
     ],
-    "flip": "Make B report cost instead",
-    "back": "Restore B’s original topic",
-    "comparison": [
-      "Two papers cover the mechanism. Cost is missing.",
-      "All three are covered. What if B reports cost too?",
-      "B repeats A. Pick D for the missing cost evidence."
+    "example": "Across projects",
+    "illustration": "Interactive example",
+    "labels": [
+      "Bird images",
+      "Bird calls"
     ],
-    "alternate": [
-      "B adds cost, so the top three now cover everything.",
-      "B still gets dropped, even though it outranks D on cost.",
-      "B supplies missing evidence and outranks D. Keep B."
+    "question": "With rain in the background, the prediction…",
+    "choices": [
+      "Changes",
+      "Stays the same"
     ],
-    "note": "This illustration runs in your browser. Cross-project experience is off by default and uses only approved materials from projects you specify.",
-    "guide": "Enable project experience",
-    "changes": "Release notes",
-    "test": "Change one condition",
-    "choose": "Compare selection methods",
-    "newQuestion": "Only the evidence from B changed. The relevance scores stayed fixed. The top three papers now answer all three questions. Would dropping a similar topic still help?"
+    "next": "Next experiment",
+    "responses": [
+      [
+        "Change the training objective",
+        "Mix the same call with different backgrounds. Train for consistent predictions across the mixes, then test on sounds from unfamiliar environments."
+      ],
+      [
+        "Test a different explanation",
+        "This change had no effect. Keep the background fixed and swap in two similar calls from different species. Can the model pick up the difference?"
+      ]
+    ],
+    "note": "Illustration only. Cross-project experience is off by default. Only approved material is eligible when enabled.",
+    "guide": "Share experience",
+    "more": "See the two loops"
   }
 };

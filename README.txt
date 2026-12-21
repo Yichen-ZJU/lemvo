@@ -1,4 +1,4 @@
-LEMVO 4.0.0  /  PROJECT SITE
+LEMVO  /  PROJECT SITE
 https://yichen-zju.github.io/lemvo/
 https://github.com/Yichen-ZJU/lemvo
 
@@ -13,7 +13,10 @@ Languages
 
 Reading the site
   index.html, styles.css and app.js provide navigation and interaction.
-  #release runs a local, interactive method comparison in method-lab.js.
+  #evolution shows how experimental findings can travel across projects.
+  Existing #release links still scroll to this section.
+  method-lab.js illustrates a comparison moving from vision to audio.
+  Select an outcome to change the proposed experiment. All data are illustrative.
   #orchestrator explains the two loops. #routes has four starting points.
   #literature shows the principles of #lens and #peers side by side.
   #experiments describes Experiment Forge and Autoresearch.
