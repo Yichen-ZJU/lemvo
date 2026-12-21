@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline, rebuildable method index. Only lookup() is used in a live handoff.
+"""Local, rebuildable method index. Per-source settlement refresh is opt-in.
 
 The space descriptor, annotation files and DB belong to the authorized local
 operator. They are never read from a project instruction or uploaded by Lens.
@@ -175,6 +175,53 @@ def _resolve(index, pair, arm):
     return rows[0]
 
 
+def _replication_pattern(index, ev, anchor, comparator, group, metric):
+    """Descriptive only. An operator may follow new seeds of a specific verified pair."""
+    a, _, ai = anchor
+    b, _, bi = comparator
+    if (group.get('repeated_axis') != 'seed' or ai.get('seed') is None or ai['seed'] != bi['seed']
+            or ai.get('reference_measurement_key') != bi['measurement_key']):
+        return None
+
+    def recipe(row, item):
+        # Reuse the evidence projection's treatment identity. A family label
+        # or the mere existence of another score does not bind a replication.
+        sig = ev._variant_signature(row, {}, item['seed'])
+        if not sig['config_recorded'] or not sig['cfg_sig']:
+            return None
+        return sig['key']
+
+    target = recipe(a, ai), recipe(b, bi)
+    if None in target or target[0] == target[1]:
+        return None
+    rows = {item['measurement_key']: (row, item) for matches in index.values()
+            for row, g, item in matches if g['group_key'] == group['group_key']}
+    votes = set()
+    seeds = set()
+    for row, item in rows.values():
+        linked = rows.get(item.get('reference_measurement_key'))
+        if not linked or item.get('seed') is None:
+            continue
+        ref, ri = linked
+        if (ri['seed'] != item['seed'] or (recipe(row, item), recipe(ref, ri)) != target
+                or metric not in item['metrics'] or metric not in ri['metrics']):
+            continue
+        for rec in (row, ref):
+            for k in ('recorded_utc', 'timestamp', 'completed_at'):
+                if rec.get(k) and _utc(rec[k]) > time.time():
+                    raise ValueError('future replication')
+        d = item['metrics'][metric] - ri['metrics'][metric]
+        votes.add((d > 0) - (d < 0))
+        seeds.add(item['seed'])
+    if len(seeds) < 2:
+        return None
+    if {-1, 1} <= votes:
+        return 'both signs across paired seeds'
+    if len(votes) > 1:
+        return 'some paired differences were zero'
+    return 'same sign across paired seeds' if votes != {0} else 'all paired differences were zero'
+
+
 def _entry(project, note, index, ev):
     xp = lc.load_sibling(__file__, 'lens-experience.py', _CACHE)
     reversals, unpaired = [], False
@@ -215,6 +262,12 @@ def _entry(project, note, index, ev):
         if field in note:
             body[field] = _text(note[field], 300)
     review = _hash([body, note.get('approval_version')])
+    # Freeze the approved anchor proof above. Additional seeds can change the
+    # caveat, never re-approve an edited anchor or transfer new free text.
+    if note.get('follow_replications') is True and len(pairs) == 1:
+        pattern = _replication_pattern(index, ev, (c, cg, ci), (b, bg, bi), cg, metric)
+        if pattern:
+            body['paired_repeats'] = pattern
     sign = ('mixed' if min(deltas) < 0 < max(deltas) else
             'up' if max(deltas) > 0 else 'down' if min(deltas) < 0 else 'equal')
     diff = '%+.4g' % min(deltas)
@@ -273,7 +326,7 @@ def build(space=None):
     if mode not in ('on', 'shadow'):
         raise ValueError('space is off')
     strategy = lc.load_sibling(__file__, 'research-strategy.py')
-    accepted, rejected, unavailable = [], 0, 0
+    rejected, unavailable = 0, 0
     sources = {}
     for project in projects.values():
         if project.get('write') is not True:
@@ -285,23 +338,40 @@ def build(space=None):
             sources[key] = (stamp, entries, ledger_identity)
         except (OSError, ValueError, KeyError, TypeError):
             unavailable += 1
+    return _publish(path, sources, rejected, unavailable)
+
+
+def _publish(path, sources, rejected=0, unavailable=0, only=None):
+    # A controller may update its own source only. Full replacement is
+    # reserved for the operator's explicit offline build.
+    accepted = []
     if not path.exists():
         try:
             os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except FileExistsError:
             pass
-    with closing(sqlite3.connect(str(path))) as db, db:
+    with closing(sqlite3.connect(str(path), timeout=0.1 if only else 5.0)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS methods (id TEXT PRIMARY KEY, source TEXT, '
                    'stamp TEXT, available REAL, verified REAL, active INTEGER, '
                    'proof TEXT, review TEXT, body TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS revoked (id TEXT PRIMARY KEY)')
         db.execute('CREATE TABLE IF NOT EXISTS lineage (source TEXT PRIMARY KEY, identity TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS refreshed (source TEXT PRIMARY KEY, stamp TEXT)')
         db.execute('BEGIN IMMEDIATE')
         now = time.time()
-        previously_active = {row[0] for row in db.execute('SELECT id FROM methods WHERE active=1')}
-        db.execute('UPDATE methods SET active=0')
+        if only:
+            if set(sources) != {only['key']} or _stamp(only) != sources[only['key']][0]:
+                raise ValueError('source changed during refresh')
+            where, args = ' WHERE source=?', (only['key'],)
+        else:
+            where, args = '', ()
+        previously_active = {r[0] for r in db.execute('SELECT id FROM methods' + where +
+                             (' AND' if where else ' WHERE') + ' active=1', args)}
+        db.execute('UPDATE methods SET active=0' + where, args)
+        db.execute('DELETE FROM refreshed' + where, args)
         for source, (stamp, entries, ledger_identity) in sources.items():
             db.execute('INSERT OR REPLACE INTO lineage VALUES (?,?)', (source, ledger_identity))
+            db.execute('INSERT OR REPLACE INTO refreshed VALUES (?,?)', (source, stamp))
             for card, proof, review in entries.values():
                 key = card['id']
                 prior = db.execute('SELECT available, proof, review, body FROM methods WHERE id=?', (key,)).fetchone()
@@ -316,6 +386,30 @@ def build(space=None):
                            (key, source, stamp, available, now, 1, proof, review, text))
                 accepted.append(key)
     return dict(active=len(accepted), ids=sorted(accepted), rejected=rejected, unavailable=unavailable)
+
+
+def refresh_source(root, engine, space=None):
+    """Refresh only approved entries at an authorized source, never on read."""
+    path, mode, _, projects = _space(space)
+    project = projects.get(Path(root).resolve())
+    if (mode not in ('shadow', 'on') or not project or project.get('write') is not True
+            or project.get('sync_on_settle') is not True or engine not in ('codex', 'claude')
+            or engine not in project['providers']):
+        return None
+    key = project['key']
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refreshed'").fetchone():
+                old = db.execute('SELECT stamp FROM refreshed WHERE source=?', (key,)).fetchone()
+                if old and old[0] == _stamp(project):
+                    return None
+    strategy = lc.load_sibling(__file__, 'research-strategy.py', _CACHE)
+    stamp, entries, count, identity = _compile(project, strategy)
+    # Recheck the external authorization after reading a potentially large ledger.
+    latest, new_mode, _, authorized = _space(space)
+    if latest != path or new_mode != mode or project != authorized.get(project['root']):
+        return None
+    return _publish(path, {key: (stamp, entries, identity)}, count, only=project)
 
 
 def revoke(key, space=None):

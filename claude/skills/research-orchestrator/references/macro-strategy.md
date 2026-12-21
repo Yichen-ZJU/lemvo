@@ -1,4 +1,4 @@
-# Lemvo 3.6 研究决策与方向管理
+# Lemvo 研究决策与方向管理
 
 开放探索时，研究者根据新证据选择下一步。程序负责可靠交接、可比性提示、授权边界和故障恢复。`guided` 在约定交接点等回复，`unattended` 在现有授权内直接执行。两种模式使用同一份项目状态与研究方法。下面的例子可按任务选用。
 
@@ -6,10 +6,13 @@
 
 已有明确任务时，按目标复现、做对照、改善方法或续跑。对开放问题，用公开英文学术检索词联合查询最新论文、Lemvo Lens 机制卡片与（配置了本地目录时的）往年顶会已录用同行（Lemvo Peers，`lemvo-peers.py`），尽早寻找有用的差异，包括最接近方案的适用前提、还缺的信息、反例和可以移植的机制。阅读关键原文或摘要，绝不凭标题脑补同行方法，区分原文观察与自己的猜想。相似研究提供直接对照。仅在相关工作已覆盖具体主张时收窄主张或改变机制。原始观察也可以直接产生可检验的想法。
 
+如果课题还很开放，可以先用 survey 摸清领域。用公开英文词从至多四个角度检索，每个角度默认至多二十条。书单按论文编号去重并交错取样。先从目标和观测提出自己的方法与预测，再用 scout 比对机制，核对读到的段落。默认优先考虑十二篇，可用 `--focus` 调整。正文无法获取时会单独标明摘要或概览。找到关键词仍需核对方法与条件。已有明确疑点时直接用 `scout "<public topic>" --brief` 即可，日常结果回流无需反复做整轮调研。
+
 从项目目录调用模板中的工具。`T` 指向当前安装的 `research-orchestrator/templates` 目录。
 
 ```bash
-python3 "$T/lemvo-lens.py" scout "public english bottleneck or topic" --brief --peers 5 --root . --save literature/scout.md
+python3 "$T/lemvo-lens.py" survey "bird species recognition" --angle "background bias image classification" --angle "birdsong acoustic classification" --angle "audio domain generalization" --save literature/survey.json
+python3 "$T/lemvo-lens.py" scout "birdsong background bias" --survey literature/survey.json --read 12 --brief --save literature/scout.md
 python3 "$T/lemvo-peers.py" search "public english terms" --venue NeurIPS --venue ICLR --limit 6 --enrich 2
 python3 "$T/research-strategy.py" direction-add --root . --id A --status probing \
   --title "Test the missing signal" --public-query "public english academic terms" \

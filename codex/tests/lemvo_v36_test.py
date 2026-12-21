@@ -501,7 +501,7 @@ class LemvoV36Tests(unittest.TestCase):
             (root / 'logs/experiments.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in exps), encoding='utf-8')
 
             snap = self.strategy.analyze(root)
-            self.assertEqual(snap['strategy_version'], '4.0.0')
+            self.assertEqual(snap['strategy_version'], '4.0.1')
             self.assertEqual(snap['direction_frontier']['active_direction']['public_query'], 'visual contrastive decoding object hallucination')
             self.assertTrue(snap['direction_pivot_suggested'])
 
@@ -605,7 +605,10 @@ class LemvoV36Tests(unittest.TestCase):
         self.assertIn('严禁把', pp)
         self.assertIn('lemvo-peers.py evaluate', psr)
         self.assertIn('never as an automated rejection gate', psr)
-        self.assertIn('Lemvo 3.6', macro)
+        self.assertIn('研究决策与方向管理', macro)
+        self.assertIn('survey ', macro)
+        self.assertIn('--survey literature/survey.json', macro)
+        self.assertIn('日常结果回流无需反复做整轮调研', macro)
         self.assertIn('lemvo-peers.py', macro)
         self.assertIn('lemvo-lens.py', macro)
         self.assertIn('--public-query', macro)

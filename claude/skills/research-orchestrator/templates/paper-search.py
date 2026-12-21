@@ -473,7 +473,7 @@ def _filter_by_section(content, pattern, max_chars, matched_headings=None):
     return joined[:max_chars], truncated, len(joined)
 
 
-def _filter_by_query(content, query, max_chars):
+def _filter_by_query(content, query, max_chars, matches=None):
     kws = [w.lower() for w in re.findall(r'[A-Za-z0-9_.-]+', str(query or '')) if len(w) >= 2]
     if not kws:
         s = str(query or '').strip().lower()
@@ -535,6 +535,8 @@ def _filter_by_query(content, query, max_chars):
                 break
             continue
         chosen.append((p_idx, block[:max_chars]))
+        if matches is not None and any(kw in block[:max_chars].lower() for kw in kws):
+            matches.append(p_idx)
         used += need
         if used >= max_chars:
             break
@@ -570,11 +572,11 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
     if not content:
         raise RuntimeError('Failed to fetch paper %s: %s' % (pid, '; '.join(errors)))
 
-    headings = []
+    headings, matches = [], []
     if section:
         excerpt, truncated, full_chars = _filter_by_section(content, section, max_chars, headings)
     elif query:
-        excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars)
+        excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars, matches)
     else:
         full_chars = len(content)
         truncated = full_chars > max_chars
@@ -584,6 +586,7 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
         'paper_id': pid,
         'source': source,
         'mode_requested': mode,
+        'query_match': bool(matches) if query and not section else None,
         'section_heading': headings[0] if headings and source in ('arxiv-html', 'alphaxiv-full-md') else '',
         'total_chars': full_chars,
         'truncated': truncated,
@@ -641,6 +644,140 @@ def format_read_markdown(data):
         ])
     lines.extend(['', '> ' + CONSTRUCTIVE_FOOTER])
     return '\n'.join(lines).strip() + '\n'
+
+
+def survey(queries, per_angle=20, focus=12, backend='auto'):
+    """Search only caller-supplied public angles. No project, model, or method-card lookup."""
+    angles, problems, hits, buckets = [], [], {}, []
+    for query in queries:
+        plain = ' '.join(query.split())
+        if plain and plain.casefold() not in {q.casefold() for q in angles}:
+            angles.append(plain)
+    if not 1 <= len(angles) <= 4 or not 1 <= per_angle <= 20 or not 1 <= focus <= 20:
+        raise ValueError('Use 1–4 different public queries, 1–20 results per query and 1–20 focus papers.')
+    for k, query in enumerate(angles):
+        try:
+            result = search_papers(query, limit=per_angle, backend=backend)
+        except (ValueError, RuntimeError, OSError, http.client.HTTPException) as exc:
+            problems.append({'angle': k, 'error': type(exc).__name__})
+            continue
+        bucket = []
+        for raw in result.get('results', [])[:per_angle]:
+            if not isinstance(raw, dict):
+                continue
+            match = ARXIV_ID_RE.fullmatch(str(raw.get('paper_id') or '').strip())
+            if not match:
+                continue
+            pid = match.group(1)
+            key = bare_paper_id(pid).casefold()
+            row = hits.setdefault(key, {'paper_id': pid, 'angles': []})
+            if k not in row['angles']:
+                row['angles'].append(k)
+                bucket.append(key)
+            for name, cap in (('title', 360), ('date', 16), ('abstract', 4000)):
+                v = raw.get(name) or (raw.get('summary_snippet') if name == 'abstract' else '')
+                if v and not row.get(name):
+                    row[name] = ' '.join(str(v).split())[:cap]
+        buckets.append(bucket)
+    if not hits:
+        raise RuntimeError('No usable papers. Keep any previous survey and proceed with available material.')
+    # Interleave independently ranked lists. Keep distinct IDs even when titles
+    # coincide but prefer unseen titles on the short reading list.
+    ranked, repeats, seen, titles = [], [], set(), set()
+    for rank in range(per_angle):
+        for bucket in buckets:
+            if rank >= len(bucket) or bucket[rank] in seen:
+                continue
+            key = bucket[rank]
+            seen.add(key)
+            title = re.sub(r'\W+', '', hits[key].get('title', '').casefold())
+            (repeats if title and title in titles else ranked).append(hits[key])
+            titles.add(title)
+    return dict(schema='lemvo-survey-v1', queries=angles, errors=problems,
+                papers=ranked + repeats, focus=[r['paper_id'] for r in ranked[:focus]])
+
+
+def survey_selection(path, limit=None, query=''):
+    """The survey file supplies IDs and bibliographic data only, never URLs or query strings."""
+    file = Path(path)
+    if file.is_symlink() or not file.is_file() or file.stat().st_size > 2**21:
+        raise ValueError('invalid survey file')
+    doc = json.loads(file.read_text(encoding='utf8'))
+    if not isinstance(doc, dict) or doc.get('schema') != 'lemvo-survey-v1':
+        raise ValueError('expected a Lens survey JSON file')
+    papers, focus = doc.get('papers'), doc.get('focus')
+    if not isinstance(papers, list) or not isinstance(focus, list) or len(papers) > 80:
+        raise ValueError('invalid paper list')
+    wanted = limit if limit is not None else len(focus)
+    if not 1 <= wanted <= 20:
+        raise ValueError('choose 1–20 papers from the survey')
+    chosen, seen = [], set()
+    for raw in papers:
+        if not isinstance(raw, dict):
+            continue
+        pid = raw.get('paper_id')
+        if not isinstance(pid, str) or not ARXIV_ID_RE.fullmatch(pid):
+            continue
+        if limit is None and pid not in focus:
+            continue
+        key = bare_paper_id(pid).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        row = {k: ' '.join(str(raw.get(k) or '').split())[:cap]
+               for k, cap in (('title', 360), ('date', 16), ('abstract', 4000))}
+        row.update(paper_id=pid, arxiv_url='https://arxiv.org/abs/' + pid)
+        chosen.append(row)
+        if len(chosen) == wanted:
+            break
+    if not chosen:
+        raise ValueError('no eligible papers')
+    # Within the broad focus list the most pertinent papers get the first
+    # available enrichment and reading slots. Never send a draft to a backend.
+    terms = set(re.findall(r'[^\W_]{3,}', query.casefold()))
+    def relevance(row):
+        title = set(re.findall(r'[^\W_]{3,}', row['title'].casefold()))
+        abstract = set(re.findall(r'[^\W_]{3,}', row['abstract'].casefold()))
+        return len(terms & (title | abstract)), len(terms & title)
+    return sorted(chosen, key=relevance, reverse=True)
+
+
+def survey_summary(result):
+    lines = ['Lemvo Lens · field map, untrusted bibliographic leads only. '
+             '%d unique IDs, %d priority reads. No full text read yet.' %
+             (len(result['papers']), len(result['focus']))]
+    for i, q in enumerate(result['queries']):
+        n = sum(i in row['angles'] for row in result['papers'])
+        lines.append('%d. %s (%d)' % (i+1, q[:120], n))
+    for row in result['papers']:
+        if row['paper_id'] in result['focus']:
+            lines.append('[%s] %s' % (row['paper_id'], row.get('title', '')[:110]))
+    if result['errors']:
+        lines.append('Some searches were unavailable. Missing leads carry no scientific verdict.')
+    return '\n'.join(lines)
+
+
+def collect_passages(papers, query, count):
+    """Explicit, bounded second read. Local query filtering; send only the public paper ID."""
+    import time
+    start = time.monotonic()
+    records = []
+    for row in papers[:count]:
+        if time.monotonic() - start > 90:
+            break
+        pid = row['paper_id']
+        try:
+            doc = read_paper(pid, mode='full', query=query, max_chars=2500)
+            source = doc.get('source')
+            kind = ('full-text excerpt' if source in ('alphaxiv-full-md', 'arxiv-html')
+                    else 'overview' if source == 'alphaxiv-overview-md' else 'abstract or metadata')
+            if kind == 'full-text excerpt' and not doc.get('query_match'):
+                kind = 'full text, no passage match'
+            records.append(dict(paper_id=pid, source=source, kind=kind,
+                                excerpt=doc['content'][:2500] if doc.get('query_match') else ''))
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            records.append(dict(paper_id=pid, kind='unavailable'))
+    return records
 
 
 def main(argv=None):

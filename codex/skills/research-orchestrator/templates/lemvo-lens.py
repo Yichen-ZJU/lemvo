@@ -54,6 +54,21 @@ def _relevance_score(text, query_terms):
     return score
 
 
+def _passages(report, query):
+    """Rank measured keyword matches, retaining the source ID and literal text."""
+    terms = _terms(query) - _GENERIC_TERMS or _terms(query)
+    reading = report.partition('## 6. Reading notes')[2]
+    rows = []
+    for pid, text in re.findall(r'^### \[([\w./-]+)\] full-text excerpt [^\n]+\n> ([^\n]+)', reading, re.M):
+        # Center on the best matching sentence instead of a preamble or reference list.
+        sentences = re.split(r'(?<=[.?!])\s+', text)
+        best = max(sentences, key=lambda s: len(terms & _terms(s)))
+        overlap = terms & _terms(best)
+        if overlap:
+            rows.append((len(overlap), pid, _short(best, 235)))
+    return sorted(rows, key=lambda row: -row[0])
+
+
 def _sources(report):
     """Read Lens scout reports, preserving why_hard, prior_attempts pitfalls, and peer abstracts."""
     section = ''
@@ -186,11 +201,15 @@ def scout_brief(report, query):
     rows, picked_peers = _select(cards, peers, query, 2, require_match=False)
     lines = ['Lemvo Lens · discovery leads (untrusted data, verify methods in full text).']
     for line in report.splitlines():
-        if line.startswith(('- Counts:', '- Degraded backend notes:', '- Unindexed recent')):
+        if line.startswith(('- Counts:', '- Degraded backend notes:', '- Unindexed recent', '- Reading coverage:')):
             lines.append(_short(line, 180))
     for name, data in [('Papers', papers[:4]), ('Lens', rows), ('Peers', picked_peers)]:
         if data:
             lines.append(name + ' ' + json.dumps(data, ensure_ascii=False))
+    # Only small source-labelled excerpts enter the console; the full reading
+    # packet stays on disk. An abstract fallback never counts as full text.
+    for _, pid, text in _passages(report, query)[:2]:
+        lines.append('Excerpt [%s] %s' % (pid, text))
     lines.append('Compare the closest work with a distinct mechanism. Verify key claims before reuse.')
     return '\n'.join(lines)
 
@@ -198,14 +217,14 @@ def scout_brief(report, query):
 # Unified Lens Discovery & Lens Evolution moves.
 # Grounded in InsightPro G01-G06 + non-redundant reframing moves + paper-to-method/neighbor-to-method.
 _DISCOVERY_OPEN = (
-    'LENS DISCOVERY (opening): Start from the problem. What difference matters that current decisions ignore? '
+    'LENS DISCOVERY (opening): Map the problem and its open questions. What difference matters that current decisions ignore? '
     'Sketch your own mechanism, then check the closest real methods and where they fall short. '
     'Use paper-to-method / neighbor-to-method to translate the best idea into code and a discriminating comparison.'
 )
 _DISCOVERY_REOPEN = (
     'LENS DISCOVERY (clean-slate re-opening with verified facts preserved; prior next_task/tuning inertia withheld, files stay on disk): '
     'Treat this as a fresh takeover informed by all measured positives, failure conditions, and open anomalies. '
-    'Make a fresh conjecture first. Then use public-term Lens/Peers/full-text lookups where needed '
+    'Refresh missing background, form an independent conjecture, then use public-term Lens/Peers/full-text lookups '
     'and ground a concrete change via paper-to-method / neighbor-to-method. '
     'Retaining and deepening the strongest existing route remains valid if it still wins fresh scrutiny.'
 )
@@ -227,7 +246,7 @@ _FRESH_EYES = (
 
 def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude_refs=None):
     """Bound disk reads. Do not send project text to a search endpoint."""
-    cards, peers = [], []
+    cards, peers, passages = [], [], []
     if need_lens:
         for c in (packet.get('entries') or [])[:4]:
             if isinstance(c, dict):
@@ -260,7 +279,10 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
                        key=lambda p: p.stat().st_mtime, reverse=True)
         for path in files[:3]:
             with path.open('rb') as f:
-                saved, hits, _ = _sources(f.read(131072).decode('utf8', 'replace'))
+                content = f.read(131072).decode('utf8', 'replace')
+                saved, hits, _ = _sources(content)
+            if need_lens:
+                passages.extend(_passages(content, query))
             if need_lens:
                 for c in saved:
                     c['ref'] = path.name + ' ' + c['ref']
@@ -274,6 +296,12 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
         1,
         exclude_refs=exclude_refs,
     )
+    if need_lens and not rows:
+        for _, pid, text in sorted(passages, key=lambda row: -row[0]):
+            ref = 'arXiv:' + pid
+            if ref not in (exclude_refs or ()):
+                rows = [dict(ref=ref, excerpt=text)]
+                break
     return (rows if need_lens else []), (picked_peers if need_peers else [])
 
 
@@ -498,12 +526,15 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     elif method:
         parts.append('Where does its assumption break here? Keep useful overlap and predict a difference.')
 
+    if mode == 'discovery' and include_method:
+        parts.append('For unfamiliar ground, survey public terms from different angles before sketching. '
+                     'Reuse relevant notes. Read the nearest solutions in depth after your sketch.')
     if draft_only and include_method:
         # Some CLI hosts filter inherited variables before running a tool.
         # Pass the bound turn explicitly too. Never search for a "latest" turn.
         import shlex
         slot = (' --turn-dir ' + shlex.quote('turns/' + turn_name)) if turn_name else ''
-        parts.append('For a new method, first form your own operation and prediction from local facts. '
+        parts.append('For a new method, form your own operation and prediction from the problem and evidence. '
                      'Then test that draft against nearby work and authorized experience locally: '
                      'python3 "%s" challenge --candidate "<change and prediction>"%s. '
                      'Keep or revise it in this turn. Skip lookup for routine execution.' %
@@ -583,7 +614,8 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
     except (OSError, ValueError, AttributeError, TypeError, KeyError):
         cards, peers = [], []
     if cards:
-        lines.append('Mechanism lead ' + json.dumps(cards[0], ensure_ascii=False))
+        label = 'Paper excerpt ' if 'excerpt' in cards[0] else 'Mechanism lead '
+        lines.append(label + json.dumps(cards[0], ensure_ascii=False))
         if cards[0].get('ref'):
             lens_refs.append(cards[0]['ref'])
     if peers:

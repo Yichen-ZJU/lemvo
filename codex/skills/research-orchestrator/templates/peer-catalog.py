@@ -525,7 +525,7 @@ _GENERIC_ML_TERMS = frozenset((
 
 def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
                  catalog_dir=None, exclude_title='', all_venues=False,
-                 enrich=0, paper_backend='auto'):
+                 enrich=0, paper_backend='auto', context_titles=()):
     """Search local accepted-paper presets using pure-stdlib unigram+bigram TF-IDF.
 
     Guarantees:
@@ -609,10 +609,16 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             'enrich_errors': [],
         }
 
+    # Local query expansion. A nearby title can supply an alternate name
+    # missing in the catalog. No title is used as a network search query.
+    context = Counter()
+    for title in context_titles:
+        context.update(set(_tokenize_english(title)) - _GENERIC_ML_TERMS - set(q_tokens))
     q_unigrams = set(q_tokens)
     q_terms = _build_terms(q_tokens)
     q_tf = Counter(q_terms)
-    q_term_set = set(q_tf.keys())
+    q_term_set = set(q_tf) | set(context)
+    q_unigrams.update(context)
     excl_tokens = _title_tokens(exclude_title) if exclude_title else set()
 
     # Single-pass corpus scan: only materialize term counts for papers sharing
@@ -725,6 +731,15 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
         if w > 0.0:
             q_weights[term] = w
             q_norm_sq += w * w
+    if context:
+        # A single incidental word in a paper title is weak evidence.
+        # Terms repeated across the shortlist carry more weight.
+        peak = max(context.values())
+        for term, freq in context.items():
+            if term in idf:
+                w = idf[term] * math.sqrt(freq / peak)
+                q_weights[term] = w
+                q_norm_sq += w * w
     q_norm = math.sqrt(q_norm_sq) if q_norm_sq > 0.0 else 1.0
 
     # Length-normalized cosine approximation with IDF weights.
@@ -783,6 +798,9 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             hit['arxiv_id'] = str(row['arxiv_id'])
         if row.get('openreview_id'):
             hit['openreview_id'] = str(row['openreview_id'])
+        if context:
+            hit['match_source'] = ('query' if set(_tokenize_english(title)) & set(q_tokens)
+                                   else 'survey or metadata')
         hits.append(hit)
         if len(hits) >= cap:
             break

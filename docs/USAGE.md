@@ -151,6 +151,23 @@ Tier labels (`T0`–`T3`), repeated diagnostics, proxy scale and plateaus help i
 ---
 
 <a id="5-literature-retrieval-paper-searchpy--arxiv-mcp"></a>
+<a id="lens-survey"></a>
+
+### Use previous findings to design the next experiment
+
+Ask Lemvo to study birdsong recognition across recording sites, identify methods that depend on the recording environment and design a test for a transferable idea. Lens Discovery can survey several angles, develop a hypothesis from local observations and check it against source passages and Peers.
+
+To run the tools manually from your project, use only public academic search terms.
+
+~~~bash
+python3 "$T/lemvo-lens.py" survey "bird species recognition" --angle "background bias image classification" --angle "birdsong acoustic classification" --angle "audio domain generalization" --save literature/survey.json
+python3 "$T/lemvo-lens.py" scout "birdsong background bias" --survey literature/survey.json --read 12 --brief --save literature/scout-initial.md
+~~~
+
+A survey combines up to four searches of up to 20 papers each and deduplicates arXiv IDs. Set `--focus` to adjust the shortlist from its default of 12. Use `--read` to attempt passage retrieval for up to 20 papers. The saved report distinguishes full texts, matched excerpts, overviews and abstracts. Use `--brief` for a compact reply. Routine Lens Evolution can work from the latest results and use `scout "<topic>" --brief` for a quick lookup.
+
+To refresh shared notes as results arrive, enable `sync_on_settle` for a source in the [experience configuration](../codex/skills/research-orchestrator/references/lens-experience.md). Use `follow_replications` on an approved note to track paired replications across seeds. Cross-project sharing is off by default.
+
 <a id="lens-4"></a>
 
 ### Design a method before consulting other projects

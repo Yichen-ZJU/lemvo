@@ -102,7 +102,10 @@ class Liveness(unittest.TestCase):
 
     def calls(self):
         f=self.p/'.test-calls.jsonl'
-        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+        # The fake CLI may be appending a long prompt during polling.
+        # Only newline-terminated calls have been published. Parse each strictly.
+        snapshot = f.read_text() if f.exists() else ''
+        return [json.loads(x) for x in snapshot.rpartition('\n')[0].splitlines()]
 
     def test_bootstrap_with_caller_initializes_machine_state(self):
         (self.p/'CHARTER.md').write_text('Research the convergence of a CPU estimator.')

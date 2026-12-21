@@ -209,6 +209,23 @@ python3 "$STRAT" check-dup --root . --family blur --config-json '{"sigma":0.8,"s
 ---
 
 <a id="5-文献检索工具paper-searchpy-与-arxiv-mcp"></a>
+<a id="lens-survey"></a>
+
+### 让下一轮研究用上之前的发现
+
+直接告诉 Lemvo「我想研究跨地点的鸟声识别。看看哪些方法依赖录音环境，再从其他领域找可迁移的办法。把最值得试的想法变成一个能验证的实验。」Lens Discovery 可以先从不同角度收集书目。根据本题的线索提出假设后，再对照原文与 Peers，找出哪些实验条件会改变判断。
+
+也可以在项目目录手动调用。只填写可以公开的学术检索词。
+
+~~~bash
+python3 "$T/lemvo-lens.py" survey "bird species recognition" --angle "background bias image classification" --angle "birdsong acoustic classification" --angle "audio domain generalization" --save literature/survey.json
+python3 "$T/lemvo-lens.py" scout "birdsong background bias" --survey literature/survey.json --read 12 --brief --save literature/scout-initial.md
+~~~
+
+一次可以检索 1 至 4 组词，每组最多 20 篇，书单按论文编号去重。用 `--focus` 调整候选数，默认 12 篇。`--read` 指定尝试读取的篇数，上限 20 篇。完整笔记分开记录正文获取、关键词命中、概览和摘要。用 `--brief` 控制送入会话的篇幅。日常的 Lens Evolution 直接比较实验结果，需要补读时可用 `scout "<topic>" --brief`。
+
+要让新结果自动修正共享经验，在[经验库配置](../codex/skills/research-orchestrator/references/lens-experience.md)里给来源项目开启 `sync_on_settle`。另在获准说明中设置 `follow_replications`，同条件的配对复现就能更新跨种子结论。默认不跨项目共享。
+
 <a id="lens-4"></a>
 
 ### 先独立构思，再用近邻工作挑战初稿

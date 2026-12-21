@@ -566,7 +566,8 @@ class InsightProClient(object):
 
     def scout(self, query, exclude_domains=(), papers_limit=6, domains_limit=4,
               collisions_limit=6, paper_backend='auto', enrich_papers=3,
-              peers_venues=None, peers_limit=5, peers_dir=None, enrich_peers=2):
+              peers_venues=None, peers_limit=5, peers_dir=None, enrich_peers=2,
+              reading_list=None):
         q = ' '.join(str(query or '').split())
         if not q:
             raise InsightProError('Query must not be empty')
@@ -592,7 +593,10 @@ class InsightProClient(object):
         seen_pids = set()
         seen_arxiv = set()
 
-        if paper_backend != 'none':
+        if reading_list is not None:
+            recent_papers = reading_list
+            paper_search_backend = 'local survey'
+        elif paper_backend != 'none':
             ps_mod = _load_paper_search_module()
             if ps_mod is None or not hasattr(ps_mod, 'search_papers'):
                 errors.append('paper_search: sibling paper-search.py unavailable')
@@ -688,13 +692,18 @@ class InsightProClient(object):
                 peer_catalog_note = 'Lemvo Peers catalog unavailable'
             else:
                 try:
+                    # Use local survey context to rank accepted works. No survey
+                    # title is ever added to an external query.
+                    catalog_options = {}
+                    if reading_list:
+                        catalog_options['context_titles'] = [r.get('title', '') for r in reading_list]
                     pc_res = pc_mod.search_peers(
                         q,
                         venues=peers_venues or None,
                         limit=max(1, min(20, int(peers_limit))),
                         catalog_dir=peers_dir,
                         enrich=(max(0, int(enrich_peers)) if paper_backend != 'none' else 0),
-                        paper_backend=paper_backend,
+                        paper_backend=paper_backend, **catalog_options
                     )
                     peer_catalog_status = str(pc_res.get('status') or 'unavailable')
                     peer_catalog_note = str(pc_res.get('note') or '')
@@ -963,6 +972,8 @@ def _format_human(cmd, res, requested=None):
                         idx, ap.get('venue', '?'), ap.get('year', ''), ap.get('tier', 'main'),
                         float(ap.get('similarity') or 0.0), ap.get('title', 'Untitled'),
                     ))
+                    if ap.get('match_source'):
+                        lines.append('- Local match: ' + ap['match_source'])
                     refs = [x for x in (('arXiv:' + str(ap['arxiv_id'])) if ap.get('arxiv_id') else '', ap.get('pdf_url')) if x]
                     if refs:
                         lines.append('- Links: %s' % ' | '.join(refs))
@@ -981,6 +992,18 @@ def _format_human(cmd, res, requested=None):
                         lines.append('- Two-hop read: `%s`' % ap['read_command'])
             elif peer_note:
                 lines.append('(%s)' % peer_note)
+        if res.get('reading_requested'):
+            excerpts = res.get('readings', [])
+            lines.extend(['', '## 6. Reading notes (untrusted excerpts, check original sources)',
+                          '- Reading coverage: %d requested | %d attempted | %d full texts | %d keyword-matched excerpts' %
+                          (res['reading_requested'], len(excerpts),
+                           sum(r['kind'].startswith('full') for r in excerpts),
+                           sum(r['kind'] == 'full-text excerpt' for r in excerpts))])
+            for item in excerpts:
+                lines.append('### [%s] %s (%s)' % (
+                    item['paper_id'], item['kind'], item.get('source') or 'no source'))
+                if item.get('excerpt'):
+                    lines.append('> ' + ' '.join(item['excerpt'].split()))
         lines.extend([
             '',
             'Next step: synthesize genuinely distinct candidate direction(s) as useful (no fixed count required), recording a safe --public-query and cheap entry_probe via:',
@@ -1050,15 +1073,24 @@ def main(argv=None, brief_formatter=None):
     p_paps = sub.add_parser('papers', parents=[common])
     p_paps.add_argument('paper_ids', nargs='+')
 
+    survey = sub.add_parser('survey', parents=[common], help='Map a field using public queries. Save a reusable JSON reading list.')
+    survey.add_argument('query', help='public subject only')
+    survey.add_argument('--angle', action='append', default=[], help='additional public search, repeat up to three times')
+    survey.add_argument('--per-angle', type=int, default=20)
+    survey.add_argument('--focus', type=int, default=12)
+    survey.add_argument('--paper-backend', choices=('auto', 'alphaxiv', 'arxiv'), default='auto')
+
     p_sct = sub.add_parser('scout', parents=[common], help='Lemvo Lens paper search with mechanism cards and optional Lemvo Peers comparisons')
     p_sct.add_argument('query')
     if brief_formatter is not None:
         p_sct.add_argument('--brief', action='store_true', help='Keep the complete --save file and show short design leads on stdout')
     p_sct.add_argument('--exclude-domain', action='append', default=[])
-    p_sct.add_argument('--papers', type=int, default=6)
+    p_sct.add_argument('--survey', help='use priority IDs from a local Lens survey instead of searching again')
+    p_sct.add_argument('--read', type=int, default=0, help='extract passages from up to N priority papers (public IDs only)')
+    p_sct.add_argument('--papers', type=int, default=None)
     p_sct.add_argument('--domains', type=int, default=4)
     p_sct.add_argument('--collisions', type=int, default=6)
-    p_sct.add_argument('--enrich', type=int, default=3)
+    p_sct.add_argument('--enrich', type=int, default=None)
     p_sct.add_argument('--paper-backend', choices=('auto', 'alphaxiv', 'arxiv', 'none'), default='auto')
     p_sct.add_argument('--peers-venue', action='append', default=[])
     p_sct.add_argument('--peers', type=int, default=5)
@@ -1077,6 +1109,23 @@ def main(argv=None, brief_formatter=None):
         timeout_val = getattr(args, 'timeout', DEFAULT_TIMEOUT)
         no_cache_val = bool(getattr(args, 'no_cache', False))
         json_out = bool(getattr(args, 'json', False))
+        if args.command == 'survey':
+            papers = _load_paper_search_module()
+            if papers is None:
+                raise InsightProError('Paper search unavailable.')
+            try:
+                terms = [args.query] + args.angle
+                guard = _load_peer_catalog_module()
+                if not guard or any(guard.inspect_public_query(q)['contaminated'] for q in terms):
+                    raise ValueError('Survey requires public English terms. Remove project identifiers and private paths.')
+                result = papers.survey(terms, args.per_angle, args.focus, args.paper_backend)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise InsightProError(str(exc))
+            raw = json.dumps(result, ensure_ascii=False, indent=2)
+            if getattr(args, 'save', None):
+                _atomic_write(args.save, raw + '\n')
+            print(raw if json_out else papers.survey_summary(result))
+            return 0
         client = InsightProClient(
             base_url=base_url,
             root=root_dir,
@@ -1108,19 +1157,38 @@ def main(argv=None, brief_formatter=None):
         elif args.command == 'papers':
             res = client.papers_batch(args.paper_ids)
         elif args.command == 'scout':
+            if not 0 <= args.read <= 20 or (args.read and (not args.survey or args.paper_backend == 'none')):
+                raise InsightProError('--read requires --survey, a paper backend and 1–20 papers.')
+            options = {}
+            if args.survey:
+                guard = _load_peer_catalog_module()
+                if not guard or guard.inspect_public_query(args.query)['contaminated']:
+                    raise InsightProError('Use public English terms for a survey follow-up.')
+                ps = _load_paper_search_module()
+                if ps is None:
+                    raise InsightProError('Paper search unavailable.')
+                try:
+                    if getattr(args, 'save', None) and Path(args.save).resolve() == Path(args.survey).resolve():
+                        raise ValueError('choose a different destination for the scout report')
+                    options['reading_list'] = ps.survey_selection(args.survey, args.papers, args.query)
+                except (OSError, ValueError) as exc:
+                    raise InsightProError('Cannot read survey: %s' % exc)
             res = client.scout(
                 args.query,
                 exclude_domains=args.exclude_domain,
-                papers_limit=args.papers,
+                papers_limit=args.papers if args.papers is not None else 6,
                 domains_limit=args.domains,
                 collisions_limit=args.collisions,
                 paper_backend=args.paper_backend,
-                enrich_papers=args.enrich,
+                enrich_papers=args.enrich if args.enrich is not None else (6 if args.survey else 3),
                 peers_venues=args.peers_venue or None,
                 peers_limit=args.peers,
                 peers_dir=args.peers_dir,
-                enrich_peers=args.enrich_peers,
+                enrich_peers=args.enrich_peers, **options
             )
+            if args.read:
+                res['reading_requested'] = args.read
+                res['readings'] = ps.collect_passages(options['reading_list'], args.query, args.read)
         else:
             parser.print_help()
             return 64

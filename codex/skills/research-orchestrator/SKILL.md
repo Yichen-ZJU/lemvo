@@ -45,7 +45,7 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 **Lemvo Lens 把方法构思放在同一个研究回合。** 开放探索先从本题的约束、有效观测和预期落差勾勒一个操作，预测它在哪些情况下会改变决定。再用工作单里的 `lemvo-lens.py challenge --candidate "<操作与预测>"` 对照本地 Peers 与[授权经验](references/lens-experience.md)。找出初稿和近邻可能共同忽略的区别，值得改就改，并用能区分两者的对照验证。已有方法够好也可以继续。常规执行、复现和确认按约定推进。
 
-- **Lens Discovery（开题与主动重开题）**。有初步想法后用公开词检索 `lemvo-lens.py scout "<topic>" --brief --peers 5 --save literature/scout-initial.md`，需要时补读 `domains`、`domain <id> --limit 15` 和 `paper-search.py read`。按需借助 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 将方法落到代码。
+- **Lens Discovery（开题与主动重开题）**。陌生课题可以先用公开检索词从问题、失效条件和相邻领域做 [survey](references/macro-strategy.md)，只看文献分布。形成自己的假设后，复用书单做 `scout --survey literature/survey.json --read 12 --brief`，从原文和同行工作中找能改变方法的证据。深度按问题调整，已有明确方案可直接推进。按需借助 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 设计实现。
 - **Lens Evolution（日常结果回流）**。在同口径下比较对照、种子和代价。只把负结果用于其测试范围，保留有效的部分。可以深化、简化、消融、定向补读或成文。若原前提动摇，当轮用公开词重新调研，或以 `next_task: {"kind":"discovery","objective":"..."}` 请求下一轮保留实测事实和资产、移出旧计划的干净重开题。可另附公开的 `public_query`。自动循环不重复加载两本交互构思技能。
 
 **内循环把想法变成可观察的差异。** 找到影响结论的瓶颈，设计能改变判断的对照。一次小改动能区分因果解释时就用小改动。若现有输入、目标或测量根本看不到预期效果，优先改变信息来源、方法或测量条件。按问题选择实验规模，允许直接跑有判别力的完整实验。记录实际运行配置、比较对象、可比指标和代价。区分实现失败、测量不足与假说不符。

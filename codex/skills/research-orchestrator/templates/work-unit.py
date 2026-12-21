@@ -6759,7 +6759,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                          (completed_exps_cnt, td))
         else:
             parts.append(smod.render_ledger_text(strategy))
-    if bootstrap_scout_suggested:
+    if bootstrap_scout_suggested or explicit_discovery:
         base_dir = Path(__file__).resolve().parent
         ip_tool = base_dir / 'lemvo-lens.py'
         paper_tool = base_dir / 'paper-search.py'
@@ -6771,14 +6771,18 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             p.as_posix() for p in Path('literature').glob('scout*.md')
             if not p.is_symlink() and p.is_file() and p.stat().st_size >= 80
         )
-        if existing_scouts:
+        survey_path = Path('literature/survey.json')
+        if existing_scouts or (survey_path.is_file() and not survey_path.is_symlink()):
             start = ('OPEN-EXPLORATION NEXT STEP (existing scout note(s) detected): '
-                     'After drafting, reuse matching work. Refresh only for a changed question or missing mechanism.')
+                     'Reuse relevant notes. Refresh missing angles only if the question has changed.')
         else:
             start = ('OPEN-EXPLORATION SCOUTING WORKFLOW (Lemvo Lens + Lemvo Peers): '
-                     'Use a supplied solution directly. Otherwise, after your first sketch use public English terms: '
-                     '%s scout "<topic>" --brief --save literature/scout-initial.md. '
-                     'Continue with available sources offline.' % ip_cmd)
+                     'Use a supplied solution directly. Otherwise map unfamiliar ground with public terms only.')
+        start += ('\nDiscovery tools as needed: %s survey "<field>" --angle "<failure>" --angle "<adjacent field>" '
+                  '--save literature/survey.json. After your own sketch: %s scout "<public mechanism>" '
+                  '--survey literature/survey.json --read 12 --brief --save literature/scout-initial.md. '
+                  'Adjust depth to the question. Omit --survey and --read for quick scouting. '
+                  'Continue offline if needed.' % (ip_cmd, ip_cmd))
         parts.append(start + '\nVerify key methods with %s read <arxiv_id> --mode full --query "<method>". '
                      'Use the saved public source, not a title alone. Keep genuinely distinct options as useful '
                      '(add --set-active for the chosen one) via %s direction-add --id <id> --title "<title>" --public-query "<public terms>" '
@@ -6926,7 +6930,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             '`python3 %s/paper-pipeline.py ingest-review <review.json|md> --manuscript <draft>` (routes critiques into factual_reply / method_change / experiment_gap / writing_fix).'
             % (tools_dir, tools_dir, tools_dir, tools_dir, tools_dir, tools_dir, tools_dir)
         )
-    if literature_trigger and not (bootstrap_scout_suggested or direction_pivot_suggested or local_lookup):
+    if literature_trigger and not (bootstrap_scout_suggested or explicit_discovery or direction_pivot_suggested or local_lookup):
         paper_tool = Path(__file__).resolve().with_name('paper-search.py')
         tool_cmd = 'python3 %s' % str(paper_tool) if paper_tool.is_file() else 'python3 paper-search.py'
         ip_tool = Path(__file__).resolve().with_name('lemvo-lens.py')
@@ -8117,6 +8121,18 @@ def _update_commitment_state(td, plan, result, runtime, smod):
         return doc
 
 
+def _refresh_source(engine):
+    """Optional local side effect after promotion. No work, retry, or wake on failure."""
+    if not os.environ.get('LEMVO_EXPERIENCE_SPACE'):
+        return
+    try:
+        store = _lc.load_sibling(__file__, 'experience-store.py', _MOD_CACHE)
+        store.refresh_source(Path.cwd(), engine)
+    except Exception as exc:
+        # Neither the path nor project text should enter operational logs.
+        print('Optional source refresh skipped (%s).' % type(exc).__name__, file=sys.stderr)
+
+
 def _confirm_analogy(td, info):
     if not _ev.obj(info).get('shown'):
         return
@@ -8166,6 +8182,8 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         rc = runtime.get('engine_rc') or 1
     marker = load(td/'work-settlement.json', {}) or {}
     if marker.get('successful'):
+        if marker.get('promoted') and marker.get('refresh_engine'):
+            _refresh_source(marker['refresh_engine'])
         if marker.get('promoted') and marker.get('analogy_delivered'):
             _confirm_analogy(td, (load(td/'context-plan.json', {}) or {}).get('lens_experience'))
         if marker.get('promoted') and marker.get('lens_displays'):
@@ -8304,11 +8322,15 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             atomic(LAST_RESULT, result)
         settlement = {'successful': True, 'turn_id': td.name, 'promoted': True, 'recorded_utc': now()}
         transfer = _ev.obj(plan.get('lens_experience'))
+        if delivered and os.environ.get('LEMVO_EXPERIENCE_SPACE') and plan.get('engine') in ('codex', 'claude'):
+            settlement['refresh_engine'] = plan['engine']
         if delivered and transfer.get('shown'):
             settlement['analogy_delivered'] = True
         if lens_displays:
             settlement['lens_displays'] = lens_displays
         atomic(td/'work-settlement.json', settlement)
+        if settlement.get('refresh_engine'):
+            _refresh_source(settlement['refresh_engine'])
         if settlement.get('analogy_delivered'):
             _confirm_analogy(td, transfer)
         if lens_displays:

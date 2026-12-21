@@ -362,6 +362,8 @@ def rank(cards, query):
 def analogy(c, role='operation'):
     # Only the approved reading leaves retrieval. Never include a metric or verdict.
     label = 'Local analogy [%s]' % c['id'][:8]
+    if c.get('paired_repeats'):
+        label += ' (' + c['paired_repeats'] + ')'
     if c.get('unpaired'):
         label += ' (unpaired reference)'
     if role == 'contrast':
@@ -379,6 +381,8 @@ def counterexample(c):
     problem = {'condition': c['condition'], 'scope_limit': c['limit']}
     if c.get('comparison'):
         problem['distinguishing_test'] = c['comparison']
+    if c.get('paired_repeats'):
+        problem['source_checks'] = c['paired_repeats']
     if c.get('unpaired'):
         problem['support'] = 'unpaired reference'
     return 'Local analogy [%s] (test fit only) %s' % (
@@ -424,6 +428,18 @@ def suggest(root, engine, branch, query, previous=None, excluded=(), corrections
         if uid in space['invalidated'] or (uid in current and current[uid] != version):
             if info['mode'] == 'on' and (not old or old.get('correction') and old['id'] == uid):
                 info['shown'] = dict(id=uid, version=version, correction=True)
+                updated = next((c for c in cards if c['id'] == uid), {})
+                if updated.get('paired_repeats'):
+                    # On a matching lookup return the amended comparison once,
+                    # instead of retracting it and serving it again next turn.
+                    shown_here = seen.get('shown', {}).get(scope, {}).get(uid, [])
+                    if (as_challenge and query and uid not in excluded and not old
+                            and version in shown_here and updated['version'] not in shown_here
+                            and rank(cards, query)['combined'] == updated):
+                        info.pop('shown')
+                        continue
+                    return ('Local analogy [%s] was updated (%s). Recheck the earlier comparison. '
+                            'Your own measurements stand.' % (uid[:8], updated['paired_repeats'])), info
                 return ('Local analogy [%s] is no longer verified. Disregard the old reference. '
                         'Your own measurements stand.' % uid[:8]), info
     if query is None or (corrections_only and info['mode'] != 'shadow'):

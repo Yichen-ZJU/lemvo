@@ -1,3 +1,9 @@
+# 4.0.1 - 2026-12-21
+
+- Lens Discovery can survey a field from several public queries, reuse a deduplicated reading list and extract relevant passages. Reports distinguish retrieved full texts, keyword matches, overviews and abstracts. The short path stays available for routine experiments.
+- Peers can use the shortlist to find related work under different terminology in the local catalog.
+- An authorized source can opt into refreshing its own approved notes on settlement. Comparable paired replications can update an observation when seeds disagree. Sharing stays off by default and requires no additional model call.
+
 # 4.0.0 - 2026-12-20
 
 - Lens Discovery and Evolution start a method from the project's own constraints and observations. An optional local `challenge` lookup compares a draft with a Peers method and a scoped observation from an authorized project. An explicit `borrow` can retrieve the earlier approach.
