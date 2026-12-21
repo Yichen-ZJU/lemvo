@@ -7,13 +7,15 @@
 
 **Lemvo 4.0 は Claude Code と Codex CLI で使える研究支援 AI です。** 問い、論文、進行中のプロジェクトから始められます。内側のループで実装と比較実験を進め、外側のループで結果を説明できる仮説と次の一手を考えます。
 
-[4.0 を体験する](https://yichen-zju.github.io/lemvo/?lang=ja#release) · [はじめる](#quickstart) · [設定ガイド（英語）](docs/USAGE.md#lens-4) · [更新履歴](CHANGELOG.md)
+[研究が進化する過程を体験](https://yichen-zju.github.io/lemvo/?lang=ja#evolution) · [はじめる](#quickstart) · [設定ガイド（英語）](docs/USAGE.md#lens-4) · [更新履歴](CHANGELOG.md)
 
-## 観察を新しい手法につなげるには？
+## ひとつの発見を、次の研究の出発点に
 
-読む論文を3本に絞るとします。関連度の高い2本が同じ手法を扱っていても、片方だけが実行コストを測っていたらどうでしょう。**テーマが重なっても、得られる証拠は違います。** そこで、論文を選ぶたびに答えが得られた問いを消し、残る問いに答えられる論文を優先する方法が考えられます。
+**画像認識の実験を、鳥の鳴き声の研究に生かすには？** 同じ鳥の画像で背景を雪原から森に変えると、モデルの判定が変わったとします。対象を変えずに背景だけを変えても、同じ答えが返ってくるか。この問いは別の研究でも役立ちます。
 
-**Lens** が研究対象から変更案と予測を考え、**Peers** が比較対象を探します。[プロジェクト間の知見の共有](codex/skills/research-orchestrator/references/lens-experience.md)を有効にすると、過去の解法を読む前に、許可された観察や検証方法を参照できます。**Orchestrator** は予測が分かれる条件を次の実験に生かします。共有は初期設定でオフです。
+**Lens** は[共有を許可した知見](codex/skills/research-orchestrator/references/lens-experience.md)をもとに、同じ鳴き声に風音と雨音をそれぞれ重ねる実験を考えます。**Peers** が比較できる先行研究を探し、**Orchestrator** が結果を見て次の一手を決めます。判定が変われば背景音によらず答えが一致するように学習し、変わらなければ同じ背景音の中で似た鳴き声を聞き分けられるか調べます。
+
+[結果を切り替えて次の実験を見る ↗](https://yichen-zju.github.io/lemvo/?lang=ja#evolution)　研究の進め方を示す例です。プロジェクト間の共有は初期設定では無効で、許可された内容だけが対象です。
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>

@@ -7,13 +7,15 @@
 
 **Lemvo 4.0 is a research agent for Claude Code and Codex CLI.** Give it a question, a paper or a project in progress. The inner loop writes code and runs experiments. The outer loop asks which explanation still fits the evidence and what to try next.
 
-[Try the interactive study](https://yichen-zju.github.io/lemvo/?lang=en#release) · [Get started](#quickstart) · [Guide to 4.0](docs/USAGE.md#lens-4) · [Release notes](CHANGELOG.md)
+[See research evolve](https://yichen-zju.github.io/lemvo/?lang=en#evolution) · [Get started](#quickstart) · [Enable cross-project experience](docs/USAGE.md#lens-4) · [Release notes](CHANGELOG.md)
 
-## How does an observation turn into a method?
+## One discovery can shape a new project
 
-Imagine choosing three papers for a review. Two high-scoring papers explain the same mechanism. Dropping one looks sensible until it turns out to be the only strong source on cost. **A topic can recur while the evidence changes.** That suggests a different selection rule. Track the questions already answered and prefer a paper that fills a gap.
+**What can a vision experiment teach a birdsong researcher?** Imagine a classifier that changes its answer when the same bird moves from a snowy background to a forest. One question travels well. If we keep the subject fixed and change only the background, does the prediction hold?
 
-In 4.0, **Lens** starts with a working idea and a prediction. **Peers** brings in a close alternative. If you enable [cross-project experience](codex/skills/research-orchestrator/references/lens-experience.md), a previous project can contribute an observation and a test without giving away its solution first. **Orchestrator** carries the most useful comparison into the next experiment.
+In an audio project, **Lens** can draw on [experience you choose to share](codex/skills/research-orchestrator/references/lens-experience.md) and mix the same call with wind and rain. **Peers** helps find comparable work. **Orchestrator** uses the result to decide what to test next. If the prediction changes, try training for consistency across backgrounds. If it holds, keep the background fixed and test two similar calls.
+
+[Change the outcome and see how the experiment evolves ↗](https://yichen-zju.github.io/lemvo/?lang=en#evolution)　This example is illustrative. Cross-project experience is off by default and limited to approved material.
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>

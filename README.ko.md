@@ -7,13 +7,15 @@
 
 **Lemvo 4.0은 Claude Code와 Codex CLI에서 쓰는 AI 연구 도우미입니다.** 질문이나 논문, 진행 중인 프로젝트로 시작하세요. 안쪽 루프는 코드를 작성하고 대조 실험을 진행합니다. 바깥쪽 루프는 새 결과를 설명할 수 있는 가설과 다음 실험을 검토합니다.
 
-[4.0 체험하기](https://yichen-zju.github.io/lemvo/?lang=ko#release) · [시작하기](#quickstart) · [설정 안내서(영어)](docs/USAGE.md#lens-4) · [변경 기록](CHANGELOG.md)
+[연구가 진화하는 과정 체험하기](https://yichen-zju.github.io/lemvo/?lang=ko#evolution) · [시작하기](#quickstart) · [설정 안내서(영어)](docs/USAGE.md#lens-4) · [변경 기록](CHANGELOG.md)
 
-## 관찰한 현상에서 어떻게 새 방법을 만들까요?
+## 이번 연구의 발견을 다음 연구의 출발점으로
 
-세 편만 읽을 수 있다고 합시다. 관련도가 높은 두 논문이 같은 방법을 다뤄도 한 편만 실행 비용을 측정했다면 어떨까요? **주제가 같아도 얻을 수 있는 근거는 다릅니다.** 한 편을 고를 때마다 답을 얻은 질문을 지우고, 남은 질문에 답할 수 있는 논문을 먼저 고르는 방법을 생각해 볼 수 있습니다.
+**이미지 분류 실험에서 얻은 경험이 새소리 연구에 어떻게 도움이 될까요?** 같은 새 사진에서 배경을 눈밭에서 숲으로 바꾸자 모델의 판단이 달라졌다고 가정해 보세요. 판별 대상은 그대로 두고 배경만 바꿔도 모델이 같은 답을 낼까요?
 
-**Lens**는 연구 질문에서 변경안과 예측을 도출하고 **Peers**는 비교할 방법을 찾습니다. [프로젝트 간 경험 공유](codex/skills/research-orchestrator/references/lens-experience.md)를 켜면 과거 해법을 보기 전에 공유를 허용한 관찰과 대조 실험을 참고할 수 있습니다. **Orchestrator**는 예측이 갈리는 지점을 다음 실험에 반영합니다. 공유는 기본적으로 꺼져 있습니다.
+**Lens**는 [공유를 허용한 경험](codex/skills/research-orchestrator/references/lens-experience.md)을 바탕으로 같은 새소리에 각각 바람 소리와 빗소리를 섞는 실험을 설계할 수 있습니다. **Peers**가 비교할 선행 연구를 찾고 **Orchestrator**가 결과에 따라 다음 단계를 정합니다. 판단이 달라지면 여러 배경에서 일관된 예측을 하도록 학습합니다. 판단이 그대로라면 배경음을 고정하고 비슷한 울음소리를 구별할 수 있는지 살펴봅니다.
+
+[결과를 바꿔 다음 실험 확인하기 ↗](https://yichen-zju.github.io/lemvo/?lang=ko#evolution)　연구 설계 예시입니다. 프로젝트 간 경험 공유는 기본적으로 꺼져 있으며 허용된 자료만 검색합니다.
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>

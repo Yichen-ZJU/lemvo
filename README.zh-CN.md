@@ -7,13 +7,15 @@
 
 **Lemvo 4.0 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 给它一个问题、一篇论文，或一组没跑完的实验。内循环写代码、跑对照，外循环用新结果重新判断，哪种解释还站得住，下一步该改什么。
 
-[体验 4.0 交互演示](https://yichen-zju.github.io/lemvo/?lang=zh#release) · [从零开始](docs/USAGE.zh-CN.md#first-project) · [启用跨项目经验](docs/USAGE.zh-CN.md#lens-4) · [按评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [更新记录](CHANGELOG.md)
+[体验科研自演进](https://yichen-zju.github.io/lemvo/?lang=zh#evolution) · [从零开始](docs/USAGE.zh-CN.md#first-project) · [启用跨项目经验](docs/USAGE.zh-CN.md#lens-4) · [按评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [更新记录](CHANGELOG.md)
 
-## 一个观察，怎么变成一种方法？
+## 科研自演进，让这次发现启发下一个课题
 
-假如只能读三篇论文，相关性最高的两篇却都在讲同一件事。按主题去重看似合理，可如果其中一篇测了运行成本呢？**主题相近，提供的证据可能不同。** 于是有了另一种选法，每选一篇就划掉它能回答的问题，优先补齐还缺的证据。
+**一组图像实验，怎样改变下一次声音实验？** 假设同一只鸟从雪地换到树林，识别模型就改了答案。这组对照留下了一个值得带走的问题。保持识别对象不变，只换背景，模型还能认对吗？
 
-4.0 把这样的推敲放进研究过程。**Lens** 先从本题出发，提出改动和预测。**Peers** 找到相近方法，帮助定位两者共用的假设。开启[跨项目经验](codex/skills/research-orchestrator/references/lens-experience.md)后，Lens 还可以借用旧研究中容易混淆的现象和区分它们的对照。**Orchestrator** 再把值得验证的分歧带到下一次实验。跨项目经验默认关闭，只有获准分享的材料才会进入检索。
+研究鸟鸣时，**Lens** 可以从[获准共享的经验](codex/skills/research-orchestrator/references/lens-experience.md)中借用这个思路，把同一段鸟鸣分别混入风声和雨声。**Peers** 帮助找到可比的同行方法，**Orchestrator** 根据实验结果决定下一步。若判断随背景改变，就试着训练模型在不同背景下给出一致的答案。若判断稳定，就换两种相似的鸟鸣，检验模型能否听出差别。
+
+[切换结果，看看下一项实验怎样变化 ↗](https://yichen-zju.github.io/lemvo/?lang=zh#evolution)　这是研究设计示意。跨项目经验默认关闭，开启后仅检索获准共享的内容。
 
 <a id="example"></a>
 <a id="one-workflow-two-nested-loops"></a>
