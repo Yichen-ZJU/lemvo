@@ -51,6 +51,8 @@
 
 希望追踪重复实验时，在相应的获准说明内添加 `"follow_replications": true`。原始配对不变时，后续同一方法、同一对照、相同评测口径和配置的其他种子可以更新这条经验。重复结果只补充方向是否一致的提示。读者可以据此设计新对照。原始比较已修订时，仍需重新核准。新方法需要自己的分享授权。整个过程在本机完成，不会启动额外的模型，也不会自动改写引擎代码。
 
+同一说明可包含多组已经核准的配对。追踪需要可辨认的同一方法、对照及实际配置。若缺少稳定标识，或混合了多个配方，建库结果中的 `replication_untracked` 会列出未能追踪的卡片编号。未来时间的附加观测会等到到期后的下一次正常结算再纳入。接收方收到更新提示后仍能收到后续撤销通知。仅撤回附加复现时，原配对仍然有效。
+
 ## 在一次决策里使用材料
 
 在项目根目录按工作单提供的路径运行。托管模式会给出当前工作单的 `--turn-dir`。查询只在本机执行。输出作为当前会话的材料，可能被所用模型服务读取，请只授权适合交给该模型的内容。
@@ -59,7 +61,7 @@
 python3 "$T/lemvo-lens.py" challenge --candidate "Exchange two input names, then invert the map. Ambiguous pairs should change most."
 ```
 
-`T` 指向当前安装的 `research-orchestrator/templates`。可用 `--candidate -` 从标准输入读入初稿。若想了解旧方法本身，使用 `lemvo-lens.py borrow --ref <卡片短编号>` 或 `borrow --candidate "<操作>"`，显式查询依赖本机的 `LEMVO_ENGINE_TAG`（`claude` 或 `codex`）。查询会重新核对可见范围和时效，不为一次查询启动额外的模型或修改展示历史。
+`T` 指向当前安装的 `research-orchestrator/templates`。可用 `--candidate -` 从标准输入读入初稿。若想了解旧方法本身，使用 `lemvo-lens.py borrow --ref <卡片短编号>` 或 `borrow --candidate "<操作>"`，若宿主过滤了 `LEMVO_ENGINE_TAG`，可给 challenge 和 borrow 传入同一个 `--turn-dir turns/当前轮次`，从有效工作单确定引擎。查询会重新核对可见范围和时效，不为一次查询启动额外的模型或修改展示历史。
 
 同一方法提高了一个指标却损害另一个指标时，Lens 可将当前观察与共享对照并排展示。账本可选填 `"metric_directions":{"loss":"minimize","accuracy":"maximize"}`。缺少方向就保留数值次序。缺失种子、冲突的记录和不同口径不会生成正式配对差值。只有配置词时，词项可帮助检索，不能用来断言某段代码实现过一种机制。
 

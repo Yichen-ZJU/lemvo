@@ -418,30 +418,37 @@ def suggest(root, engine, branch, query, previous=None, excluded=(), corrections
     history = lc.load_json(Path(root)/_HISTORY, {}) or {}
     seen = history.get(project, {})
     cards = space['cards']
-    current = {c['id']: c['version'] for c in cards}
+    current = {c['id']: c for c in cards}
     info = dict(mode=space['mode'], project=project, scope=scope, engine=engine)
     old = (previous or {}).get('shown')
     if previous is not None and (not old or previous.get('scope') != scope):
         return '', info
     # A correction applies across the target project and takes the slot of a suggestion.
     for uid, version in sorted(seen.get('latest', {}).items()):
-        if uid in space['invalidated'] or (uid in current and current[uid] != version):
-            if info['mode'] == 'on' and (not old or old.get('correction') and old['id'] == uid):
-                info['shown'] = dict(id=uid, version=version, correction=True)
-                updated = next((c for c in cards if c['id'] == uid), {})
-                if updated.get('paired_repeats'):
-                    # On a matching lookup return the amended comparison once,
-                    # instead of retracting it and serving it again next turn.
-                    shown_here = seen.get('shown', {}).get(scope, {}).get(uid, [])
-                    if (as_challenge and query and uid not in excluded and not old
-                            and version in shown_here and updated['version'] not in shown_here
-                            and rank(cards, query)['combined'] == updated):
-                        info.pop('shown')
-                        continue
-                    return ('Local analogy [%s] was updated (%s). Recheck the earlier comparison. '
-                            'Your own measurements stand.' % (uid[:8], updated['paired_repeats'])), info
-                return ('Local analogy [%s] is no longer verified. Disregard the old reference. '
-                        'Your own measurements stand.' % uid[:8]), info
+        if info['mode'] != 'on' or (old and (not old.get('correction') or old['id'] != uid
+                                            or old['version'] != version)):
+            continue
+        # A withdrawn replication may restore exactly the earlier content hash.
+        # Tie each correction to the delivery it supersedes, including A -> B -> A.
+        notice = dict(id=uid, version=version, correction=True,
+                      generation=seen.get('generation', {}).get(uid, 0))
+        if uid in space['invalidated']:
+            info['shown'] = notice
+            return ('Local analogy [%s] is no longer verified. Disregard the old reference. '
+                    'Your own measurements stand.' % uid[:8]), info
+        updated = current.get(uid)
+        if not updated or updated['version'] == version:
+            continue
+        # A matching challenge can show the amended comparison directly.
+        shown_here = seen.get('shown', {}).get(scope, {}).get(uid, [])
+        if (as_challenge and query and uid not in excluded and not old
+                and version in shown_here and updated['version'] not in shown_here
+                and rank(cards, query)['combined'] == updated):
+            continue
+        info['shown'] = dict(notice, new_version=updated['version'])
+        caveat = ' (%s)' % updated['paired_repeats'] if updated.get('paired_repeats') else ''
+        return ('Local analogy [%s] was updated%s. Recheck the earlier comparison. '
+                'Your own measurements stand.' % (uid[:8], caveat)), info
     if query is None or (corrections_only and info['mode'] != 'shadow'):
         return '', info
     # Rank before checking history. Seeing the best match never escalates a weaker alternative.
@@ -497,10 +504,15 @@ def record_delivery(root, info):
         uid, version = shown['id'], shown['version']
         latest = entry.setdefault('latest', {})
         if shown.get('correction'):
-            if latest.get(uid) != version:
+            if (latest.get(uid) != version or
+                    shown.get('generation', 0) != entry.get('generation', {}).get(uid, 0)):
                 return
-            del latest[uid]
-            entry.get('engine', {}).pop(uid, None)
+            if shown.get('new_version'):
+                # A notice advances tracking without consuming a full display.
+                latest[uid] = shown['new_version']
+            else:
+                del latest[uid]
+                entry.get('engine', {}).pop(uid, None)
         else:
             seen = entry.setdefault('shown', {}).setdefault(info['scope'], {}).setdefault(uid, [])
             if version in seen:
@@ -509,4 +521,6 @@ def record_delivery(root, info):
             latest[uid] = version
             if info.get('engine'):
                 entry.setdefault('engine', {})[uid] = info['engine']
+        generations = entry.setdefault('generation', {})
+        generations[uid] = generations.get(uid, 0) + 1
         lc.atomic_write(history, data)

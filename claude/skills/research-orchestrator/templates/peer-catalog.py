@@ -11,9 +11,10 @@ and optionally enriches top hits via sibling paper-search.py so models read
 abstracts/methods instead of guessing from titles alone.
 """
 import argparse
-from collections import Counter
+from collections import Counter, namedtuple
 import gzip
 import importlib.util
+from itertools import chain, zip_longest
 import json
 import math
 import os
@@ -523,10 +524,53 @@ _GENERIC_ML_TERMS = frozenset((
 ))
 
 
+_Paper = namedtuple('_Paper', 'year venue catalog row')
+
+
+def _rank_terms(query_tf, candidates, total_docs, floor):
+    """Compute TF-IDF within one vocabulary. Scores do not cross searches."""
+    df = Counter()
+    for matched_tf, _, _, _ in candidates:
+        df.update(matched_tf.keys())
+    specific = {t for t in query_tf if any(p not in _GENERIC_ML_TERMS for p in t.split())}
+    idf = {}
+    for term, count in df.items():
+        weight = math.log((1.0 + total_docs) / (1.0 + count)) + 1.0
+        # Preserve the standalone query's generic-word damping and bigram boost.
+        if specific and term not in specific:
+            weight *= 0.35
+        idf[term] = weight * (1.35 if ' ' in term else 1.0)
+
+    weights = {t: (1.0 + math.log(query_tf[t])) * w for t, w in idf.items()}
+    q_norm = math.sqrt(sum(w * w for w in weights.values()))
+    avg_idf = sum(idf.values()) / float(len(idf)) if idf else 1.0
+    scored = []
+    for matched_tf, doc_len, paper, terms in candidates:
+        if specific and specific.isdisjoint(matched_tf):
+            continue
+        dot = matched_norm_sq = 0.0
+        for term, cnt in matched_tf.items():
+            dw = (1.0 + math.log(cnt)) * idf[term]
+            dot += weights[term] * dw
+            matched_norm_sq += dw * dw
+        # Estimate unmatched terms' contribution as in the original local search.
+        unmatched = doc_len - sum(matched_tf.values())
+        doc_norm = math.sqrt(matched_norm_sq + unmatched * (0.45 * avg_idf) ** 2)
+        sim = dot / (q_norm * doc_norm)
+        if sim > floor:
+            scored.append((sim, paper, terms))
+    scored.sort(key=lambda x: (-x[0], -x[1].year, x[1].venue, str(x[1].row.get('id') or '')))
+    return scored
+
+
 def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
                  catalog_dir=None, exclude_title='', all_venues=False,
                  enrich=0, paper_backend='auto', context_titles=()):
     """Search local accepted-paper presets using pure-stdlib unigram+bigram TF-IDF.
+
+    Original title and metadata matches keep their own scores. Survey titles
+    supply a separate search for possible analogies. Neither establishes that
+    a paper addresses the same problem or is a direct competitor.
 
     Guarantees:
       - Zero third-party dependencies (Python 3.6+ stdlib only).
@@ -609,23 +653,27 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             'enrich_errors': [],
         }
 
-    # Local query expansion. A nearby title can supply an alternate name
-    # missing in the catalog. No title is used as a network search query.
-    context = Counter()
-    for title in context_titles:
-        context.update(set(_tokenize_english(title)) - _GENERIC_ML_TERMS - set(q_tokens))
     q_unigrams = set(q_tokens)
-    q_terms = _build_terms(q_tokens)
-    q_tf = Counter(q_terms)
-    q_term_set = set(q_tf) | set(context)
-    q_unigrams.update(context)
+    q_tf = Counter(_build_terms(q_tokens))
+    anchors = q_unigrams - _GENERIC_ML_TERMS or q_unigrams
+    # A term can come from several survey titles. Keep each source once.
+    sources = {}
+    linked = set()
+    for raw in context_titles or ():
+        title = ' '.join(str(raw or '').split())
+        tokens = set(_tokenize_english(title))
+        extra = tokens - _GENERIC_ML_TERMS - q_unigrams
+        if anchors & tokens:
+            linked.update(extra)
+        for term in extra:
+            sources.setdefault(term, set()).add(title)
+    survey_tf = {term: len(titles) for term, titles in sources.items()}
     excl_tokens = _title_tokens(exclude_title) if exclude_title else set()
 
-    # Single-pass corpus scan: only materialize term counts for papers sharing
-    # at least one query unigram, keeping pure-Python search under ~0.2s.
+    # Share the corpus scan, never the search vocabulary or normalization.
     total_docs = 0
-    df = Counter()
     candidates = []
+    analogies = []
     searched_keys = []
     missing_catalogs = []
     corrupt_catalogs = []
@@ -657,22 +705,23 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
                 kw = ' '.join(str(x) for x in kw if x)
             t_toks = _tokenize_english(title)
             meta_toks = _tokenize_english(area + ' ' + str(kw))
-            doc_uni = set(t_toks) | set(meta_toks)
-            if not (doc_uni & q_unigrams):
+            title_terms = set(t_toks)
+            query_match = q_unigrams & (title_terms | set(meta_toks))
+            survey_match = title_terms.intersection(sources)
+            if not (query_match or survey_match):
                 continue
             if excl_tokens and _title_jaccard(excl_tokens, _title_tokens(title)) >= 0.80:
                 continue
-            # Weight title tokens 2x (matching P-Accept presets.py weighting).
-            doc_terms = _build_terms(t_toks) + _build_terms(t_toks) + _build_terms(meta_toks)
-            matched_tf = Counter()
-            for term in doc_terms:
-                if term in q_term_set:
-                    matched_tf[term] += 1
-            if not matched_tf:
-                continue
-            for term in matched_tf:
-                df[term] += 1
-            candidates.append((matched_tf, len(doc_terms), pvenue, pyear, pkey, row))
+            paper = _Paper(pyear, pvenue, pkey, row)
+            if query_match:
+                # Weight title tokens 2x (matching P-Accept presets.py weighting).
+                doc_terms = _build_terms(t_toks) * 2 + _build_terms(meta_toks)
+                matched = Counter(t for t in doc_terms if t in q_tf)
+                candidates.append((matched, len(doc_terms), paper, query_match))
+            if survey_match:
+                # Require a visible title-to-title link for analogies.
+                matched = Counter(t for t in t_toks if t in sources)
+                analogies.append((matched, len(t_toks), paper, survey_match))
 
     if not searched_keys:
         st_bad = 'catalog_corrupt' if corrupt_catalogs else 'catalog_missing'
@@ -690,7 +739,7 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             'enrich_errors': [],
         }
 
-    if not candidates or total_docs <= 0:
+    if not candidates and not analogies:
         res_empty = {
             'ok': True,
             'status': 'no_match',
@@ -709,73 +758,38 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             res_empty['skipped_by_year'] = skipped_by_year
         return res_empty
 
-    def _is_specific_term(term):
-        return any(p not in _GENERIC_ML_TERMS for p in term.split())
-
-    specific_q_terms = {t for t in q_term_set if _is_specific_term(t)}
-    idf = {}
-    for term in q_term_set:
-        c = df.get(term, 0)
-        if c > 0:
-            base_idf = math.log((1.0 + total_docs) / (1.0 + c)) + 1.0
-            # Downweight ubiquitous ML venue words (and generic+generic bigrams like
-            # "reinforcement learning") ONLY when the query also carries specific anchors.
-            if specific_q_terms and term not in specific_q_terms:
-                base_idf *= 0.35
-            idf[term] = base_idf * (1.35 if ' ' in term else 1.0)
-
-    q_weights = {}
-    q_norm_sq = 0.0
-    for term, cnt in q_tf.items():
-        w = (1.0 + math.log(cnt)) * idf.get(term, 0.0)
-        if w > 0.0:
-            q_weights[term] = w
-            q_norm_sq += w * w
-    if context:
-        # A single incidental word in a paper title is weak evidence.
-        # Terms repeated across the shortlist carry more weight.
-        peak = max(context.values())
-        for term, freq in context.items():
-            if term in idf:
-                w = idf[term] * math.sqrt(freq / peak)
-                q_weights[term] = w
-                q_norm_sq += w * w
-    q_norm = math.sqrt(q_norm_sq) if q_norm_sq > 0.0 else 1.0
-
-    # Length-normalized cosine approximation with IDF weights.
-    avg_idf = sum(idf.values()) / float(len(idf)) if idf else 1.0
     floor = max(0.0, float(min_sim))
-    scored = []
-    for matched_tf, doc_len, pvenue, pyear, pkey, row in candidates:
-        dot = 0.0
-        matched_norm_sq = 0.0
-        matched_specific = False
-        for term, cnt in matched_tf.items():
-            if term in specific_q_terms:
-                matched_specific = True
-            dw = (1.0 + math.log(cnt)) * idf.get(term, 0.0)
-            dot += q_weights.get(term, 0.0) * dw
-            matched_norm_sq += dw * dw
-        # Estimate unmatched document terms' L2 contribution to avoid favoring tiny titles unfairly.
-        unmatched_terms = max(0, doc_len - sum(matched_tf.values()))
-        est_doc_norm = math.sqrt(matched_norm_sq + unmatched_terms * (0.45 * avg_idf) ** 2)
-        if est_doc_norm <= 0.0 or dot <= 0.0:
-            continue
-        sim = dot / (q_norm * est_doc_norm)
-        if specific_q_terms and not matched_specific:
-            continue
-        if sim <= floor:
-            continue
-        scored.append((sim, pyear, pvenue, pkey, row))
+    full, partial, metadata = [], [], []
+    query_titles = set()
+    for sim, paper, terms in _rank_terms(q_tf, candidates, total_docs, floor):
+        title = paper.row['title']
+        in_title = terms.intersection(_tokenize_english(title))
+        query_titles.add(_norm_title_exact(title))
+        if q_unigrams == in_title:
+            full.append((sim, paper, 'query_title', in_title))
+        elif in_title & anchors:
+            partial.append((sim, paper, 'query_partial', in_title))
+        else:
+            metadata.append((sim, paper, 'query_metadata', terms - in_title))
 
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2], str(item[4].get('id') or '')))
+    # Prefer a traceable query -> survey -> catalog connection. Retain
+    # synonyms even when no survey title repeats the original wording.
+    related, other = [], []
+    for sim, paper, terms in _rank_terms(survey_tf, analogies, total_docs, floor):
+        if _norm_title_exact(paper.row['title']) in query_titles:
+            continue
+        group = related if terms & linked else other
+        group.append((sim, paper, 'analogy', terms))
+    # Alternate leads instead of comparing scores computed in different spaces.
+    pairs = zip_longest(chain(related, other), partial) if related else zip_longest(partial, other)
+    leads = (item for pair in pairs for item in pair if item)
 
     cap = max(1, min(50, int(limit)))
     hits = []
     seen_titles = set()
-    for sim, pyear, pvenue, pkey, row in scored:
+    for sim, (pyear, pvenue, pkey, row), kind, terms in chain(full, leads, metadata):
         title = str(row.get('title') or '').strip()
-        tnorm = ' '.join(title.lower().split())
+        tnorm = _norm_title_exact(title)
         if tnorm in seen_titles:
             continue
         seen_titles.add(tnorm)
@@ -787,7 +801,22 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             'tier': str(row.get('tier') or 'main'),
             'title': title,
             'similarity': round(float(sim), 4),
+            'match_kind': kind,
+            'matched_terms': sorted(terms),
+            'verified_direct': False,
         }
+        if kind == 'analogy':
+            # Pair each term with its actual source, including when several
+            # papers contributed to the score. Show a single link in briefs.
+            by_source = {}
+            for term in sorted(terms):
+                for source in sorted(sources[term]):
+                    by_source.setdefault(source, []).append(term)
+            primary = min(by_source, key=lambda t: (
+                anchors.isdisjoint(_tokenize_english(t)), -len(by_source[t]), t))
+            hit['source_title'] = primary
+            hit['matched_terms'] = by_source[primary]
+            hit['source_matches'] = by_source
         if row.get('area'):
             hit['area'] = str(row['area'])
         if row.get('keywords'):
@@ -798,8 +827,8 @@ def search_peers(query, venues=None, year=None, limit=8, min_sim=0.05,
             hit['arxiv_id'] = str(row['arxiv_id'])
         if row.get('openreview_id'):
             hit['openreview_id'] = str(row['openreview_id'])
-        if context:
-            hit['match_source'] = ('query' if set(_tokenize_english(title)) & set(q_tokens)
+        if sources:
+            hit['match_source'] = ('query' if kind in ('query_title', 'query_partial')
                                    else 'survey or metadata')
         hits.append(hit)
         if len(hits) >= cap:
@@ -851,11 +880,22 @@ def _format_human(cmd, res):
         lines.append('- Catalog warnings: %s' % '; '.join(res['catalog_warnings']))
     if res.get('enrich_errors'):
         lines.append('- Enrichment notes: %s' % '; '.join(res['enrich_errors']))
+    labels = {
+        'query_title': 'All query terms in title',
+        'query_partial': 'Partial title match',
+        'query_metadata': 'Metadata lead',
+        'analogy': 'Possible analogy',
+    }
+    if res.get('hits'):
+        lines.append('- These lexical leads do not establish a direct competitor.')
     for idx, h in enumerate(res.get('hits') or [], 1):
         lines.append('')
         lines.append('%d. [%s %s | %s | sim=%.3f] %s' % (
             idx, h.get('venue'), h.get('year'), h.get('tier'), float(h.get('similarity') or 0.0), h.get('title'),
         ))
+        if h.get('match_kind') in labels:
+            source = ' via ' + h['source_title'] if h.get('source_title') else ''
+            lines.append('   %s · %s%s' % (labels[h['match_kind']], ', '.join(h['matched_terms']), source))
         refs = []
         if h.get('arxiv_id'):
             refs.append('arXiv:' + str(h['arxiv_id']))

@@ -967,29 +967,48 @@ def _format_human(cmd, res, requested=None):
         if acc_peers or peer_st in ('non_english_query', 'no_match', 'no_year_coverage', 'catalog_corrupt', 'catalog_missing'):
             lines.extend(['', '## 5. Lemvo Peers · Accepted venue papers'])
             if acc_peers:
-                for idx, ap in enumerate(acc_peers, 1):
-                    lines.append('### %d. [%s %s | %s | sim=%.3f] %s' % (
-                        idx, ap.get('venue', '?'), ap.get('year', ''), ap.get('tier', 'main'),
-                        float(ap.get('similarity') or 0.0), ap.get('title', 'Untitled'),
-                    ))
-                    if ap.get('match_source'):
-                        lines.append('- Local match: ' + ap['match_source'])
-                    refs = [x for x in (('arXiv:' + str(ap['arxiv_id'])) if ap.get('arxiv_id') else '', ap.get('pdf_url')) if x]
-                    if refs:
-                        lines.append('- Links: %s' % ' | '.join(refs))
-                    if ap.get('abstract'):
-                        src_val = str(ap.get('abstract_source') or '')
-                        lbl_name = 'Platform summary' if src_val.startswith('platform-summary:') else 'Abstract'
-                        src_lbl = (' (%s)' % src_val) if src_val else ''
-                        lines.append('- %s%s: %s' % (lbl_name, src_lbl, ap['abstract']))
-                    if ap.get('candidate_links'):
-                        c_txt = '; '.join(
-                            '%s [%s] %s (title_sim=%.2f)' % (c.get('paper_id') or '?', c.get('title') or '', c.get('url') or '', float(c.get('title_similarity') or 0.0))
-                            for c in ap['candidate_links']
-                        )
-                        lines.append('- Unverified candidate links (verify identity before citing): %s' % c_txt)
-                    if ap.get('read_command'):
-                        lines.append('- Two-hop read: `%s`' % ap['read_command'])
+                # Keep the catalog's retrieval order within each group. Similarity is not a verdict.
+                groups = (
+                    ('Query matches (check comparability)', ('query_title',)),
+                    ('Partial or metadata leads', ('query_partial', 'query_metadata', None)),
+                    ('Cross-field leads from the survey', ('analogy',)),
+                )
+                idx = 0
+                for heading, kinds in groups:
+                    members = [a for a in acc_peers if a.get('match_kind') in kinds]
+                    if members or 'query_title' in kinds:
+                        lines.extend(['', '**' + heading + '**'])
+                        if not members:
+                            lines.append('(no full title match to the query)')
+                    for ap in members:
+                        idx += 1
+                        lines.append('### %d. [%s %s | %s | sim=%.3f] %s' % (
+                            idx, ap.get('venue', '?'), ap.get('year', ''), ap.get('tier', 'main'),
+                            float(ap.get('similarity') or 0.0), ap.get('title', 'Untitled'),
+                        ))
+                        if ap.get('match_kind'):
+                            terms = ', '.join(ap.get('matched_terms') or ())
+                            lines.append('- Local match: %s | %s' % (ap['match_kind'], terms))
+                            if ap.get('source_title'):
+                                lines.append('- Via survey: ' + ' '.join(ap['source_title'].split())[:360])
+                        elif ap.get('match_source'):
+                            lines.append('- Local match: ' + ap['match_source'])
+                        refs = [x for x in (('arXiv:' + str(ap['arxiv_id'])) if ap.get('arxiv_id') else '', ap.get('pdf_url')) if x]
+                        if refs:
+                            lines.append('- Links: %s' % ' | '.join(refs))
+                        if ap.get('abstract'):
+                            src_val = str(ap.get('abstract_source') or '')
+                            lbl_name = 'Platform summary' if src_val.startswith('platform-summary:') else 'Abstract'
+                            src_lbl = (' (%s)' % src_val) if src_val else ''
+                            lines.append('- %s%s: %s' % (lbl_name, src_lbl, ap['abstract']))
+                        if ap.get('candidate_links'):
+                            c_txt = '; '.join(
+                                '%s [%s] %s (title_sim=%.2f)' % (c.get('paper_id') or '?', c.get('title') or '', c.get('url') or '', float(c.get('title_similarity') or 0.0))
+                                for c in ap['candidate_links']
+                            )
+                            lines.append('- Unverified candidate links (verify identity before citing): %s' % c_txt)
+                        if ap.get('read_command'):
+                            lines.append('- Two-hop read: `%s`' % ap['read_command'])
             elif peer_note:
                 lines.append('(%s)' % peer_note)
         if res.get('reading_requested'):
@@ -999,9 +1018,21 @@ def _format_human(cmd, res, requested=None):
                           (res['reading_requested'], len(excerpts),
                            sum(r['kind'].startswith('full') for r in excerpts),
                            sum(r['kind'] == 'full-text excerpt' for r in excerpts))])
-            for item in excerpts:
+            if res.get('reading_shortfall'):
+                lines.append('- Reading shortfall: ' + ', '.join(res['reading_shortfall']))
+            for item in sorted(excerpts, key=lambda e: -e.get('passage_score', 0)):
                 lines.append('### [%s] %s (%s)' % (
                     item['paper_id'], item['kind'], item.get('source') or 'no source'))
+                if item['kind'] == 'full-text excerpt' and item.get('passage'):
+                    # Keep the chosen quote intact across Markdown, CLI and later local challenges.
+                    section = ' '.join((item.get('section') or '').split())[:90]
+                    offset = item.get('passage_start', -1)
+                    location = section if section != 'Preamble' else ''
+                    if offset >= 0:
+                        location += (' · ' if location else '') + 'char %d' % offset
+                    lines.append('- Selected passage: ' + ' '.join(item['passage'].split()))
+                    if location:
+                        lines.append('- Location: ' + location)
                 if item.get('excerpt'):
                     lines.append('> ' + ' '.join(item['excerpt'].split()))
         lines.extend([
@@ -1087,7 +1118,7 @@ def main(argv=None, brief_formatter=None):
     p_sct.add_argument('--exclude-domain', action='append', default=[])
     p_sct.add_argument('--survey', help='use priority IDs from a local Lens survey instead of searching again')
     p_sct.add_argument('--read', type=int, default=0, help='extract passages from up to N priority papers (public IDs only)')
-    p_sct.add_argument('--papers', type=int, default=None)
+    p_sct.add_argument('--papers', type=int, default=None, help='explicit shortlist cap, including --read')
     p_sct.add_argument('--domains', type=int, default=4)
     p_sct.add_argument('--collisions', type=int, default=6)
     p_sct.add_argument('--enrich', type=int, default=None)
@@ -1170,7 +1201,7 @@ def main(argv=None, brief_formatter=None):
                 try:
                     if getattr(args, 'save', None) and Path(args.save).resolve() == Path(args.survey).resolve():
                         raise ValueError('choose a different destination for the scout report')
-                    options['reading_list'] = ps.survey_selection(args.survey, args.papers, args.query)
+                    options['reading_list'] = ps.survey_selection(args.survey, args.papers, args.query, read=args.read)
                 except (OSError, ValueError) as exc:
                     raise InsightProError('Cannot read survey: %s' % exc)
             res = client.scout(
@@ -1188,7 +1219,17 @@ def main(argv=None, brief_formatter=None):
             )
             if args.read:
                 res['reading_requested'] = args.read
-                res['readings'] = ps.collect_passages(options['reading_list'], args.query, args.read)
+                papers = options['reading_list']
+                res['readings'] = ps.collect_passages(papers, args.query, args.read)
+                shortfall = []
+                if args.papers is not None and args.papers < args.read:
+                    shortfall.append('explicit --papers cap %d' % args.papers)
+                if len(papers) < min(args.read, args.papers if args.papers is not None else args.read):
+                    shortfall.append('%d eligible survey papers' % len(papers))
+                if len(res['readings']) < min(args.read, len(papers)):
+                    shortfall.append('reading time budget reached')
+                if shortfall:
+                    res['reading_shortfall'] = shortfall
         else:
             parser.print_help()
             return 64

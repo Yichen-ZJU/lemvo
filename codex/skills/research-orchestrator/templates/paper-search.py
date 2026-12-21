@@ -473,49 +473,194 @@ def _filter_by_section(content, pattern, max_chars, matched_headings=None):
     return joined[:max_chars], truncated, len(joined)
 
 
-def _filter_by_query(content, query, max_chars, matches=None):
-    kws = [w.lower() for w in re.findall(r'[A-Za-z0-9_.-]+', str(query or '')) if len(w) >= 2]
-    if not kws:
-        s = str(query or '').strip().lower()
-        kws = [s] if s else []
-    if not kws:
-        return content[:max_chars], len(content) > max_chars, len(content)
+# Query filters are local. Keep short acronyms and split punctuation/underscores
+# as word boundaries. Only unsegmented scripts need containment matching.
+_CJK = re.compile(r'[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]+')
+_STOP = frozenset('a an and are as at be by for from in into is it of on or the to was were with'.split())
 
-    sections = _split_markdown_sections(content)
-    passages = []
-    idx = 0
-    for heading, body in sections:
-        blocks = [b.strip() for b in re.split(r'\n\s*\n', body) if b.strip()]
-        buf = ''
-        for blk in blocks:
-            cand = (buf + '\n\n' + blk).strip() if buf else blk
-            if len(cand) <= 1100:
-                buf = cand
-                continue
-            if buf:
-                passages.append((idx, heading, buf))
-                idx += 1
-            if len(blk) <= 1200:
-                buf = blk
-            else:
-                for pos in range(0, len(blk), 1000):
-                    passages.append((idx, heading, blk[pos:pos + 1100]))
-                    idx += 1
-                buf = ''
-        if buf:
-            passages.append((idx, heading, buf))
-            idx += 1
 
+def _term(word):
+    # Conservative English inflections, never arbitrary substring matches.
+    if len(word) >= 5 and re.fullmatch('[a-z]+', word):
+        if word.endswith('ies'):
+            return word[:-3] + 'y'
+        if word.endswith(('sses', 'ches', 'shes', 'xes', 'biases')):
+            return word[:-2]
+        if word.endswith('s') and not word.endswith(('ss', 'us', 'is', 'as')):
+            word = word[:-1]
+        if len(word) >= 7 and word.endswith('ing'):
+            word = word[:-3]
+        elif len(word) >= 6 and word.endswith('ed'):
+            word = word[:-2]
+    return word
+
+
+def passage_terms(text):
+    folded = str(text or '').casefold()
+    terms = {_term(w) for w in re.findall(r'[^\W_]{2,}', _CJK.sub(' ', folded))}
+    return (terms - _STOP) | set(_CJK.findall(folded))
+
+
+def passage_overlap(text, terms):
+    return (passage_terms(text) & terms) | {t for t in terms if _CJK.fullmatch(t) and t in text}
+
+
+_REFERENCE = r'(?:references(?: cited)?|bibliography|works cited|literature cited|参考文献)'
+_APPENDIX = r'(?:appendix|appendices|supplementary material|附录)'
+_NUMBER = r'(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.:]?[ \t]+'
+# Keep raw offsets. Older one-line scout reports have explicit section markers.
+_BOUNDARY = re.compile(
+    r'(?im)(?:^| --- )\[Section: ([^]\n]+)\][ \t]*'
+    r'|^[ \t]*(#{1,6})[ \t]+([^\n]+)'
+    r'|^[ \t]*[*_]*((?:' + _NUMBER + r')?(?:' + _REFERENCE + r'|' + _APPENDIX +
+    r'(?:[ \t:：][^\n]{0,90})?|abstract|摘要)|' + _NUMBER +
+    r'[^\W\d_][\w \t&:/()\-–]{1,80})[*_:： \t\r]*$'
+    r'|^[ \t]*\r?\n')
+_BIB_ENTRY = re.compile(r'(?:^|(?<=[.?!])\s+|\n)[ \t]*(?:[-*] )?\[\d+\]\s+[A-Z]')
+_CITATION = re.compile(r'\[\d+(?:[\s,–-]+\d+)*\]|\bet al\.|\(\d{4}[a-z]?\)')
+_END = re.compile(r'(?:[.!?]["”’)]?(?=\s|$)|[。！？]["”’]?|$)')
+_ABBREV = re.compile(r'(?:\b[A-Z]|\b(?:et al|[Ff]ig|[Ee]q|[Tt]ab|e\.g|i\.e))\.$')
+_ABSTRACT = re.compile(r'\bAbstract(?:\s*[.:—–-]\s*|\s+(?=[A-Z]))|摘要[：:]')
+
+
+def _reading_blocks(content):
+    """Yield prose blocks, skipping bibliography subtrees until the next sibling or appendix."""
+    heading, start, skip_depth = 'Preamble', 0, None
+    for mark in _BOUNDARY.finditer(content):
+        if skip_depth is None and start < mark.start():
+            yield heading, start, content[start:mark.start()]
+        start = mark.end()
+        label = mark[1] or mark[3] or mark[4]
+        if not label:
+            continue
+        heading = label.strip(' \t\r#*_')
+        number = re.match(_NUMBER, heading, re.I)
+        depth = len(mark[2]) if mark[2] else (1 + number[0].strip(' .:\t').count('.') if number else 6)
+        name = re.sub('^' + _NUMBER, '', heading, flags=re.I).strip(' .:：*_')
+        if skip_depth is not None and (depth <= skip_depth or re.match(_APPENDIX, name, re.I)):
+            skip_depth = None
+        if skip_depth is None and re.fullmatch(_REFERENCE + r'|authors?|affiliations?|keywords?', name, re.I):
+            skip_depth = depth
+    if skip_depth is None and start < len(content):
+        yield heading, start, content[start:]
+
+
+def _sentences(block):
+    start = 0
+    for end in _END.finditer(block):
+        if _ABBREV.search(block[max(start, end.end() - 10):end.end()]) and end.end() < len(block):
+            continue
+        raw = block[start:end.end()]
+        if raw.strip():
+            yield start + len(raw) - len(raw.lstrip()), raw.strip()
+        start = end.end()
+
+
+def _short_window(raw, hits):
+    # Keep a late match within the original sentence, even for unsegmented text.
+    indices = [raw.find(t) for t in hits if _CJK.fullmatch(t)]
+    for word in re.finditer(r'[^\W_]+', raw):
+        if _term(word[0].casefold()) in hits:
+            indices.append(word.start())
+            break
+    if not indices:
+        return 0, ''
+    anchor = min(indices)
+    start = max(0, min(anchor - 80, len(raw) - 235))
+    if start and ' ' in raw[start:anchor]:
+        start = raw.index(' ', start, anchor) + 1
+    stop = start + 235
+    if stop < len(raw) and ' ' in raw[anchor:stop]:
+        stop = raw.rindex(' ', anchor, stop)
+    snippet = raw[start:stop]
+    return start + len(snippet) - len(snippet.lstrip()), ' '.join(snippet.split())
+
+
+def _ranked_passages(content, query, title):
+    terms, title_terms = passage_terms(query), passage_terms(title)
+    title_key = re.sub(r'\W+', '', title.casefold())
+    title_length = len(re.findall(r'\w+', title))
     scored = []
-    for p_idx, heading, chunk in passages:
-        low = (heading + '\n' + chunk).lower()
-        distinct = sum(1 for kw in kws if kw in low)
-        if distinct > 0:
-            total_hits = sum(low.count(kw) for kw in kws)
-            scored.append((distinct, total_hits, p_idx, heading, chunk))
+    for heading, offset, block in _reading_blocks(content):
+        # Flattened PDFs sometimes run the title and authors into the abstract.
+        # Do not remove ordinary prose mentioning "Abstract" later in a paper.
+        abstract = _ABSTRACT.search(block[:1800]) if heading == 'Preamble' else None
+        if abstract:
+            prefix = block[:abstract.start()].strip()
+            front = re.sub(r'\W+', '', prefix.casefold())
+            if not prefix or '@' in prefix or (title_key and front.startswith(title_key) and '. ' not in prefix):
+                offset += abstract.end()
+                block = block[abstract.end():]
+        # Bibliographies can lose their heading. Keep preceding prose and its
+        # inline citations, but omit clear runs of entries from both excerpts.
+        entries = list(_BIB_ENTRY.finditer(block))
+        if entries and (len(entries) >= 2 or re.search(r'\b(?:19|20)\d\d\b|arXiv:|doi:', block[entries[0].start():])):
+            block = block[:entries[0].start()]
+        best = None
+        for pos, raw in _sentences(block):
+            hits = passage_overlap(raw, terms)
+            if not hits:
+                continue
+            sentence = ' '.join(raw.split())
+            key = re.sub(r'\W+', '', sentence.casefold())
+            names = re.findall(r'[^\W\d_]+', sentence)
+            # A repeated title followed by an author or affiliation is front
+            # matter. Keep sentences that begin with the same subject.
+            if title_key and key.startswith(title_key):
+                tail = re.findall(r'\w+', sentence)[title_length:]
+                if not tail or tail[0][0].isupper() or tail[0].isdigit():
+                    continue
+            if (re.match(r'(?:authors?|affiliations?|keywords?|title)\s*:', sentence, re.I)
+                    or (names and all(w[0].isupper() or w == 'and' for w in names))
+                    or re.search(r'\S@\S', sentence)):
+                continue
+            words = passage_terms(sentence)
+            if not _CJK.search(sentence) and len(words) < 2:
+                continue
+            # Prefer complete sentences adding detail beyond the title. Repeated
+            # citations are a soft signal, not grounds to drop ordinary prose.
+            novelty = len(words - title_terms) / max(1, len(words))
+            score = len(hits) * (0.2 + 0.8 * novelty) / max(1, len(_CITATION.findall(sentence)))
+            if not sentence.rstrip('"”’)').endswith(('.', '!', '?', '。', '！', '？')):
+                score *= 0.6
+            if len(sentence) > 235:
+                # A partial sentence must still contain its own match. Prefer a
+                # complete alternative over a window into a long run of text.
+                delta, sentence = _short_window(raw, hits)
+                pos += delta
+                shown = passage_overlap(sentence, hits)
+                if not shown:
+                    continue
+                score *= 0.25 * len(shown) / len(hits)
+            if best is None or score > best[0]:
+                best = score, pos, sentence
+        if best:
+            score, pos, sentence = best
+            left = max(0, min(pos - 350, len(block) - 1100))
+            scored.append((score, offset + pos, heading, sentence, block[left:left + 1100].strip()))
+    return sorted(scored, key=lambda row: -row[0])
 
+
+def _passage_info(scored):
     if not scored:
-        headings = ['- ' + h for h, _ in sections if h and h != 'Preamble']
+        return dict(passage='', section='', passage_score=0.0, passage_start=-1)
+    score, pos, heading, sentence, _ = scored[0]
+    return dict(passage=sentence, section=heading, passage_score=score, passage_start=pos)
+
+
+def select_passage(content, query, title=''):
+    """Select one literal short passage, also usable on legacy flattened reading notes."""
+    return _passage_info(_ranked_passages(content, query, title))
+
+
+def _filter_by_query(content, query, max_chars, matches=None, selection=None, title=''):
+    if not str(query or '').strip():
+        return content[:max_chars], len(content) > max_chars, len(content)
+    scored = _ranked_passages(content, query, title)
+    if selection is not None:
+        selection.update(_passage_info(scored))
+    if not scored:
+        headings = ['- ' + h for h, _ in _split_markdown_sections(content) if h and h != 'Preamble']
         outline = '\n'.join(headings[:25]) if headings else '(none)'
         head_budget = max(300, max_chars - len(outline) - 200)
         msg = (
@@ -524,29 +669,24 @@ def _filter_by_query(content, query, max_chars, matches=None):
         )
         return msg[:max_chars], len(content) > max_chars, len(content)
 
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    chosen = []
-    used = 0
-    for _, _, p_idx, heading, chunk in scored:
-        block = '[Section: %s]\n%s' % (heading, chunk)
-        need = len(block) + (6 if chosen else 0)
-        if chosen and used + need > max_chars:
-            if used >= max_chars * 0.65:
-                break
+    chosen, used = [], 0
+    for _, pos, heading, sentence, chunk in scored:
+        prefix = '[Section: %s]\n' % heading[:120]
+        if not chosen and len(prefix) + len(chunk) > max_chars:
+            chunk = sentence
+        block = prefix + chunk
+        need = len(block) + (7 if chosen else 0)
+        if used + need > max_chars:
             continue
-        chosen.append((p_idx, block[:max_chars]))
-        if matches is not None and any(kw in block[:max_chars].lower() for kw in kws):
-            matches.append(p_idx)
+        chosen.append((pos, block))
+        if matches is not None:
+            matches.append(pos)
         used += need
-        if used >= max_chars:
-            break
-
-    chosen.sort(key=lambda item: item[0])
-    rendered = '\n\n---\n\n'.join(item[1] for item in chosen)
-    return rendered[:max_chars], len(rendered) > max_chars or len(chosen) < len(scored), len(content)
+    rendered = '\n\n---\n\n'.join(block for _, block in sorted(chosen))
+    return rendered, len(chosen) < len(scored) or len(rendered) < len(content), len(content)
 
 
-def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars=8000):
+def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars=8000, title=''):
     pid = normalize_paper_id(paper_id_or_url)
     max_chars = max(500, min(32000, int(max_chars)))
     resolved_mode = mode
@@ -572,11 +712,11 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
     if not content:
         raise RuntimeError('Failed to fetch paper %s: %s' % (pid, '; '.join(errors)))
 
-    headings, matches = [], []
+    headings, matches, selection = [], [], {}
     if section:
         excerpt, truncated, full_chars = _filter_by_section(content, section, max_chars, headings)
     elif query:
-        excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars, matches)
+        excerpt, truncated, full_chars = _filter_by_query(content, query, max_chars, matches, selection, title)
     else:
         full_chars = len(content)
         truncated = full_chars > max_chars
@@ -586,6 +726,7 @@ def read_paper(paper_id_or_url, mode='auto', section=None, query=None, max_chars
         'paper_id': pid,
         'source': source,
         'mode_requested': mode,
+        **selection,
         'query_match': bool(matches) if query and not section else None,
         'section_heading': headings[0] if headings and source in ('arxiv-html', 'alphaxiv-full-md') else '',
         'total_chars': full_chars,
@@ -697,7 +838,7 @@ def survey(queries, per_angle=20, focus=12, backend='auto'):
                 papers=ranked + repeats, focus=[r['paper_id'] for r in ranked[:focus]])
 
 
-def survey_selection(path, limit=None, query=''):
+def survey_selection(path, limit=None, query='', read=0):
     """The survey file supplies IDs and bibliographic data only, never URLs or query strings."""
     file = Path(path)
     if file.is_symlink() or not file.is_file() or file.stat().st_size > 2**21:
@@ -708,38 +849,46 @@ def survey_selection(path, limit=None, query=''):
     papers, focus = doc.get('papers'), doc.get('focus')
     if not isinstance(papers, list) or not isinstance(focus, list) or len(papers) > 80:
         raise ValueError('invalid paper list')
-    wanted = limit if limit is not None else len(focus)
-    if not 1 <= wanted <= 20:
+    wanted = limit if limit is not None else max(len(focus), read)
+    if not 1 <= wanted <= 20 or not 0 <= read <= 20:
         raise ValueError('choose 1–20 papers from the survey')
-    chosen, seen = [], set()
+    priority = {pid: i for i, pid in enumerate(focus) if isinstance(pid, str)}
+    candidates = []
     for raw in papers:
         if not isinstance(raw, dict):
             continue
         pid = raw.get('paper_id')
         if not isinstance(pid, str) or not ARXIV_ID_RE.fullmatch(pid):
             continue
-        if limit is None and pid not in focus:
+        if limit is None and read <= len(focus) and pid not in priority:
             continue
-        key = bare_paper_id(pid).casefold()
-        if key in seen:
-            continue
-        seen.add(key)
         row = {k: ' '.join(str(raw.get(k) or '').split())[:cap]
                for k, cap in (('title', 360), ('date', 16), ('abstract', 4000))}
         row.update(paper_id=pid, arxiv_url='https://arxiv.org/abs/' + pid)
+        candidates.append(row)
+
+    # Rank all eligible candidates before taking the cap. An implicit list
+    # grows from the focus tier only if the requested read needs more papers.
+    terms = passage_terms(query)
+    def relevance(row):
+        title = passage_overlap(row['title'], terms)
+        abstract = passage_overlap(row['abstract'], terms)
+        pid = row['paper_id']
+        return (limit is None and pid in priority, len(title | abstract), len(title),
+                -priority.get(pid, len(focus)) if limit is None else 0)
+
+    chosen, seen = [], set()
+    for row in sorted(candidates, key=relevance, reverse=True):
+        key = bare_paper_id(row['paper_id']).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
         chosen.append(row)
         if len(chosen) == wanted:
             break
     if not chosen:
         raise ValueError('no eligible papers')
-    # Within the broad focus list the most pertinent papers get the first
-    # available enrichment and reading slots. Never send a draft to a backend.
-    terms = set(re.findall(r'[^\W_]{3,}', query.casefold()))
-    def relevance(row):
-        title = set(re.findall(r'[^\W_]{3,}', row['title'].casefold()))
-        abstract = set(re.findall(r'[^\W_]{3,}', row['abstract'].casefold()))
-        return len(terms & (title | abstract)), len(terms & title)
-    return sorted(chosen, key=relevance, reverse=True)
+    return chosen
 
 
 def survey_summary(result):
@@ -767,16 +916,19 @@ def collect_passages(papers, query, count):
             break
         pid = row['paper_id']
         try:
-            doc = read_paper(pid, mode='full', query=query, max_chars=2500)
+            doc = read_paper(pid, mode='full', query=query, max_chars=2500, title=row.get('title') or '')
             source = doc.get('source')
             kind = ('full-text excerpt' if source in ('alphaxiv-full-md', 'arxiv-html')
                     else 'overview' if source == 'alphaxiv-overview-md' else 'abstract or metadata')
             if kind == 'full-text excerpt' and not doc.get('query_match'):
                 kind = 'full text, no passage match'
+            info = _passage_info([])
+            if doc.get('query_match'):
+                info.update({k: doc[k] for k in info if k in doc})
             records.append(dict(paper_id=pid, source=source, kind=kind,
-                                excerpt=doc['content'][:2500] if doc.get('query_match') else ''))
+                                excerpt=doc['content'][:2500] if doc.get('query_match') else '', **info))
         except (OSError, ValueError, RuntimeError, http.client.HTTPException):
-            records.append(dict(paper_id=pid, kind='unavailable'))
+            records.append(dict(paper_id=pid, kind='unavailable', excerpt='', **_passage_info([])))
     return records
 
 

@@ -222,7 +222,7 @@ python3 "$T/lemvo-lens.py" survey "bird species recognition" --angle "background
 python3 "$T/lemvo-lens.py" scout "birdsong background bias" --survey literature/survey.json --read 12 --brief --save literature/scout-initial.md
 ~~~
 
-一次可以检索 1 至 4 组词，每组最多 20 篇，书单按论文编号去重。用 `--focus` 调整候选数，默认 12 篇。`--read` 指定尝试读取的篇数，上限 20 篇。完整笔记分开记录正文获取、关键词命中、概览和摘要。用 `--brief` 控制送入会话的篇幅。日常的 Lens Evolution 直接比较实验结果，需要补读时可用 `scout "<topic>" --brief`。
+一次可以检索 1 至 4 组词，每组最多 20 篇，书单按论文编号去重。用 `--focus` 调整候选数，默认 12 篇。`--read` 指定尝试读取的篇数，上限 20 篇。当 `--read 20` 超过默认的 12 篇时，Lens 会从同一书单继续选取。显式 `--papers 6` 仍限制为 6 篇。数量不足时会显示原因。完整笔记分开记录正文获取、命中段落、概览和摘要。简报和后续方法讨论复用同一段原文及其出处。Peers 分开展示题名命中、部分或元数据线索，以及由书单引出的跨领域启发。是否构成直接对照仍需核对方法和评测条件。用 `--brief` 控制送入会话的篇幅。日常的 Lens Evolution 直接比较实验结果，需要补读时可用 `scout "<topic>" --brief`。
 
 要让新结果自动修正共享经验，在[经验库配置](../codex/skills/research-orchestrator/references/lens-experience.md)里给来源项目开启 `sync_on_settle`。另在获准说明中设置 `follow_replications`，同条件的配对复现就能更新跨种子结论。默认不跨项目共享。
 

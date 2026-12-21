@@ -1,3 +1,9 @@
+# 4.0.2 - 2026-12-21
+
+- Lens keeps a selected passage and its location through scouting and local challenges. It separates references from prose, honors explicit read depth beyond the focus list, and explains shortfalls.
+- Peers ranks query matches separately from cross-field leads and shows which survey title supplied the connection. A lexical hit alone does not establish a direct comparison.
+- Authorized research notes stay subscribed to withdrawals after an update. Comparable paired seeds can extend multi-pair notes. Future observations wait for a normal settlement after their timestamp. Local borrow supports the active turn directory when the engine environment is filtered.
+
 # 4.0.1 - 2026-12-21
 
 - Lens Discovery can survey a field from several public queries, reuse a deduplicated reading list and extract relevant passages. Reports distinguish retrieved full texts, keyword matches, overviews and abstracts. The short path stays available for routine experiments.

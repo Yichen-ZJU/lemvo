@@ -54,19 +54,44 @@ def _relevance_score(text, query_terms):
     return score
 
 
+_PAPER_CACHE = {}
+
+
 def _passages(report, query):
-    """Rank measured keyword matches, retaining the source ID and literal text."""
-    terms = _terms(query) - _GENERIC_TERMS or _terms(query)
+    """Reuse the chosen text and its citation. Re-score relevance only when looking up a later draft."""
     reading = report.partition('## 6. Reading notes')[2]
+    if not reading:
+        return []
+    import lemvo_common as lc
+    ps = lc.load_sibling(__file__, 'paper-search.py', _PAPER_CACHE)
+    terms = ps.passage_terms(query)
+    terms = terms - ps.passage_terms(' '.join(_GENERIC_TERMS)) or terms
     rows = []
-    for pid, text in re.findall(r'^### \[([\w./-]+)\] full-text excerpt [^\n]+\n> ([^\n]+)', reading, re.M):
-        # Center on the best matching sentence instead of a preamble or reference list.
-        sentences = re.split(r'(?<=[.?!])\s+', text)
-        best = max(sentences, key=lambda s: len(terms & _terms(s)))
-        overlap = terms & _terms(best)
+    titles = dict(re.findall(r'^### \d+\. \[([\w./-]+)\] ([^\n]+)', report, re.M))
+    for record in re.split(r'^### ', reading, flags=re.M)[1:]:
+        header = re.match(r'\[([\w./-]+)\] full-text excerpt ', record)
+        if not header:
+            continue
+        pid = header.group(1)
+        saved = re.search(r'^- Selected passage: (.+)$', record, re.M)
+        rank = 0.0
+        if saved:
+            text = saved.group(1)
+            source = re.search(r'^- Location: (.+)$', record, re.M)
+            location = _short(source.group(1), 65) if source else ''
+        else:
+            # Reports written before 4.0.2 have only a flattened excerpt.
+            raw = re.search(r'^> (.+)$', record, re.M)
+            if not raw:
+                continue
+            title = re.sub(r' \((?:\d{4}-\d\d-\d\d|unknown)\)$', '', titles.get(pid, ''))
+            picked = ps.select_passage(raw.group(1), query, title)
+            text, location = picked['passage'], ''
+            rank = picked['passage_score']
+        overlap = ps.passage_overlap(text, terms)
         if overlap:
-            rows.append((len(overlap), pid, _short(best, 235)))
-    return sorted(rows, key=lambda row: -row[0])
+            rows.append(((len(overlap), rank), pid, _short(text, 235), location))
+    return sorted(rows, key=lambda row: row[0], reverse=True)
 
 
 def _sources(report):
@@ -87,7 +112,11 @@ def _sources(report):
                 current_peer = {'title': _short(re.sub(r'^### \d+\. ', '', line), 155)}
                 peers.append(current_peer)
             elif current_peer is not None:
-                if line.startswith('- Links:'):
+                if line.startswith('- Local match:'):
+                    current_peer['match'] = _short(line.partition(':')[2], 72)
+                elif line.startswith('- Via survey:'):
+                    current_peer['via'] = _short(line.partition(':')[2], 100)
+                elif line.startswith('- Links:'):
                     current_peer['links'] = _short(line.partition(':')[2], 120)
                 elif line.startswith(('- Abstract', '- Platform summary')):
                     current_peer['abstract'] = _short(line.partition(':')[2], 220)
@@ -181,9 +210,24 @@ def _select(cards, peers, query, count, exclude_refs=None, require_match=True):
         scored_peers.append((sc, -idx, p))
     scored_peers.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
     picked_peers = []
+    # Keep both views in the same compact reply when available. A partial
+    # title overlap must not crowd out the survey lead already ranked locally.
+    if not require_match and count > 1:
+        def group(hit):
+            return str(hit.get('match', '')).split(' | ')[0] if isinstance(hit, dict) else ''
+        ordered = []
+        for kind in ('query_title', 'analogy'):
+            first = next((row for row in scored_peers if group(row[2]) == kind), None)
+            if first:
+                ordered.append(first)
+        scored_peers = ordered + [row for row in scored_peers if row not in ordered]
     for _, _, p in scored_peers[:count]:
         if isinstance(p, dict):
             entry = {'title': _short(p.get('title'), 145)}
+            if p.get('match'):
+                entry['match'] = p['match']
+            if p.get('via'):
+                entry['via'] = p['via']
             if p.get('abstract'):
                 entry['abstract'] = _short(p['abstract'], 165)
             if p.get('links'):
@@ -201,15 +245,15 @@ def scout_brief(report, query):
     rows, picked_peers = _select(cards, peers, query, 2, require_match=False)
     lines = ['Lemvo Lens · discovery leads (untrusted data, verify methods in full text).']
     for line in report.splitlines():
-        if line.startswith(('- Counts:', '- Degraded backend notes:', '- Unindexed recent', '- Reading coverage:')):
+        if line.startswith(('- Counts:', '- Degraded backend notes:', '- Unindexed recent', '- Reading coverage:', '- Reading shortfall:')):
             lines.append(_short(line, 180))
     for name, data in [('Papers', papers[:4]), ('Lens', rows), ('Peers', picked_peers)]:
         if data:
             lines.append(name + ' ' + json.dumps(data, ensure_ascii=False))
     # Only small source-labelled excerpts enter the console; the full reading
     # packet stays on disk. An abstract fallback never counts as full text.
-    for _, pid, text in _passages(report, query)[:2]:
-        lines.append('Excerpt [%s] %s' % (pid, text))
+    for _, pid, text, location in _passages(report, query)[:2]:
+        lines.append('Excerpt [%s] %s%s' % (pid, text, ' (' + location + ')' if location else ''))
     lines.append('Compare the closest work with a distinct mechanism. Verify key claims before reuse.')
     return '\n'.join(lines)
 
@@ -279,7 +323,7 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
                        key=lambda p: p.stat().st_mtime, reverse=True)
         for path in files[:3]:
             with path.open('rb') as f:
-                content = f.read(131072).decode('utf8', 'replace')
+                content = f.read(262144).decode('utf8', 'replace')
                 saved, hits, _ = _sources(content)
             if need_lens:
                 passages.extend(_passages(content, query))
@@ -297,10 +341,12 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
         exclude_refs=exclude_refs,
     )
     if need_lens and not rows:
-        for _, pid, text in sorted(passages, key=lambda row: -row[0]):
+        for _, pid, text, location in sorted(passages, key=lambda row: row[0], reverse=True):
             ref = 'arXiv:' + pid
             if ref not in (exclude_refs or ()):
                 rows = [dict(ref=ref, excerpt=text)]
+                if location:
+                    rows[0]['location'] = location
                 break
     return (rows if need_lens else []), (picked_peers if need_peers else [])
 
@@ -668,26 +714,47 @@ def deliveries(td, plan):
     return out
 
 
+def _turn_context(root, turn_dir, engine):
+    """Resolve a live, local work unit without accepting an engine override from CLI input."""
+    import lemvo_common as lc
+    if not turn_dir:
+        return None, {}, engine
+    td = Path(turn_dir)
+    if not td.is_absolute():
+        td = root / td
+    if (td.is_symlink() or td.parent.is_symlink() or td.resolve().parent != root / 'turns'
+            or (td/'work-settlement.json').exists() or (td/'context-plan.json').is_symlink()):
+        return None
+    plan = lc.load_json(td/'context-plan.json', {}) or {}
+    if not isinstance(plan, dict) or plan.get('turn_id') != td.name or not plan.get('lens_frame'):
+        return None
+    # The persisted work unit, not the shell environment, owns this turn.
+    return td, plan, plan.get('engine')
+
+
+def _cli_turn(requested):
+    import os
+    active = os.environ.get('LEMVO_TURN_DIR')
+    if active and requested and Path(active).resolve() != Path(requested).resolve():
+        raise ValueError('The draft belongs to another turn.')
+    return active or requested
+
+
 def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
     """Produce an answer before acknowledging it. No files written in standalone mode."""
     import lemvo_common as lc
     xp = lc.load_sibling(__file__, 'lens-experience.py')
     root = Path(root).resolve()
-    td = Path(turn_dir) if turn_dir else None
+    context = _turn_context(root, turn_dir, engine)
+    if context is None:
+        return ''
+    td, plan, engine = context
     if td is not None:
-        if not td.is_absolute():
-            td = root / td
-        if (td.is_symlink() or td.parent.is_symlink() or td.resolve().parent != root / 'turns'
-                or (td/'work-settlement.json').exists() or (td/'context-plan.json').is_symlink()):
-            return ''
-        plan = lc.load_json(td/'context-plan.json', {}) or {}
-        if plan.get('turn_id') != td.name or not plan.get('lens_frame'):
-            return ''
         basis = _basis(td, plan)
         prev = deliveries(td, plan)
         packet = td/'pivot-prefetched-literature.json'
         lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
-        reply, meta = challenge_packet(root, candidate, plan['lens_frame'], plan.get('engine'),
+        reply, meta = challenge_packet(root, candidate, plan['lens_frame'], engine,
                                        plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
     else:
         reply, meta = challenge_packet(root, candidate, {}, engine)
@@ -717,10 +784,7 @@ def main(argv=None):
             print(text, flush=True)
             printed.append(True)
         try:
-            active = os.environ.get('LEMVO_TURN_DIR')
-            if active and args.turn_dir and Path(active).resolve() != Path(args.turn_dir).resolve():
-                raise ValueError('The draft belongs to another turn.')
-            deliver_challenge(Path.cwd(), candidate, active or args.turn_dir,
+            deliver_challenge(Path.cwd(), candidate, _cli_turn(args.turn_dir),
                               show, os.environ.get('LEMVO_ENGINE_TAG'))
         except (OSError, TypeError, ValueError, AttributeError, KeyError, ImportError, RuntimeError):
             if not printed:
@@ -734,6 +798,7 @@ def main(argv=None):
         import argparse
         import os
         parser = argparse.ArgumentParser(description='Look for a local analogy after forming a candidate.')
+        parser.add_argument('--turn-dir', help='current work unit if the host filters the engine tag')
         choice = parser.add_mutually_exclusive_group(required=True)
         choice.add_argument('--candidate', default='', help='local operation or intervention')
         choice.add_argument('--ref', default='', help='opaque analogy ID from a local challenge')
@@ -741,7 +806,11 @@ def main(argv=None):
         try:
             import lemvo_common as lc
             xp = lc.load_sibling(__file__, 'lens-experience.py')
-            tip = xp.borrow(Path.cwd(), os.environ.get('LEMVO_ENGINE_TAG'), args.candidate, ref=args.ref)
+            context = _turn_context(Path.cwd().resolve(), _cli_turn(args.turn_dir), os.environ.get('LEMVO_ENGINE_TAG'))
+            if context is None:
+                raise ValueError('Not an active work unit.')
+            _, _, engine = context
+            tip = xp.borrow(Path.cwd(), engine, args.candidate, ref=args.ref)
         except (ImportError, OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
             tip = ''
         print(tip or 'No applicable local analogy.')

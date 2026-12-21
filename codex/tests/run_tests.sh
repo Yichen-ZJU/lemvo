@@ -28,6 +28,10 @@ TESTS=(
   tests/v40_premise_test.py
   tests/v40_candidate_first_test.py
   tests/v40_evolution_test.py
+  tests/v402_experience_test.py
+  tests/v402_passage_test.py
+  tests/v402_peers_test.py
+  tests/v402_scout_test.py
   tests/v384_lens_and_runtime_test.py
   tests/v382_upgrade_test.py
   tests/v382_continuity_test.py

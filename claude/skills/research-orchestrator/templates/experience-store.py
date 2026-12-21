@@ -42,7 +42,7 @@ def _utc(value):
         text = re.sub(r'([+-]\d{2}):(\d{2})$', r'\1\2', text)
         fmt = '%Y-%m-%dT%H:%M:%S' + ('.%f' if '.' in text else '') + '%z'
         return datetime.datetime.strptime(text, fmt).timestamp()
-    if not math.isfinite(value):
+    if isinstance(value, bool) or not math.isfinite(value):
         raise ValueError('non-finite cutoff')
     return float(value)
 
@@ -141,6 +141,32 @@ def _annotations(project, ledger, ev):
                 candidate=candidate, baseline=ev.reference_id(row), metric=ev.field(row, 'metric_name'))])
 
 
+def _available_rows(rows, ev, now):
+    """Apply one time cut after consolidation, before seed grouping or alias resolution."""
+    available, due = [], None
+    for row in rows:
+        try:
+            when = max((_utc(row[k]) for k in ('recorded_utc', 'timestamp', 'completed_at')
+                        if row.get(k) is not None), default=now)
+        except (TypeError, ValueError, OverflowError, OSError):
+            when = None
+        if when is not None and when <= now:
+            available.append(row)
+        elif ev.invalid(row) or ev.pending(row):
+            # The evidence view still needs lifecycle markers to suppress old revisions.
+            available.append(row)
+        else:
+            # Explicit withdrawals also occur on rows without a retracted status.
+            # Preserve their effect without passing the unavailable measurement.
+            targets = {k: row[k] for k in ('retracts', 'retracted_exp_id', 'retracted_exp_ids',
+                                           'invalidates') if row.get(k)}
+            if targets:
+                available.append(dict(targets, project_uid=ev.field(row, 'project_uid')))
+            if when is not None and (due is None or when < due):
+                due = when
+    return available, due
+
+
 def _observations(rows, ev):
     # Bind original IDs via the surviving measurement keys, not a row number.
     by_key = {}
@@ -165,27 +191,21 @@ def _resolve(index, pair, arm):
             and all(group.get(k) == pair[k] for k in ('dataset', 'split') if pair.get(k))]
     if len(rows) != 1:
         raise ValueError('unresolved, withdrawn or ambiguous observation')
-    # Real availability is the later of the observation and offline approval.
-    # Never honor an annotation that attempts to backdate a newly built card.
-    row = rows[0][0]
-    for key in ('recorded_utc', 'timestamp', 'completed_at'):
-        when = row.get(key)
-        if when and _utc(when) > time.time():
-            raise ValueError('observation not available yet')
     return rows[0]
 
 
-def _replication_pattern(index, ev, anchor, comparator, group, metric):
-    """Descriptive only. An operator may follow new seeds of a specific verified pair."""
-    a, _, ai = anchor
-    b, _, bi = comparator
+def _pair_recipe(ev, group, a, ai, b, bi):
+    """Require a measured link and stable treatment identity on both arms."""
     if (group.get('repeated_axis') != 'seed' or ai.get('seed') is None or ai['seed'] != bi['seed']
             or ai.get('reference_measurement_key') != bi['measurement_key']):
         return None
 
     def recipe(row, item):
-        # Reuse the evidence projection's treatment identity. A family label
-        # or the mere existence of another score does not bind a replication.
+        # The evidence view can fall back to a run label for presentation.
+        # Never use such a label to infer that two treatments were the same.
+        if not ev.field(row, 'family_id', 'method_signature', 'intervention_id', 'method',
+                        'branch', 'arm_id', 'arm'):
+            return None
         sig = ev._variant_signature(row, {}, item['seed'])
         if not sig['config_recorded'] or not sig['cfg_sig']:
             return None
@@ -194,6 +214,11 @@ def _replication_pattern(index, ev, anchor, comparator, group, metric):
     target = recipe(a, ai), recipe(b, bi)
     if None in target or target[0] == target[1]:
         return None
+    return target
+
+
+def _replication_pattern(index, ev, target, group, metric):
+    """Descriptive only. Never extend a comparison beyond its verified recipe."""
     rows = {item['measurement_key']: (row, item) for matches in index.values()
             for row, g, item in matches if g['group_key'] == group['group_key']}
     votes = set()
@@ -203,13 +228,9 @@ def _replication_pattern(index, ev, anchor, comparator, group, metric):
         if not linked or item.get('seed') is None:
             continue
         ref, ri = linked
-        if (ri['seed'] != item['seed'] or (recipe(row, item), recipe(ref, ri)) != target
+        if (_pair_recipe(ev, group, row, item, ref, ri) != target
                 or metric not in item['metrics'] or metric not in ri['metrics']):
             continue
-        for rec in (row, ref):
-            for k in ('recorded_utc', 'timestamp', 'completed_at'):
-                if rec.get(k) and _utc(rec[k]) > time.time():
-                    raise ValueError('future replication')
         d = item['metrics'][metric] - ri['metrics'][metric]
         votes.add((d > 0) - (d < 0))
         seeds.add(item['seed'])
@@ -227,7 +248,7 @@ def _entry(project, note, index, ev):
     reversals, unpaired = [], False
     pairs = note['pairs']
     metric = _text(pairs[0]['metric'], 80)
-    deltas, keys, scopes, labels = [], [], set(), set()
+    deltas, keys, scopes, labels, recipes = [], [], set(), set(), set()
     for pair in pairs:
         c, cg, ci = _resolve(index, pair, 'candidate')
         b, bg, bi = _resolve(index, pair, 'baseline')
@@ -245,6 +266,8 @@ def _entry(project, note, index, ev):
         unpaired = unpaired or single
         reversals.append(xp.opposed(cg, bi, ci, b, c))
         scopes.add(cg['group_key'])
+        if note.get('follow_replications') is True:
+            recipes.add(_pair_recipe(ev, cg, c, ci, b, bi))
         keys.append((ci['measurement_key'], bi['measurement_key']))
         deltas.append(ci['metrics'][metric] - bi['metrics'][metric])
     candidates, baselines = (set(x) for x in zip(*keys))
@@ -264,8 +287,9 @@ def _entry(project, note, index, ev):
     review = _hash([body, note.get('approval_version')])
     # Freeze the approved anchor proof above. Additional seeds can change the
     # caveat, never re-approve an edited anchor or transfer new free text.
-    if note.get('follow_replications') is True and len(pairs) == 1:
-        pattern = _replication_pattern(index, ev, (c, cg, ci), (b, bg, bi), cg, metric)
+    tracking = len(recipes) == 1 and None not in recipes
+    if tracking:
+        pattern = _replication_pattern(index, ev, next(iter(recipes)), cg, metric)
         if pattern:
             body['paired_repeats'] = pattern
     sign = ('mixed' if min(deltas) < 0 < max(deltas) else
@@ -286,7 +310,7 @@ def _entry(project, note, index, ev):
     # the index must not retract or redeliver a previously approved card.
     if all(reversals):
         body['opposed'] = True
-    return body, proof, review
+    return body, proof, review, bool(recipes) and not tracking
 
 
 def _compile(project, strategy):
@@ -299,6 +323,7 @@ def _compile(project, strategy):
     if len(project_ids | ({project['uid']} if project['uid'] else set())) > 1:
         raise ValueError('mixed source identities')
     rows = strategy._consolidate_records(rows)
+    rows, due = _available_rows(rows, strategy._ev, time.time())
     index = _observations(rows, strategy._ev)
     rejected, result, seen = 0, {}, set()
     for note in _annotations(project, rows, strategy._ev):
@@ -317,7 +342,8 @@ def _compile(project, strategy):
             rejected += 1
     if before != _stamp(project):
         raise ValueError('source changed during build')
-    return before, result, rejected, _hash(next(iter(project_ids))) if project_ids else None
+    identity = _hash(next(iter(project_ids))) if project_ids else None
+    return before, result, rejected, identity, due
 
 
 def build(space=None):
@@ -333,9 +359,9 @@ def build(space=None):
             continue
         try:
             key = project['key']
-            stamp, entries, count, ledger_identity = _compile(project, strategy)
+            stamp, entries, count, ledger_identity, due = _compile(project, strategy)
             rejected += count
-            sources[key] = (stamp, entries, ledger_identity)
+            sources[key] = (stamp, entries, ledger_identity, due)
         except (OSError, ValueError, KeyError, TypeError):
             unavailable += 1
     return _publish(path, sources, rejected, unavailable)
@@ -344,7 +370,7 @@ def build(space=None):
 def _publish(path, sources, rejected=0, unavailable=0, only=None):
     # A controller may update its own source only. Full replacement is
     # reserved for the operator's explicit offline build.
-    accepted = []
+    accepted, untracked = [], []
     if not path.exists():
         try:
             os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -369,10 +395,12 @@ def _publish(path, sources, rejected=0, unavailable=0, only=None):
                              (' AND' if where else ' WHERE') + ' active=1', args)}
         db.execute('UPDATE methods SET active=0' + where, args)
         db.execute('DELETE FROM refreshed' + where, args)
-        for source, (stamp, entries, ledger_identity) in sources.items():
+        for source, (stamp, entries, ledger_identity, due) in sources.items():
             db.execute('INSERT OR REPLACE INTO lineage VALUES (?,?)', (source, ledger_identity))
-            db.execute('INSERT OR REPLACE INTO refreshed VALUES (?,?)', (source, stamp))
-            for card, proof, review in entries.values():
+            # Keep the old two-column cache usable by earlier writers. A legacy
+            # bare stamp causes a single rescan to discover any deferred rows.
+            db.execute('INSERT OR REPLACE INTO refreshed VALUES (?,?)', (source, json.dumps([stamp, due])))
+            for card, proof, review, skipped in entries.values():
                 key = card['id']
                 prior = db.execute('SELECT available, proof, review, body FROM methods WHERE id=?', (key,)).fetchone()
                 revoked = db.execute('SELECT 1 FROM revoked WHERE id=?', (key,)).fetchone()
@@ -385,7 +413,10 @@ def _publish(path, sources, rejected=0, unavailable=0, only=None):
                 db.execute('INSERT OR REPLACE INTO methods VALUES (?,?,?,?,?,?,?,?,?)',
                            (key, source, stamp, available, now, 1, proof, review, text))
                 accepted.append(key)
-    return dict(active=len(accepted), ids=sorted(accepted), rejected=rejected, unavailable=unavailable)
+                if skipped:
+                    untracked.append(key)
+    return dict(active=len(accepted), ids=sorted(accepted), rejected=rejected, unavailable=unavailable,
+                replication_untracked=sorted(untracked))
 
 
 def refresh_source(root, engine, space=None):
@@ -401,15 +432,17 @@ def refresh_source(root, engine, space=None):
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refreshed'").fetchone():
                 old = db.execute('SELECT stamp FROM refreshed WHERE source=?', (key,)).fetchone()
-                if old and old[0] == _stamp(project):
-                    return None
+                if old and old[0].startswith('['):
+                    stamp, due = json.loads(old[0])
+                    if stamp == _stamp(project) and (due is None or time.time() < due):
+                        return None
     strategy = lc.load_sibling(__file__, 'research-strategy.py', _CACHE)
-    stamp, entries, count, identity = _compile(project, strategy)
+    stamp, entries, count, identity, due = _compile(project, strategy)
     # Recheck the external authorization after reading a potentially large ledger.
     latest, new_mode, _, authorized = _space(space)
     if latest != path or new_mode != mode or project != authorized.get(project['root']):
         return None
-    return _publish(path, {key: (stamp, entries, identity)}, count, only=project)
+    return _publish(path, {key: (stamp, entries, identity, due)}, count, only=project)
 
 
 def revoke(key, space=None):
