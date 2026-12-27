@@ -66,7 +66,7 @@ def main():
                   r["奖项或提名"], r["设计切入点"], r["首图用途"]]
         print(" · ".join(x for x in labels if x), "｜", r["可问的问题（提炼）"])
         if args.details:
-            for key in ("会议题名", "不同的 PDF 题名", "方法逻辑", "图 1 内容", "文中证据",
+            for key in ("会议题名", "不同的 PDF 题名", "方法逻辑", "图 1 内容", "图 1 所在 PDF 页", "文中证据",
                         "可借之处（解读）", "PDF 页码", "Oral 日程", "奖项依据", "所读 PDF"):
                 if r[key]:
                     print("  ", key, "｜", r[key])

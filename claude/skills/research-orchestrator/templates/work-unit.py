@@ -1055,39 +1055,59 @@ def _writing_entry(kind):
 
 
 def _writing_hint(line):
-    """A direct request can precede a phase update. Never rewrite the instruction."""
-    for clause in re.split(r'[,，。！？!?.\n]', line):
+    """Suggest one deliverable. A story can motivate a paper, edit or review."""
+    story = owner = None
+    for clause in re.split(r'[,，。！？!?.;；\n]', line):
         match = re.search(
             r'(?i)\b(?P<verb>write|draft|revise|edit|prepare|polish|review)\s+'
             r'(?:(?:the|a|our|this|my)\s+)?(?P<part>paper|manuscript|abstract|introduction|rebuttal)\b'
-            r'|(?P<zh>撰写|改写|修改|润色|起草|写成|写|审阅|审)(?:一下|这篇|一篇|一份)?(?P<section>论文|摘要|文稿|初稿|引言)'
-            r'|(?P<story>论文怎么讲故事|(?:梳理|确定|重构|设计)(?:论文)?主线|\bpaper[- ]story\b)'
+            r'|(?P<zh>撰写|改写|修改|润色|起草|写成|重写|大修|写|审阅|审)(?:一下)?(?:这篇|一篇|一份)?'
+            r'(?P<section>(?:论文的?)?(?:摘要|引言)|论文|文稿|初稿|整稿|全文)'
             r'|(?P<review>投稿前检查|投稿前审稿|\bpre-submission review\b)', clause)
-        if not match or re.search(r"(?i)\b(?:not|never|avoid|don['’]t)\b|不|别|无需|暂缓", clause[:match.start()]):
+        if not match:
+            match = re.search(
+                r'(?i)(?P<owner>(?<![a-z0-9_-])paper[- ](?:story|narrative)(?![a-z0-9_-]))|(?:(?:怎么|如何)讲(?:好)?故事|'
+                r'(?:设计(?:论文|文章|稿件|叙事)|(?:梳理|确定|重构|重选|过一遍|重新(?:选|想|构思))(?:论文|文章|稿件|叙事)?)主线'
+                r'(?!的?(?:实验|任务|训练|代码|对照))|论文立意|'
+                r'\btell\s+(?:the|our|a)\s+story\b|\b(?:reframe|rethink)\s+(?:(?:the|our|this)\s+)?(?:paper|story|central argument)\b)', clause)
+            if match and not _negated_request(clause[:match.start()]):
+                story = 'paper-story'
+                if match.group('owner'):
+                    owner = match.group('owner').lower().replace(' ', '-')
+            continue
+        if _negated_request(clause[:match.start()]):
             continue
         part = (match.group('part') or match.group('section') or '').lower()
         verb = (match.group('verb') or match.group('zh') or '').lower()
-        if match.group('story'):
-            return 'paper-story'
         if match.group('review') or verb in ('review', '审阅', '审'):
             return 'pre-submission-reviewer'
-        if part in ('introduction', '引言'):
+        if part.endswith(('introduction', '引言')):
             return 'intro-drafter'
-        if part in ('abstract', '摘要', 'rebuttal') or verb in ('polish', '润色'):
+        if part.endswith(('abstract', '摘要', 'rebuttal')) or verb in ('polish', '润色'):
             return 'paper-writing'
         return 'writing'
-    return None
+    if story and not owner and re.search(r'(?i)(?:数据集|评测|基准)(?:类|的)?论文|\b(?:dataset|benchmark) paper\b', line):
+        return 'paper-narrative'
+    return owner or story
+
+
+def _negated_request(prefix):
+    return re.search(r"(?i)\b(?:not|never|avoid|don['’]t)\b\s*$|(?:不(?:要|用|必)?|别|无需|暂缓)"
+                     r"\s*(?:急着|再|去|直接|帮我|用)?\s*$", prefix)
 
 
 def _writing_brief(entry):
     # Reuse contribution_state and review history in the work packet.
     hint = {
-        'paper-production': 'Reuse the narrative plan. Respect the author and the recorded owner. '
-                            'Methods default to paper-story. Use paper-narrative for other genres as needed. '
-                            'Venue, tables and local review tools are in paper-production/references/submission.md.',
+        'paper-production': 'Respect the author, then the recorded narrative owner. For a full draft or substantive '
+                            'revision, default to paper-story for methods and empirical findings or paper-narrative for '
+                            'benchmarks. Read the chosen guide, revisit the framing from existing evidence and carry it through '
+                            'the manuscript this turn. Preserve a locked argument and the requested scope.',
         'pre-submission-reviewer': 'Review only. Locate understated contributions and material errors. '
                                    'Leave files unchanged unless authorized.',
-        'paper-story': 'Give the strongest supported central sentence and the comparison that can overturn it.',
+        'paper-narrative': 'Use the selected narrative plan and reconsider it when requested, even with unchanged data.',
+        'paper-story': 'Read the story guide. Tell the most useful supported story, even if it changes the old '
+                       'framing. Respect the chosen owner and scope. A story discussion needs no manuscript edit.',
         'intro-drafter': 'Follow the current argument and draft only the requested introduction material.',
         'paper-writing': 'Preserve meaning and evidence within the requested edit.',
     }.get(entry, 'Follow the requested scope and reuse the existing plan.')
@@ -1549,15 +1569,22 @@ def bounded_handoff(last, compact=False):
     return json.dumps(small, ensure_ascii=False)
 
 
-def guidance_first_line(raw):
+def _guidance_request(raw):
     """Index real guidance, never the queue's HTML metadata or receipt header."""
     markers = list(re.finditer(r'<!--\s*message_id\s*:', raw, re.I))
     if markers:
         raw = raw[markers[-1].start():]
     raw = re.sub(r'<!--.*?-->', '', raw, flags=re.S)
     raw = re.sub(r'<!--[^\n]*', '', raw)
+    # Quoted guidance and examples belong in the original message only.
+    raw = re.sub(r'(?ms)^[ \t]*(```|~~~)[^\n]*\n.*?(?:^[ \t]*\1[^\n]*|\Z)', '\n', raw)
+    lines = []
     for line in raw.splitlines():
         line = line.strip()
+        if lines and (not line or line.startswith(('>', '---'))):
+            break
+        if line.startswith('>'):
+            continue
         if not line or re.match(r'^[-=_*]{3,}\s*$', line):
             continue
         if line.startswith('#'):
@@ -1572,8 +1599,14 @@ def guidance_first_line(raw):
         if re.match(r'^(?:Current (?:user )?guidance|User (?:message|guidance)|用户指导|当前指导)\s*[:：]?$', line, re.I):
             continue
         line = re.sub(r'^[-*]\s+', '', line)
-        return line[:1000]
-    return ''
+        lines.append(line[:1000])
+        if sum(map(len, lines)) >= 1000:
+            break
+    return '\n'.join(lines)[:1000]
+
+
+def guidance_first_line(raw):
+    return _guidance_request(raw).partition('\n')[0]
 
 
 def request_context_tokens(context):
@@ -1665,7 +1698,10 @@ def _planned_next_task(fields, last):
     if isinstance(requested, dict) and requested.get('objective'):
         obj = str(requested['objective']).strip()
         if obj and obj.lower() not in _PLACEHOLDER_VALUES:
-            return obj, 'previous-work-result.next_task', requested.get('kind')
+            kind = requested.get('kind')
+            # Infer only when the producer did not specify a task. An experiment
+            # stays an experiment even if its objective refers to the manuscript.
+            return obj, 'previous-work-result.next_task', kind or _writing_hint(obj[:1000])
     objective = _first_meaningful(fields, (
         'prep.next_min_probe', 'next_min_probe',
         'research_plan.next_action', 'research_plan.next_task',
@@ -1673,7 +1709,7 @@ def _planned_next_task(fields, last):
         'next_constructive_experiment', 'next_action',
     ))
     if objective:
-        return objective, 'research-state.yaml', None
+        return objective, 'research-state.yaml', _writing_hint(objective[:1000])
     return None, None, None
 
 
@@ -1682,9 +1718,12 @@ def next_task(fields, source, last, project_goal=None):
         original = os.environ.get('LEMVO_CURRENT_MESSAGE_PATH')
         raw = text(original).strip() if original else ''
         if raw:
-            line = guidance_first_line(raw)
-            if line:
-                return line, 'current-user-message: ' + original, _writing_hint(line)
+            request = _guidance_request(raw)
+            if request:
+                # Non-writing tasks keep the established single-line index.
+                hint = _writing_hint(request)
+                title = request if hint else request.partition('\n')[0]
+                return title, 'current-user-message: ' + original, hint
     was_waiting = isinstance(last, dict) and last.get('status') == 'waiting'
     planned_obj, planned_src, planned_kind = _planned_next_task(fields, last)
     if was_waiting and ((source and text(source).strip()) or os.environ.get('LEMVO_RESOURCE_WAKE')):
@@ -5118,6 +5157,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     objective, origin, kind = next_task(fields, source, last, project_obj)
     phase = str(phase or '')
     branch = str(branch or '')
+    # A user can switch back to experiments before the stored phase catches up.
+    if not kind and origin.startswith('current-user-message:') and _phase_bucket(phase) == 'writing':
+        go = re.search(r'(?i)(?:继续|恢复|开始|转回)(?:做|跑)?(?:实验|训练|评测)|'
+                       r'\b(?:resume|continue|run|start) (?:the )?(?:experiments?|training|evaluation)\b', objective)
+        if go and not _negated_request(objective[:go.start()]):
+            kind = 'experiment'
     kind = kind or ('research' if not phase else phase)
     initial_kind_low = str(kind or '').lower()
     mode_str = text('.lemvo-mode').strip() or 'unspecified'

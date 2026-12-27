@@ -5,7 +5,7 @@ description: Revise defensive paper prose, experiment choices and rebuttals. Rec
 
 # Lead with the finding
 
-Follow the author’s argument or the existing `paper-story` or `paper-narrative` plan. Find the first sentence that makes a reader underestimate the work and offer a replacement. Keep qualifications that would change a decision. When asked for a local polish, flag substantive changes separately.
+Follow the argument chosen for this draft. During a substantive revision the author may reframe it from existing evidence. Find the first sentence that makes a reader underestimate the work and offer a replacement. Keep qualifications that would change a decision. When asked for a local polish, flag substantive changes separately.
 
 ## Keep precision local
 

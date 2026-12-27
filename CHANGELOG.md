@@ -1,3 +1,8 @@
+# 4.1.1 - 2026-12-28
+
+- Paper Story can find a stronger question in existing results. Manuscript revisions revisit one shared argument in the writing turn and carry the finding into the opening and conclusion. Local edits and reviews retain their scope.
+- Writing handoffs distinguish an experiment from a request for a narrative. The local case finder now prints the first figure’s page.
+
 # 4.1.0 - 2026-12-27
 
 - Paper Production reuses one argument plan. Methods papers can use Paper Story and its searchable local index of 56 examples. An introduction, a prose edit or a review opens its own skill directly.
