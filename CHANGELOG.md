@@ -1,3 +1,9 @@
+# 4.1.2 - 2026-12-28
+
+- Lens can recover local survey material after a proposal, including when invoked through a Python wrapper. Empty lookups and failures are visible separately from delivered references.
+- Research handoffs can surface a mismatch between observed inputs and scoring. Supervisor handles independent scientific reviews and on-demand advice in one slot. With explicit `--delegation auto`, it can select excerpts of retained code and numerical results for the same CLI. No timer or model calls during waits.
+- Keep simulation evidence and explicitly different evaluation scopes distinct when tracking the target.
+
 # 4.1.1 - 2026-12-28
 
 - Paper Story can find a stronger question in existing results. Manuscript revisions revisit one shared argument in the writing turn and carry the finding into the opening and conclusion. Local edits and reviews retain their scope.

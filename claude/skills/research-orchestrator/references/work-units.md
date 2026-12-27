@@ -148,7 +148,20 @@ A confirmed periodic quota error records the provider reset time on this host. A
 
 工作单展示当前账本算出的反例。研究者自己提出的解释由可选的 `rival_explanations` 保存，省略则沿用，传空数组可清空。结果被更正或撤回后，相关主张仍保留，旧的支持依据会失效。可在已有的 `contribution_update` 中补充新证据。成功交接只确认派发时看到的版本，执行期间出现的新结果留给下一次派发。
 
-Independent advice is off by default. With `LEMVO_COLLEAGUE=claude` or `codex` and an authorized CLI, a managed unattended worker can consult a tool-free colleague on a new disagreement. This can consume allowance. Manual and automatic requests share the same evidence packet and receipt in `.lemvo-colleague`. A higher score on an unrelated run or a rewritten note does not renew an old disagreement. A failed handoff can reuse a cached reply. Advice cannot approve work, control a GPU or wake a waiting project.
+## 研究旁观
+
+Supervisor 由控制器调度。运行异常与科研巡视共用一次决策机会。若本轮已有紧急处置、PI 或独立构思任务，巡视让位。巡视意见供主研究者参考，没有发作业、停止训练、申请权限或否决方向的权力。
+
+**本地提示**随正常结果交接运行。程序根据已记录的实现和实测输入定位可疑对照。静态线索不能证明实际执行路径。修正受影响的判断，保留其他结论和权重。
+
+**独立巡视**在明确使用 `--delegation auto` 的托管无人值守项目中启用，默认沿用主执行者的 CLI 类型。新证据第一次到达合适的研究决策点时可以巡视。常规模型巡视间隔至少三小时，必须有新证据。仅训练、等待或过了三小时均不单独唤醒。新矛盾可立即在本地提示。`inline` 不发起独立科研巡视。`LEMVO_COLLEAGUE=off` 可单独关闭付费咨询，`LEMVO_SUPERVISOR_MODE=off` 关闭主管。未显式启用自动委派的老项目保留原来的摘要咨询设置。
+
+一次巡视使用独立进程和干净上下文。模型只见目标、结果、可用文件的索引，没有主研究者的对话或本地检查答案。它可选择一批已保留的源码行段和数值，程序只从交接快照及引用的结果中取出这些内容。源码最多三万字符，没有命令执行权限。最多两次模型请求，只有数值时可直接一次完成。请只在允许当前模型处理这些源码及结果时启用。`LEMVO_KEEP_TURN_SOURCE=0` 可关闭源码保留与读取。不会向另一个 CLI 类型转交代码。
+
+`turns/<轮次>/supervisor-research.json` 记录巡视范围、用量和可用状态。旧的 `research-colleague.py --question` 是向同一位 Supervisor 请教的兼容入口。与自动咨询共用 `.lemvo-colleague` 的额度、预约和缓存，同一份材料不重复购买意见。模型失败时保留本地提示，下一步工作照常推进。
+
+- **可选配对资料**可随 `artifact_refs` 或结果 JSON 提供 `contrast_pairs` 数组。每项包含 `comparison`、`expect`（`input_changed` 或 `input_equal`）、`left_input` 和 `right_input`。摘要用最终受试对象实际接收内容的 SHA-256，包含顺序和可见上下文，不放场景名、答案或实验组标识。可附 `left_target`、`right_target`、`right_decision` 和 `right_bonus`。顾问只看到分组统计。它们是实验报告提供的痕迹，不能单独证明实现正确。无需为没有配对问题的研究补造资料。
+- **Lens 交接**优先让研究者独立构思。已有方法进入下一轮后可从本地调研资料补充一次相关对照。`lens-lookup.json` 区分已展示、无匹配和运行错误，`lens-display-*.json` 仍单独记录真正展示的材料。概览、摘要和标题按原始来源标示，不推定结论。
 
 ## 3.8.1 · 批量结果与轮内收割
 

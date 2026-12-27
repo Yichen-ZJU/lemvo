@@ -35,7 +35,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
 
-VERSION = '4.1.1'
+VERSION = '4.1.2'
 STRATEGY_VERSION_INT = 4
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -2771,11 +2771,15 @@ def classify_fidelity(record):
     for k in _FIDELITY_CFG_STR_KEYS:
         if k in cfg:
             _collect_str_tokens(cfg.get(k), tokens)
-    cfg_actual = _ev.obj(record.get('effective_config'))
-    for key in ('eval_dataset', 'dataset', 'benchmark', 'provenance'):
-        _collect_str_tokens(cfg_actual.get(key), tokens)
+    cfg_actual = _ev.obj(_ev.field(record, 'effective_config'))
+    target = cfg_actual.get('is_target_benchmark', _ev.field(record, 'is_target_benchmark')) is True
+    # Origin is relevant to generalization, not an estimate of study size.
+    # Track it separately in target_observations and in the observer's evidence.
+    if not target:
+        for key in ('eval_dataset', 'dataset', 'benchmark'):
+            _collect_str_tokens(cfg_actual.get(key), tokens)
     meta_blob = ' '.join(tokens)
-    if re.search(r'(?i)(?<![a-z])toy(?=[a-z])', meta_blob) and not cfg_actual.get('is_target_benchmark'):
+    if re.search(r'(?i)(?<![a-z])toy(?=[a-z])', meta_blob) and not target:
         return 'toy_or_micro', 'controlled_name_hint'
 
     m_toy = _SYNTHETIC_TOY_RE.search(meta_blob)

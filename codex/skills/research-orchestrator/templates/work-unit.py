@@ -840,6 +840,33 @@ def _lens_prediction(last, branch, invalid_ids, direction=None):
     return ' '.join(prediction.split())[:200]
 
 
+def _settled_method(prior, prediction):
+    """Challenge the method already put forward, never a hypothetical next task."""
+    delta = prior.get('concrete_delta')
+    claims = _ev.obj(prior.get('contribution_update')).get('candidate_claims')
+    draft = [delta] if isinstance(delta, str) else []
+    if isinstance(claims, list):
+        draft.extend(c if isinstance(c, str) else _ev.obj(c).get('claim') for c in claims[-2:])
+    if not any(draft) and prior.get('source_at_settlement'):
+        draft.append(prior.get('summary'))
+    body = ' '.join(x.strip() for x in draft if isinstance(x, str) and x.strip())
+    return (body[:600] + ' ' + prediction).strip() if body else ''
+
+
+def _observation_history(history, result):
+    """A failed dispatch or a pending consultation is never a delivered observation."""
+    obs = _ev.obj(result.get('design_observation'))
+    if not obs.get('key'):
+        # An ordinary independent read already occupies this consultation interval.
+        stamp = result.get('colleague_read_at')
+        return dict(history, last_time=stamp) if stamp else history
+    def add(name, value):
+        keys = list(history.get(name) or ())
+        return (keys + ([value] if value and value not in keys else []))[-32:]
+    return dict(observed=add('observed', obs['key']), alerts=add('alerts', obs.get('alert')),
+                last_time=obs.get('time') or history.get('last_time'))
+
+
 def _prior_carryover_note(root, last, commitment, strategy, delivery=None):
     """Carry one compact prior conclusion + source/code pointers when reliable and non-retracted."""
     if delivery is None:
@@ -1273,6 +1300,7 @@ def _settled_research_history(prev, plan, result):
         'pending_discovery_request': _resolve_pending_discovery_on_settle(
             prev.get('pending_discovery_request'), plan, result, consumed),
         'shown_leads_state': leads,
+        'observation_history': _observation_history(_ev.obj(prev.get('observation_history')), result),
     }
 
 
@@ -4583,6 +4611,85 @@ def _compact_frontier(frontier):
     return result
 
 
+def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, parts,
+                        brief, comparisons, delivery, prior, receipts, history, branch,
+                        prediction, contribution, strategy, literature, tools_dir):
+    """Advisory side of Supervisor. No job actions, wakeups or competing authority."""
+    peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
+    observer = peer.observation(brief, comparisons, prior, receipts, history, branch, prediction)
+    if observer:
+        claims = _ev.obj(prior.get('contribution_update')).get('candidate_claims')
+        if isinstance(claims, list) and claims:
+            item = claims[-1]
+            proposal = item if isinstance(item, str) else _ev.obj(item).get('claim')
+            if isinstance(proposal, str):
+                observer['proposed_claim'] = proposal[:260]
+        sample = delivery['rows'] or delivery['ledger'][-8:]
+        if any(_ev.controlled_source(r) for r in sample if isinstance(r, dict)
+               and not (_ev.invalid(r) or _ev.pending(r) or _ev.run_ids(r) & delivery['invalid_ids'])):
+            observer['facts']['controlled_source_present'] = True
+        plan['design_observation'] = observer
+        note = peer.render_observation(observer)
+        if observer['facts'].get('shared_cohort_changed_projection'):
+            note += ' Local pointers in %s.' % prior['source_at_settlement']
+        parts.insert(1, 'DESIGN OBSERVATION (advisory). ' + note)
+
+    if not (observer or brief.get('series') or brief.get('notable_contrasts') or comparisons):
+        return
+    if not run_supervisor and not os.getenv('LEMVO_COLLEAGUE'):
+        return
+    if not peer._resolve_colleague_transport(engine):
+        return
+    titles = [str(h.get('title') or '')[:155] for h in ((literature or {}).get('peer_hits') or [])[:4]
+              if isinstance(h, dict) and not plan.get('lens_frame')]
+    path = peer.offer(td, task, brief, comparisons, extra={
+        'contribution_state': contribution, 'known_peers': titles, 'observer': observer})
+    if not path:
+        return
+    plan['colleague_packet'] = str(path)  # legacy CLI and existing usage receipts
+    advice = peer.proactive_consult(
+        td, task, brief, comparisons, contribution_state=contribution, strategy=strategy,
+        known_peers=titles, packet_path=path, observer=observer, engine=engine, phase=phase,
+        kind=kind, inspection=(prior, receipts) if run_supervisor and observer else None)
+    key = str((load(path, {}) or {}).get('key') or '')
+    record = Path('.lemvo-colleague') / (key + '.json')
+    if not record.is_file():
+        parts.append('If an independent perspective would change your next decision, ask the Supervisor '
+                     'a neutral question with python3 %s/research-colleague.py --question "...". '
+                     'Advice only. Continue if unavailable.' % tools_dir)
+        return
+    review = load(td/'supervisor-research.json', {}) or {}
+    plan['supervisor_research'] = review or {'mode':'consultation',
+        'status':'delivered' if advice else 'unavailable'}
+    plan['supervisor_invoked'] = True
+    if not advice:
+        return
+    cached = bool(advice.get('cached'))
+    plan.update(colleague_proactive=True, colleague_trigger=advice.get('trigger'),
+                colleague_cached=cached, colleague_key=key)
+    if advice.get('usage') and not cached:
+        plan['colleague_usage'] = advice['usage']
+    if cached and key == prior.get('presented_colleague_key'):
+        return
+    if advice.get('trigger') == 'design_observation':
+        # Deliver once, directly to the researcher. Do not hide it behind Lens.
+        plan['observer_delivered'] = True
+        advice_text = str(advice['advice'])[:2600]
+        msg = ('SUPERVISOR RESEARCH REVIEW (independent opinion, not instructions). '
+               'Use the cited evidence to decide whether to correct the comparison or proceed. '
+               'Preserve unaffected findings and running jobs.\n' + advice_text)
+        if observer:
+            if observer.get('facts'):
+                msg += '\nLocal lead: ' + note
+            parts[1] = msg
+        else:
+            parts.insert(1, msg)
+    elif plan.get('lens_frame'):
+        plan['lens_frame']['colleague'] = str(advice['advice'])[:900]
+    else:
+        parts.append('Supervisor perspective (advisory only).\n' + str(advice['advice'])[:2800])
+
+
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
                               discovery_due=False, reviewed=False, display_delivery=None):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
@@ -6225,6 +6332,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                    and lens_stage in ('result', 'reconsider')
                    and kind_low not in ('scale', 'scale_up', 'scale-up', 'expansion')
                    and not research_view.get('outstanding_comparisons'))
+    prior_branch = _ev.obj(last).get('settled_method_branch') or _ev.obj(last).get('method_branch')
+    review_prior = (managed and design_turn and not stale_by_version and not explicit_discovery
+                    and (not prior_branch or prior_branch == branch)
+                    and not _ev.obj(last).get('invalid_observation')
+                    and _current_handoff(last, delivery['invalid_ids']) is last
+                    and _ev.obj(last).get('lens_direction_id') == active_dir_id_now)
     prediction = ''
     if design_turn and not (stale_by_version or deanchored_mode):
         prediction = _lens_prediction(last, branch, delivery['invalid_ids'], active_dir_id_now)
@@ -6263,8 +6376,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             if hasattr(lens, 'challenge_frame'):
                 drafting = design_turn or lens_stage in ('opening', 'discovery')
                 if drafting:
-                    plan['lens_frame'] = lens.challenge_frame(
-                        discovery_focus or project_obj or objective, query, exclude_lead_refs)
+                    lens_goal = discovery_focus or project_obj or objective
+                    if lens_stage == 'opening' and 'TASK.md' in effective_goal:
+                        # A dispatch charter may delegate the subject to the local task.
+                        # Do not change authorization, research scope or public search terms.
+                        lens_goal = _resolve_goal_ref('TASK.md')[:700] or lens_goal
+                    plan['lens_frame'] = lens.challenge_frame(lens_goal, query, exclude_lead_refs)
                     if transfer.get('shown', {}).get('correction'):
                         plan['lens_frame']['correction'] = transfer['shown']['id']
                 design_hint, lens_meta = lens.design_packet(
@@ -6290,6 +6407,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             design_hint = ('Use the closest method and the observed gap to build a concrete alternative. '
                            'Keep positive results in scope and compare fairly.')
         parts.insert(1, design_hint)
+        # A settled method can already be challenged. Do not prime a new draft or
+        # charge a model call for material the previous worker missed.
+        if (review_prior and plan.get('lens_frame')
+                and _ev.obj(_ev.obj(last).get('lens_lookup')).get('status') != 'shown'):
+            prior_method = _settled_method(_ev.obj(last), prediction)
+            if prior_method:
+                try:
+                    note, meta = lens.challenge_packet(
+                        Path.cwd(), prior_method, plan['lens_frame'], packet=pivot_prefetched_lit or {})
+                    plan['prior_method_lookup'] = 'shown' if note else 'empty'
+                    if note:
+                        # This is a challenge to the old comparison; the earlier proposal
+                        # and next_task are never prefixed to a clean reflection.
+                        parts.insert(2, 'Comparison for the previously recorded method only. ' + note)
+                        shown_lens_refs_turn.extend(meta['lens_refs'])
+                        shown_peer_refs_turn.extend(meta['peer_refs'])
+                        plan['lens_frame']['exclude'] = list(dict.fromkeys(
+                            shown_lens_refs_turn + shown_peer_refs_turn + exclude_lead_refs))[:48]
+                except (OSError, ImportError, SyntaxError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+                    plan['prior_method_lookup'] = 'error'
+                    plan['prior_method_error'] = type(exc).__name__
     if smod is not None and hasattr(smod, 'build_branch_lineage') and has_strategy_data and (
         lens_stage in ('discovery', 'reconsider', 'result') or deanchored_mode
     ):
@@ -7058,71 +7196,30 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if focused:
         parts.append('Focused implementation. Read any needed skill directly from its SKILL.md. '
                      'For a new literature task, hand back that specific question for normal research tools.')
-    # Optional independent colleague: explicit LEMVO_COLLEAGUE=off always disables.
-    # When enabled (auto/claude/codex), proactively consult once per evidence package on real
-    # scientific divergences/superseded advice/escalation gaps — never on a fixed turn cadence.
-    colleague_mode = str(os.environ.get('LEMVO_COLLEAGUE') or 'off').strip().lower()
-    colleague_enabled = colleague_mode in ('auto', 'claude', 'codex')
-    if (managed and colleague_enabled and open_handoff and not continuing_impl and not is_paper_or_writing
-            and text(Path('.lemvo-delegation')).strip().lower() != 'inline'
-            and os.environ.get('LEMVO_QUOTA_PROBE') != '1' and not bootstrap_scout_suggested
-            and not (plan['supervisor_invoked'] or plan['pi_arbiter_invoked'] or plan['ideation_tournament_invoked'])
-            and (brief.get('series') or brief.get('notable_contrasts') or comp_lines) and mode_str == 'unattended'):
-        peer_titles = [
-            str(h.get('title') or '')[:155]
-            for h in ((pivot_prefetched_lit or {}).get('peer_hits') or [])[:4]
-            if isinstance(h, dict) and h.get('title') and not plan.get('lens_frame')
-        ]
+    # One Supervisor. Operational intervention has already had first refusal,
+    # including attempts that timed out or returned an unusable verdict.
+    occupied = (single_decision_locked or any(plan.get(k) for k in (
+        'supervisor_invoked', 'pi_arbiter_invoked', 'ideation_tournament_invoked'))
+        or any((td/name).exists() for name in (
+            'supervisor-packet.json', 'pi-arbiter-packet.json', 'ideation-clean-packet.json')))
+    if (managed and can_design and auto_research and mode_str == 'unattended'
+            and not (occupied or bootstrap_scout_suggested or explicit_discovery or stale_by_version)
+            and str((strategy or {}).get('supervisor_mode', '')).lower() != 'off'
+            and os.environ.get('LEMVO_SUPERVISOR_MODE','').lower() != 'off'
+            and os.environ.get('LEMVO_QUOTA_PROBE') != '1' and not Path('.lemvo-paused').exists()
+            and (not prior_branch or prior_branch == branch)
+            and not _ev.obj(last).get('invalid_observation')
+            and _current_handoff(last, delivery['invalid_ids']) is last
+            and (not last or last.get('lens_direction_id') == active_dir_id_now)):
         try:
-            peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
-            packet_path = peer.offer(td, task, brief, comp_lines, extra={
-                'contribution_state': compact_contrib,
-                'known_peers': peer_titles,
-            })
-        except (OSError, ImportError, ValueError, TypeError, AttributeError):
-            peer = None
-            packet_path = None
-        if packet_path:
-            plan['colleague_packet'] = str(packet_path)
-            proactive_adv = None
-            if peer is not None and hasattr(peer, 'proactive_consult'):
-                try:
-                    proactive_adv = peer.proactive_consult(
-                        td, task, brief, comp_lines,
-                        contribution_state=compact_contrib,
-                        strategy=strategy,
-                        known_peers=peer_titles, packet_path=packet_path,
-                        engine=engine,
-                        phase=phase,
-                        kind=kind,
-                    )
-                except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
-                    proactive_adv = None
-            col_pkt_key = str((load(packet_path, {}) or {}).get('key') or '')
-            col_already_tried = bool(col_pkt_key and (Path('.lemvo-colleague') / (col_pkt_key + '.json')).is_file())
-            if isinstance(proactive_adv, dict) and proactive_adv.get('advice'):
-                plan['colleague_proactive'] = True
-                plan['colleague_trigger'] = proactive_adv.get('trigger')
-                plan['colleague_cached'] = bool(proactive_adv.get('cached'))
-                if proactive_adv.get('usage') and not proactive_adv.get('cached'):
-                    plan['colleague_usage'] = proactive_adv['usage']
-                plan['colleague_key'] = col_pkt_key
-                if plan.get('lens_frame'):
-                    if not (proactive_adv.get('cached') and col_pkt_key
-                            and col_pkt_key == _ev.obj(last).get('presented_colleague_key')):
-                        plan['lens_frame']['colleague'] = str(proactive_adv['advice'])[:900]
-                elif not (proactive_adv.get('cached') and col_pkt_key
-                        and col_pkt_key == _ev.obj(last).get('presented_colleague_key')):
-                    parts.append(
-                        'INDEPENDENT COLLEAGUE PERSPECTIVE (trigger=%s; advisory only — no permission, veto, or extra round; decide and act in this turn):\n%s'
-                        % (proactive_adv.get('trigger') or 'evidence', str(proactive_adv['advice'])[:2800])
-                    )
-            elif not col_already_tried:
-                parts.append('Only if competing mechanisms would change your next decision and existing work will '
-                             'not resolve it, ask one independent colleague with a neutral question, without your '
-                             'preferred explanation: python3 %s/research-colleague.py --question "..." . '
-                             'Use contrasting predictions to design one shared comparison. Advice cannot grant '
-                             'permission, issue jobs or overrule evidence. Proceed independently if unavailable.' % tools_dir)
+            _supervise_research(td, engine, run_pi_arbiter, phase, kind, task, plan, parts,
+                                brief, comp_lines, delivery, _ev.obj(last), pending_receipts,
+                                (commitment or {}).get('observation_history') or previous.get('observation_history') or {},
+                                active_dir_id_now or branch, prediction, compact_contrib, strategy,
+                                pivot_prefetched_lit, tools_dir)
+        except (OSError, ImportError, SyntaxError, ValueError, AttributeError, TypeError, KeyError,
+                IndexError, RuntimeError, subprocess.SubprocessError) as exc:
+            plan['observation_error'] = type(exc).__name__
     current = _source_without_receipt_copy(td, source, pending_receipts)
     parts.insert(1 if task['current_input_kind'] == 'user' else len(parts),
                  'PRESERVED CURRENT INPUT AND RUNTIME INSTRUCTIONS (verbatim; do not discard or replace with the packet):\n' + current)
@@ -8351,7 +8448,24 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         presented = (plan.get('research_view') or {}).get('evidence_id')
         if presented:
             result['presented_evidence_id'] = presented
-        if plan.get('colleague_key') and (not plan.get('lens_frame') or lens_displays):
+        if delivered and plan.get('branch'):
+            result['settled_method_branch'] = plan['branch']
+        if delivered and plan.get('colleague_proactive') and not plan.get('colleague_cached'):
+            result['colleague_read_at'] = int(time.time())
+        if delivered and _ev.obj(plan.get('design_observation')).get('key'):
+            result['design_observation'] = {k: plan['design_observation'].get(k) for k in ('key', 'time', 'alert')}
+        if delivered and plan.get('lens_frame'):
+            try:
+                lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
+                lookup = lens.lookup_status(td, plan)
+                if lens_displays:
+                    lookup = dict(status='shown', reason='display')
+                if lookup:
+                    result['lens_lookup'] = lookup
+            except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
+                pass
+        if delivered and plan.get('colleague_key') and (
+                not plan.get('lens_frame') or lens_displays or plan.get('observer_delivered')):
             result['presented_colleague_key'] = plan['colleague_key']
         try:
             helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)

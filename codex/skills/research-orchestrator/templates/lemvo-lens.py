@@ -4,6 +4,13 @@ from pathlib import Path
 import json
 import re
 import runpy
+import sys
+
+# A CLI host can invoke us through runpy from a project directory. In that
+# case Python does not add the script directory to the import search path.
+_TEMPLATES = str(Path(__file__).resolve().parent)
+if sys.path[:1] != [_TEMPLATES]:
+    sys.path.insert(0, _TEMPLATES)
 
 
 _GENERIC_TERMS = frozenset((
@@ -351,6 +358,54 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
     return (rows if need_lens else []), (picked_peers if need_peers else [])
 
 
+def _survey_lead(root, draft, excluded, common=()):
+    """Recover one attributed lead after the draft, even if no scout card was saved."""
+    folder = Path(root) / 'literature'
+    survey = folder / 'survey.json'
+    if folder.is_symlink() or survey.is_symlink() or not survey.is_file():
+        return None
+    import lemvo_common as lc
+    ps = lc.load_sibling(__file__, 'paper-search.py', _PAPER_CACHE)
+    # Match the proposal, not the boilerplate in a campaign's launch request.
+    terms = ps.passage_terms(draft) - ps.passage_terms(' '.join(_GENERIC_TERMS.union(common)))
+    if not terms:
+        return None
+    # survey_selection validates the schema, size and IDs. No search backend is called.
+    try:
+        candidates = ps.survey_selection(survey, limit=20, query=draft)
+    except ValueError as exc:
+        if str(exc) == 'no eligible papers':
+            return None
+        raise
+    def rank(row):
+        title = ps.passage_overlap(row['title'], terms)
+        abstract = ps.passage_overlap(row['abstract'], terms)
+        return len(title | abstract), len(title)
+    row = max(candidates, key=rank)
+    pid = ps.normalize_paper_id(row['paper_id'])
+    ref = 'arXiv:' + pid
+    if not rank(row)[0] or ref in excluded or row['title'] in excluded:
+        return None
+    item = dict(ref=ref, title=_short(row['title'], 145))
+    # Use only the structured paper reader's note for this same ID. Never
+    # traverse arbitrary project notes or infer a mechanism from a title.
+    closest = folder / 'closest'
+    if '/' not in pid and not closest.is_symlink():
+        path = closest / (pid + '-overview.md')
+        if not path.is_symlink() and path.is_file():
+            with path.open('rb') as f:
+                text = f.read(40960).decode('utf-8-sig', 'replace')
+            if text.startswith('<!-- paper_id=%s source=alphaxiv-overview-md ' % pid):
+                body = text.replace('\r\n', '\n').partition('\n\n')[2].partition('> ' + ps.CONSTRUCTIVE_FOOTER)[0]
+                quote = ps.select_passage(body, draft, row['title'])['passage']
+                if quote and ps.passage_overlap(quote, terms):
+                    return dict(item, overview=quote)
+    quote = ps.select_passage(row['abstract'], draft, row['title'])['passage']
+    if quote and ps.passage_overlap(quote, terms):
+        return dict(item, abstract=quote)
+    return dict(item, source='title only') if rank(row)[1] else None
+
+
 def _index_terms(text):
     # Paper titles and method notes use different inflections of the same operation.
     words = _terms(text) - _GENERIC_TERMS - set(
@@ -386,7 +441,8 @@ def _method_lead(root, terms, excluded, gap=None, candidate=''):
             elif score == best and match[0] and note['ref'] != match[0]['ref']:
                 match = (None, '')
     except (ImportError, KeyError, OSError, ValueError, TypeError, SyntaxError):
-        pass
+        if candidate:
+            raise  # A broken challenge lookup is distinguishable from a clean miss.
     # Exhausting the best match is not a reason to rotate through weaker papers.
     return (None, '') if match[0] and match[0]['ref'] in (excluded or ()) else match
 
@@ -653,12 +709,9 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
                  if engine else ('', {}))
     if info.get('shown', {}).get('correction') and frame.get('correction') == info['shown']['id']:
         tip, info = '', {}  # Already present in this turn's verified prompt.
-    try:
-        cards, peers = _local_sources(root, ' '.join(terms), packet or {},
-                                      need_lens=not (method and tip), need_peers=not method,
-                                      exclude_refs=excluded)
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
-        cards, peers = [], []
+    cards, peers = _local_sources(root, ' '.join(terms), packet or {},
+                                  need_lens=not (method and tip), need_peers=not method,
+                                  exclude_refs=excluded)
     if cards:
         label = 'Paper excerpt ' if 'excerpt' in cards[0] else 'Mechanism lead '
         lines.append(label + json.dumps(cards[0], ensure_ascii=False))
@@ -667,6 +720,11 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
     if peers:
         lines.append('Peer lead only ' + json.dumps(peers[0], ensure_ascii=False))
         peer_refs.append(peers[0]['title'] if isinstance(peers[0], dict) else peers[0])
+    if not (method or cards or tip) and not any(isinstance(p, dict) and p.get('abstract') for p in peers):
+        lead = _survey_lead(root, draft, excluded.union(peer_refs), xp._COMMON)
+        if lead:
+            lines.append('Survey lead only (verify the full method) ' + json.dumps(lead, ensure_ascii=False))
+            lens_refs.append(lead['ref'])
     if tip:
         lines.append(tip)
     if frame.get('colleague') and not seen:
@@ -714,9 +772,54 @@ def deliveries(td, plan):
     return out
 
 
+_LOOKUP_ERRORS = (OSError, TypeError, ValueError, AttributeError, KeyError,
+                  ImportError, RuntimeError, SyntaxError)
+
+
+def lookup_status(td, plan):
+    """Latest attempt only. A lookup status never acknowledges delivery."""
+    td = Path(td)
+    path = td / 'lens-lookup.json'
+    try:
+        if (td.is_symlink() or td.parent.is_symlink() or path.is_symlink()
+                or not path.is_file() or path.stat().st_size > 1024
+                or plan.get('turn_id') != td.name or not plan.get('lens_frame')):
+            return {}
+        row = json.loads(path.read_text(encoding='utf8'))
+        if row.get('basis') == _basis(td, plan) and row.get('status') in ('shown', 'empty', 'error'):
+            reason = row.get('reason', '')
+            return dict(status=row['status'], reason=reason if re.fullmatch(r'\w{1,64}', reason) else '')
+    except _LOOKUP_ERRORS:
+        pass
+    return {}
+
+
+def _record_lookup(td, plan, status, reason=''):
+    """Keep the failure observable even when the sibling loader itself is missing."""
+    import os
+    import tempfile
+    tmp = None
+    try:
+        if (td/'work-settlement.json').exists():
+            return
+        with tempfile.NamedTemporaryFile('w', dir=str(td), delete=False, encoding='utf8') as f:
+            tmp = f.name
+            json.dump(dict(basis=_basis(td, plan), status=status, reason=reason), f)
+        if not (td/'work-settlement.json').exists():
+            os.replace(tmp, str(td/'lens-lookup.json'))
+            tmp = None
+    except OSError:
+        pass  # Telemetry is optional; the CLI returns the actual lookup outcome.
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def _turn_context(root, turn_dir, engine):
     """Resolve a live, local work unit without accepting an engine override from CLI input."""
-    import lemvo_common as lc
     if not turn_dir:
         return None, {}, engine
     td = Path(turn_dir)
@@ -725,7 +828,9 @@ def _turn_context(root, turn_dir, engine):
     if (td.is_symlink() or td.parent.is_symlink() or td.resolve().parent != root / 'turns'
             or (td/'work-settlement.json').exists() or (td/'context-plan.json').is_symlink()):
         return None
-    plan = lc.load_json(td/'context-plan.json', {}) or {}
+    if not (td/'context-plan.json').is_file():
+        return None
+    plan = json.loads((td/'context-plan.json').read_text(encoding='utf-8-sig'))
     if not isinstance(plan, dict) or plan.get('turn_id') != td.name or not plan.get('lens_frame'):
         return None
     # The persisted work unit, not the shell environment, owns this turn.
@@ -742,32 +847,38 @@ def _cli_turn(requested):
 
 def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
     """Produce an answer before acknowledging it. No files written in standalone mode."""
-    import lemvo_common as lc
-    xp = lc.load_sibling(__file__, 'lens-experience.py')
     root = Path(root).resolve()
     context = _turn_context(root, turn_dir, engine)
     if context is None:
         return ''
     td, plan, engine = context
-    if td is not None:
-        basis = _basis(td, plan)
-        prev = deliveries(td, plan)
-        packet = td/'pivot-prefetched-literature.json'
-        lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
-        reply, meta = challenge_packet(root, candidate, plan['lens_frame'], engine,
-                                       plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
-    else:
-        reply, meta = challenge_packet(root, candidate, {}, engine)
-    if reply and emit:
-        emit(reply)
-        if td is not None and not (td/'work-settlement.json').exists():
+    try:
+        import lemvo_common as lc
+        xp = lc.load_sibling(__file__, 'lens-experience.py')
+        if td is not None:
+            basis = _basis(td, plan)
+            prev = deliveries(td, plan)
+            packet = td/'pivot-prefetched-literature.json'
+            lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
+            reply, meta = challenge_packet(root, candidate, plan['lens_frame'], engine,
+                                           plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
+        else:
+            reply, meta = challenge_packet(root, candidate, {}, engine)
+        if reply and emit:
+            emit(reply)
+        if reply and emit and td is not None and not (td/'work-settlement.json').exists():
             row = dict(meta, basis=basis, candidate_hash=xp._digest(candidate), answer_hash=xp._digest(reply))
             lc.atomic_write(td/('lens-display-%s.json' % xp._digest(row)[:16]), row)
+    except _LOOKUP_ERRORS as exc:
+        if emit and td is not None:
+            _record_lookup(td, plan, 'error', type(exc).__name__)
+        raise
+    if emit and td is not None:
+        _record_lookup(td, plan, 'shown' if reply else 'empty')
     return reply
 
 
 def main(argv=None):
-    import sys
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == 'challenge':
         import argparse
@@ -784,12 +895,16 @@ def main(argv=None):
             print(text, flush=True)
             printed.append(True)
         try:
-            deliver_challenge(Path.cwd(), candidate, _cli_turn(args.turn_dir),
-                              show, os.environ.get('LEMVO_ENGINE_TAG'))
-        except (OSError, TypeError, ValueError, AttributeError, KeyError, ImportError, RuntimeError):
-            if not printed:
-                print('Local lookup unavailable. Continue from the draft.')
+            turn = _cli_turn(args.turn_dir)
+        except ValueError:
+            print('Stale turn hint. No local comparison attempted.')
             return 0
+        try:
+            deliver_challenge(Path.cwd(), candidate, turn, show, os.environ.get('LEMVO_ENGINE_TAG'))
+        except _LOOKUP_ERRORS as exc:
+            print('LENS_CHALLENGE_ERROR %s. Local comparison incomplete; continue research.' %
+                  type(exc).__name__, file=sys.stderr)
+            return 1
         if not printed:
             print('No new local comparison. Continue from the draft.')
         return 0
@@ -811,7 +926,10 @@ def main(argv=None):
                 raise ValueError('Not an active work unit.')
             _, _, engine = context
             tip = xp.borrow(Path.cwd(), engine, args.candidate, ref=args.ref)
-        except (ImportError, OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+        except (ImportError, SyntaxError) as exc:
+            print('LENS_BORROW_ERROR %s. Local analogy unavailable.' % type(exc).__name__, file=sys.stderr)
+            return 1
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
             tip = ''
         print(tip or 'No applicable local analogy.')
         return 0

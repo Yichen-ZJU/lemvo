@@ -219,7 +219,7 @@ def implementation_record(td, result):
     """Retain bounded, explicitly referenced local source as seen at settlement.
 
     This is a recovery aid, not proof of which code produced a measurement.
-    No repository scan, checkpoint copying, Git side effects or model input.
+    No repository scan, checkpoint copying, Git side effects or model calls here.
     """
     if (os.environ.get('LEMVO_KEEP_TURN_SOURCE') == '0' or
             result.get('source') != 'explicit-work-result' or
@@ -400,6 +400,28 @@ def evaluation_view(row, legacy=False):
         if n is not None and finite(n) is not None:
             view['eval_size'] = n
     return view
+
+
+def evaluation_sources(row):
+    """Dataset names and provenance are independent. Prefer the observed setting for each."""
+    cfg = obj(field(row, 'effective_config'))
+    for axis in (AXES[0], ('provenance',)):
+        source = cfg if field(cfg, *axis) is not None else row
+        for key in axis:
+            value = field(source, key)
+            if isinstance(value, dict):
+                value = list(value.values())
+            for label in (value if isinstance(value, (list, tuple)) else (value,)):
+                if isinstance(label, str) and label.strip():
+                    yield label.strip().lower()
+
+
+_CONTROLLED_SOURCE = re.compile(
+    r'(?<![a-z0-9])(?:synthetic|toy|simulated|simulation)(?![a-z0-9])|合成|模拟|仿真', re.I)
+
+
+def controlled_source(row):
+    return any(_CONTROLLED_SOURCE.search(label) for label in evaluation_sources(row))
 
 
 def baseline(row):
@@ -1770,7 +1792,7 @@ def comparison_view(records, index=None, invalid_ids=None, focus_ids=None,
         base_buckets.setdefault(base_key, []).append((r, vw, m_name, val))
 
     active_dir_str = str(active_direction or '').strip()
-    primary_scope_tuple = tuple(str(x).lower() for x in primary_scope) if primary_scope else None
+    primary_scope_tuple = tuple(str(x or '').strip().lower() for x in (primary_scope or ()))
 
     groups_out = []
     # Step 2: Inside each base bucket, choose repeated random axis and stratify the other random axis.
@@ -2203,10 +2225,15 @@ def comparison_view(records, index=None, invalid_ids=None, focus_ids=None,
             has_focus = bool(focus_set and (group_run_ids & focus_set))
             is_active_dir = bool(active_dir_str and active_dir_str in group_dirs)
             scope_list = [contract or dataset or 'default', split, metric_name]
-            is_primary = bool(primary_scope_tuple and (
-                tuple(str(x).lower() for x in scope_list) == primary_scope_tuple[:3]
-                or (len(primary_scope_tuple) >= 3 and primary_scope_tuple[2] == metric_name.lower() and primary_scope_tuple[1] == split.lower())
-            ))
+            # Strategy scopes carry the full evaluation signature. Direct callers
+            # can supply the short display name. A shared metric alone is ambiguous.
+            is_primary = bool(
+                len(primary_scope_tuple) >= 3
+                and primary_scope_tuple[1:3] == (split.lower(), metric_name.lower())
+                and primary_scope_tuple[0] in (scope_list[0].lower(), scope_contract(rep_row).lower())
+                and (len(primary_scope_tuple) < 4 or not primary_scope_tuple[3]
+                     or not direction or direction == primary_scope_tuple[3])
+            )
             is_multi_seed = bool(
                 any(a['n_obs'] >= 2 for a in arms_out)
                 or any(pc.get('n_pairs', 0) >= 2 for pc in paired_comparisons)
@@ -2664,8 +2691,8 @@ def target_observations(goal, primary, rows, metrics=(), extractor=None):
         real = re.search(r'\breal(?: world)?\b|真实', goal_words)
         if held and split in ('train', 'training'):
             return False
-        if real and not re.search(r'synthetic|controlled|合成|受控', goal_words):
-            if re.search(r'synthetic|toy|合成', str(field(view, 'dataset', 'benchmark', 'provenance') or ''), re.I):
+        if real and not (_CONTROLLED_SOURCE.search(goal_words) or re.search(r'controlled|受控', goal_words)):
+            if controlled_source(row):
                 return False
         if goal_datasets:
             row_ds_raw = str(field(view, 'dataset', 'benchmark', 'dataset_id', 'eval_dataset') or '').strip()
