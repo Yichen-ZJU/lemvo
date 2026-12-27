@@ -2,7 +2,7 @@
 
 **English** · [简体中文](USAGE.zh-CN.md) · [Repository Home](../README.md) · [中文主页](../README.zh-CN.md)
 
-This guide covers **Lemvo 4.0** for Claude Code and Codex CLI. It explains how to start a study, use Lemvo Lens and Lemvo Peers, interpret results and run experiments across turns. Each CLI has 114 skills.
+This guide covers **Lemvo 4.1** for Claude Code and Codex CLI. It explains how to start a study, use Lemvo Lens and Lemvo Peers, interpret results and run experiments across turns. Each CLI has 115 skills.
 
 ---
 
@@ -15,7 +15,7 @@ This guide covers **Lemvo 4.0** for Claude Code and Codex CLI. It explains how t
 5. [Lemvo Lens, Lemvo Peers and full-text retrieval](#research-tools)
 6. [Single-Server Web Console (`lemvo-console`)](#6-single-server-web-console-lemvo-console)
 7. [Windows Workstation + SSH Server Dispatch (`lemvo.ps1`)](#7-windows-workstation--ssh-server-dispatch-lemvops1)
-8. [Core Skills Reference (114 Shared Skills)](#8-core-skills-reference-114-shared-skills)
+8. [Core Skills Reference (115 Shared Skills)](#8-core-skills-reference-115-shared-skills)
 9. [Project Workspace Layout](#9-project-workspace-layout)
 
 ---
@@ -30,7 +30,7 @@ Run inside **Linux / WSL2 Bash** after installing and signing in to Claude Code 
 git clone https://github.com/Yichen-ZJU/lemvo.git
 cd lemvo/claude
 
-bash install.sh             # Install 114 skills, 4 subagents, and ~/.claude/CLAUDE.md
+bash install.sh             # Install 115 skills, 4 subagents, and ~/.claude/CLAUDE.md
 # Optional alternative: bash install.sh --with-mcp
 bash install.sh --help
 ```
@@ -76,7 +76,14 @@ Start `claude` or `codex` in your project directory. Describe the goal and any e
 | Paper-to-method ideation | `"Develop concrete, implementable method ideas based on this paper."` | [paper-to-method](../claude/skills/shared-references/paper-to-method.md) → `literature-review` / `grounded-ideation` |
 | Replicate & improve codebase | `"Reproduce the baseline here first, then propose improvements. Confirm each plan with me."` | `replication` → `autoresearch` (`guided` mode) |
 | Resume existing campaign | `"Continue this project, analyze the latest logs, and run the next experiment."` | `research-orchestrator` + `research-strategy.py` |
-| Paper drafting & review | `"Turn results under experiments/ into a NeurIPS draft and audit every claim."` | `paper-narrative` → `paper-production` → `ai-use-disclosure` |
+| Paper drafting & review | `"Turn results under experiments/ into a NeurIPS draft and audit every claim."` | `paper-production` → `paper-story` → `ai-use-disclosure` |
+
+### From results to a paper
+
+Try “Find the most consequential result, compare it with the strongest competing explanation, and write a sentence I could put in the abstract.” You can also ask for just an introduction or a submission review. A full draft reuses one argument plan. Run `python scripts/find_cases.py --venue CVPR --oral 缓存` in the `paper-story` directory to search 56 local writing examples. Examples guide exposition and supply no evidence for your claims.
+
+State the observed benefit separately from its proposed cause. Decline optional runs that cannot change the argument. Keep material counterexamples and fair comparisons where readers weigh the claim. Drafting alone never authorizes training, uploading a manuscript or submitting it.
+
 
 ### Dual Modes (`.lemvo-mode`)
 
@@ -144,7 +151,7 @@ The last command compares an example configuration with existing records. For re
 
 ### Reading the recommendations
 
-Lemvo 4.0 defaults to `advisory` for `macro_review_mode` and `idea_checkpoint_mode`. The PI arbiter and ideation tournament are off by default. Earlier projects can retain explicit settings in `.lemvo-strategy-policy.json`.
+Lemvo 4.1 defaults to `advisory` for `macro_review_mode` and `idea_checkpoint_mode`. The PI arbiter and ideation tournament are off by default. Earlier projects can retain explicit settings in `.lemvo-strategy-policy.json`.
 
 Tier labels (`T0`–`T3`), repeated diagnostics, proxy scale and plateaus help identify where work may be stuck. They do not impose a universal sequence of experiment sizes. New results can justify a different mechanism, a stronger comparison, another diagnostic, or a draft. Explicit replication and confirmation protocols still apply. See [research decisions](../codex/skills/research-orchestrator/references/macro-strategy.md) and [task handoffs](../codex/skills/research-orchestrator/references/work-units.md).
 
@@ -263,9 +270,9 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 
 ---
 
-## 8. Core Skills Reference (114 Shared Skills)
+## 8. Core Skills Reference (115 Shared Skills)
 
-Both `claude/skills/` and `codex/skills/` ship the exact same **114 skills** across 10 topic groups (`14 + 9 + 16 + 7 + 13 + 6 + 10 + 4 + 15 + 20 = 114`):
+Both `claude/skills/` and `codex/skills/` ship the exact same **115 skills** across 10 topic groups (`14 + 9 + 17 + 7 + 13 + 6 + 10 + 4 + 15 + 20 = 115`):
 
 ### Research Strategy, Literature & Ideation (14)
 - `research-orchestrator` coordinates the inner experiment loop and revisits the research question in the outer loop.
@@ -281,8 +288,8 @@ Both `claude/skills/` and `codex/skills/` ship the exact same **114 skills** acr
 - `replication` / `ml-training-recipe`: Bounded-budget baseline reproduction and paper/dataset-grounded training recipe search.
 - `experiment-queue` / `experiment-watchdog` / `monitor-experiment` / `run-experiment` / `jobs`: Detached GPU job queues, `/proc` health watches, and terminal receipt management.
 
-### Paper Narrative, Writing & Figures (16)
-- `paper-narrative` / `paper-production`: Shared narrative planning (`outputs/.plans/`) and the 7-stage manuscript assembly pipeline.
+### Paper Narrative, Writing & Figures (17)
+- `paper-production` coordinates the manuscript. Methods papers default to `paper-story`. Other genres can use `paper-narrative`.
 - `intro-drafter` / `paper-writing` / `ml-paper-writing` / `research-paper-writing` / `systems-paper-writing`: Structured intro logic chains, NeurIPS/ICML LaTeX templates, paragraph-level topic discipline, and reverse outlining.
 - `tech-paper-template` / `benchmark-paper-template`: Skeletons for technical and benchmark papers.
 - `style-calibration` / `anti-defensive-writing` / `anti-defensive-writing-en`: Author voice matching and removing brittle/defensive phrasing.

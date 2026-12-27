@@ -2,7 +2,7 @@
 
 [English](USAGE.md) · **简体中文** · [英文主页](../README.md) · [中文主页](../README.zh-CN.md)
 
-本指南适用于 **Lemvo 4.0** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
+本指南适用于 **Lemvo 4.1** 的 Claude Code 和 Codex CLI 公开版。初次使用，先[选一端安装](#1-安装与环境配置)，再[把第一个问题交给 Lemvo](#first-project)。已有项目可以直接从[读结果、改方法](#result-to-method)或[处理评审意见](#paper-feedback)开始。
 
 安装技能后，可以直接在终端助手里对话。需要在离开电脑后继续推进，再按[常驻控制器](#controller)一节启动后台工作。
 
@@ -17,7 +17,7 @@
 5. [Lemvo Lens、Lemvo Peers 与全文检索](#research-tools)
 6. [单机研究监控台（`lemvo-console`）](#6-单机研究监控台lemvo-console)
 7. [Windows 决策端 + SSH 服务器调度（`lemvo.ps1`）](#windows-ssh)
-8. [核心 Skill 分类手册（114 个共享技能）](#8-核心-skill-分类手册114-个共享技能)
+8. [核心 Skill 分类手册（115 个共享技能）](#8-核心-skill-分类手册115-个共享技能)
 9. [标准科研项目目录结构](#9-标准科研项目目录结构)
 10. [论文表格、投稿准备与评审反馈](#paper-feedback)
 
@@ -33,7 +33,7 @@
 git clone https://github.com/Yichen-ZJU/lemvo.git
 cd lemvo/claude
 
-bash install.sh             # 安装 114 个技能、4 个子代理及 ~/.claude/CLAUDE.md
+bash install.sh             # 安装 115 个技能、4 个子代理及 ~/.claude/CLAUDE.md
 # 若还需配置文献检索 MCP，可改用 bash install.sh --with-mcp
 bash install.sh --help
 ```
@@ -105,7 +105,14 @@ codex   # 使用 Claude Code 时，把这一行换成 claude
 | 从论文生发新方法 | `“基于这篇论文发散具体可实施的 idea，并设计对比实验”` | [从论文到方法](../claude/skills/shared-references/paper-to-method.md) → `literature-review` / `grounded-ideation` |
 | 代码复现与方法迭代 | `“先复现当前目录论文的基线，再改进方法；每次实验方案先给我确认”` | `replication` → `autoresearch`（半自动 `guided`） |
 | 续接已有课题 | `“继续上次的项目，分析 latest logs 并自主推进下一轮实验”` | `research-orchestrator` + `research-strategy.py` |
-| 撰写论文与审稿合规 | `“把 experiments/ 里的实验整理写成 NeurIPS 初稿并做引用核验”` | `paper-narrative` → `paper-production` → `ai-use-disclosure` |
+| 撰写论文与审稿合规 | `“把 experiments/ 里的实验整理写成 NeurIPS 初稿并做引用核验”` | `paper-production` → `paper-story` → `ai-use-disclosure` |
+
+### 从实验结果到论文
+
+可以说“从结果里找出最值得写的发现，比较最强的竞争解释，给我一句能写进摘要的主张。”只想改引言或做投稿前检查，也可以直接说。整稿沿用一份叙事计划，方法论文可按需检索 56 篇本地写作案例。在 `paper-story` 目录运行 `python scripts/find_cases.py --venue CVPR --oral 缓存` 即可试用。案例只用于学习表达。
+
+实测收益和原因分开写。如果额外实验无论结果如何都不会改变结论，作者可以直接说明理由并跳过。足以推翻结论的反例和公平对照应留在读者作判断的位置。写稿本身不授权运行训练、上传文稿或投稿。
+
 
 ### 双模式（`.lemvo-mode`）
 
@@ -325,9 +332,9 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 
 ---
 
-## 8. 核心 Skill 分类手册（114 个共享技能）
+## 8. 核心 Skill 分类手册（115 个共享技能）
 
-`claude/skills/` 与 `codex/skills/` 提供完全一致的 **114 个技能名单**（`14 + 9 + 16 + 7 + 13 + 6 + 10 + 4 + 15 + 20 = 114`），涵盖从调研到投稿的全部环节：
+`claude/skills/` 与 `codex/skills/` 提供完全一致的 **115 个技能名单**（`14 + 9 + 17 + 7 + 13 + 6 + 10 + 4 + 15 + 20 = 115`），涵盖从调研到投稿的全部环节：
 
 ### 一、研究策略、文献调研与选题发散（14 个）
 - `research-orchestrator` 协调内循环实验，并根据结果在外循环中重新审视问题与方法。
@@ -343,8 +350,8 @@ $Lemvo = "$HOME/.lemvo-desktop/lemvo.ps1"
 - `replication` / `ml-training-recipe`：限时基线复现与由论文/数据集支撑的可复现训练配方检索。
 - `experiment-queue` / `experiment-watchdog` / `monitor-experiment` / `run-experiment` / `jobs`：长时 GPU 任务排队、`/proc` 存活巡检与防重复启动保护。
 
-### 三、论文叙事、正文写作与科研图表（16 个）
-- `paper-narrative` / `paper-production`：构建共享叙事计划（`outputs/.plans/`）并通过 7 阶段总装流水线产出论文。
+### 三、论文叙事、正文写作与科研图表（17 个）
+- `paper-production` 统筹整稿，方法论文默认由 `paper-story` 组织主线。其他稿型可用 `paper-narrative`。
 - `intro-drafter` / `paper-writing` / `ml-paper-writing` / `research-paper-writing` / `systems-paper-writing`：六段式 Intro、NeurIPS/ICML LaTeX 模板、一段一信息原则与反向大纲校验。
 - `tech-paper-template` / `benchmark-paper-template`：方法类与基准类论文结构骨架。
 - `style-calibration` / `anti-defensive-writing` / `anti-defensive-writing-en`：对齐作者文风并消除“防御性/套话式”AI 腔。
@@ -426,7 +433,9 @@ python3 "$P" --root . build-tables --format both
 python3 "$P" --root . ingest-review paper/review.md --manuscript paper/main.tex --no-save
 ```
 
-> 把这些意见分成可以改写澄清的、需要补实验的、需要改方法的。找出最可能改变论文核心结论的一条，设计公平对照，注明能复用哪些已有结果。
+> 哪条意见会改变论文的核心判断？先用现有数据回答。能改写澄清的给出原句和改稿，确实缺证据的指出哪组对照能分清原因。和中心问题无关的扩展，请说明可以婉拒的理由。
+
+如果导入返回 `needs_interpretation`，请直接读原报告。程序未能识别结构化条目时，不能据此宣布通过。需要交给控制器时，按[意见交接示例](../codex/skills/paper-production/references/submission.md#意见交接)整理并导入。
 
 已读、已回复、已有实测支持是不同的状态。答应补实验后，仍要等对应结果回来再修改论断。意见升级或支持它的证据被撤回时，重新检查该问题。外部稿件评阅需另行配置和明确授权，本地导入已有意见无需上传稿件。
 

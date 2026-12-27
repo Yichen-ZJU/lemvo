@@ -841,6 +841,14 @@ def compile_latex(tex_path, root='.', page_limit=None):
     }
 
 
+_REVIEW_BUCKETS = ('factual_reply', 'method_change', 'experiment_gap', 'writing_fix')
+
+
+def _review_bucket(label, finding):
+    explicit = str(label or '').strip().strip(chr(96)).lower()
+    return explicit if explicit in _REVIEW_BUCKETS else _classify_critique_bucket(finding)
+
+
 def _classify_critique_bucket(text):
     low = str(text or '').lower()
     if re.search(r'\b(?:already\s+(?:in|reported|measured|shown)|misread|factual\s+error|typo\s+in\s+review|reviewer\s+missed)\b', low):
@@ -880,7 +888,8 @@ def _review_table(raw):
         issue, level, fix = cell('finding'), cell('severity').upper(), cell('suggested fix')
         if issue and level in ('FATAL','CRITICAL','MAJOR','MINOR'):
             yield dict(id=cell('#') or 'review', severity=level, summary=issue,
-                       needed_evidence=fix, bucket=_classify_critique_bucket(issue + ' ' + fix))
+                       claim=cell('claim'), closest_peer=cell('closest peer'),
+                       needed_evidence=fix, bucket=_review_bucket(cell('bucket'), issue + ' ' + fix))
 
 
 def _measurements(root):
@@ -1178,7 +1187,7 @@ def ingest_review(review_path, root='.', manuscript_path=None, evidence_id='', s
                     'claim': str(it.get('claim') or '').strip(),
                     'closest_peer': str(it.get('closest_peer') or '').strip(),
                     'needed_evidence': str(it.get('needed_evidence') or '').strip(),
-                    'bucket': str(it.get('bucket') or _classify_critique_bucket(txt)),
+                    'bucket': _review_bucket(it.get('bucket'), txt),
                 })
     else:
         critiques.extend(_review_table(raw_txt))
@@ -1225,15 +1234,20 @@ def ingest_review(review_path, root='.', manuscript_path=None, evidence_id='', s
         if fp not in distinct or _priority(c) < _priority(distinct[fp]):
             distinct[fp] = dict(c, fingerprint=fp)
 
+    # No parsed rows may mean prose or an unsupported report shape, never a clean bill of health.
+    parse_status = 'parsed' if distinct else 'needs_interpretation'
+    if parsed == {'critiques': []}:
+        parse_status = 'explicitly_empty'
+
     def merge(hist):
         pending = hist.get('open_critiques') or []
         resolved = hist.get('resolved_critiques') or []
         known = {c['fingerprint']: c for c in pending + resolved}
-        routed = {'factual_reply': [], 'method_change': [], 'experiment_gap': [], 'writing_fix': []}
+        routed = {k: [] for k in _REVIEW_BUCKETS}
         new_count = 0
         for fp, item in distinct.items():
             row = known.get(fp)
-            bucket = item['bucket'] if item['bucket'] in routed else 'method_change'
+            bucket = item['bucket']
             routed[bucket].append(dict(item, is_repeat=row is not None))
             if row is None:
                 row = dict(item, sources=[], revision=1)
@@ -1262,11 +1276,14 @@ def ingest_review(review_path, root='.', manuscript_path=None, evidence_id='', s
         last = hist.get('last_review') or {}
         inputs_changed = bool((ms_sha and last.get('manuscript_sha256') and last['manuscript_sha256'] != ms_sha)
                               or (evidence_id and last.get('evidence_id') and last['evidence_id'] != evidence_id))
-        summary = dict(provenance, source_kind=source_kind, peer_pool_size=len(peer_pool),
+        summary = dict(provenance, source_kind=source_kind, parse_status=parse_status, peer_pool_size=len(peer_pool),
                        total_critiques=len(distinct), new_actionable_critiques=new_count,
                        no_new_actionable_critiques=not new_count, should_re_review=bool(new_count and inputs_changed),
                        routed=routed, ingested_utc=_now_utc(), pending_count=len(pending),
                        note='Review findings are advisory. A response is an author record, not an acceptance prediction.')
+        if parse_status == 'needs_interpretation':
+            summary['note'] = 'No structured findings recognized. Read the source report before drawing conclusions.'
+            summary['no_new_actionable_critiques'] = None
         if save_history and distinct:
             hist.update(open_critiques=pending, resolved_critiques=resolved,
                         seen_fingerprints=sorted(set(hist.get('seen_fingerprints') or ()) | set(known) | set(distinct)),

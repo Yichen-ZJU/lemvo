@@ -1,129 +1,21 @@
-# Logic and structure rules
+# 论证核查
 
-## Table of contents
+审稿的对象是读者据稿件能得出的判断。把默认模板当作找问题的工具，严重性只由后果决定。
 
-1. Logic First rule
-2. Self-contained rule
-3. Leading Text rule
-4. Running Example rule
-5. Paragraph discipline
-6. Section-level consistency
-7. Failure patterns
+## 闭合主张与证据
 
-## 1. Logic First rule
+1. 用一句话还原中心主张，保留比较对象、变化、条件和数量级。再用实际方法、结果、证明或评测协议独立写一句能成立的版本。两句的差距决定优先级。
+2. 查最相关的已有做法。问读者是否会把已有能力误认成新贡献，或看不出作者真正多做的一步。若同时改了信号、模型容量和计算量，说明现有对照能区分到哪。
+3. 找最难解释的一行。检查强基线、子群反转、无效结果、成本转移和更简单的实现。若两种解释能产生相同观察，保留共同支持的判断。想要更强解释时再指出能区分它们的比较。
+4. 反向检查是否过度退让。若正文已有可靠结果而摘要只称“可能有效”，给出直接且有边界的表述。若一条反例明确划分适用情形，建议将它与正结果相邻展示。
+5. 对照引言、图文和结尾。先核实改动时点、测量单位、测试样本与主张强度，再判断顺序是否造成误读。技术段落有多种写法，第一句可以是例子、问题或定义。只在跳步或术语漂移造成困难时提出修复。
 
-Every sentence has a purpose. Every two consecutive sentences have
-a connection. Every claim carries evidence. Every critique cites
-a ground.
+## 同一问题的不同后果
 
-When reviewing a paragraph, ask for each sentence: what is this
-sentence trying to do? If the answer is vague, the sentence is a
-candidate for cutting or rewriting. When reviewing two consecutive
-sentences, ask: how does sentence 2 advance the point made by
-sentence 1? If the link is not apparent, a transitional phrase or
-a restructure is needed.
+虚构例。摘要写“每个请求的尾延迟都下降”，长请求 p95 由 900 降到 600 ms，短请求 p95 由 210 升到 230 ms。报告一个问题，列出同样承诺出现的位置。分位数不能说明每个请求，分组方向也有反例。若全文结论依赖普遍改善，列 CRITICAL。如果正文已明确范围，仅一处措辞含混，按影响降级。替换句可以直接给出两组变化。
 
-Logic First is the highest-priority writing rule. A paper can
-recover from many writing weaknesses if its logic is airtight;
-strong prose cannot compensate for broken logic.
+相反，一篇只有四段引言、两个方法步骤共同服务一个结果的稿子，只要读者能跟上推理，数量本身没有诊断价值。读者看完三个技术名仍无法说出改变的决策，才应指出具体哪句话缺了操作或解释。
 
-## 2. Self-contained rule
+## 只给了计划或部分稿件
 
-The paper should be readable without referencing external material
-for basic understanding. A reader without access to prior work
-should be able to follow the paper's contribution; external
-citations are for context and credit, not for load-bearing
-content.
-
-Self-containment checks:
-
-- Every abbreviation defined on first use.
-- Every symbol defined on first use.
-- Every cited method explained in one sentence before use.
-- Figure captions readable without the body text.
-
-## 3. Leading Text rule
-
-Every framework section, every subsection, every paragraph should
-begin with a leading sentence that says what the reader is about
-to read. The leading text is the reader's navigation anchor.
-
-Leading text does three things:
-
-- States the goal of the upcoming content.
-- Previews the structure (if the section or paragraph has
-  internal structure).
-- Connects to what came before.
-
-A paper without leading texts reads as a succession of claims
-without context. Reviewers sense this as disorganisation.
-
-## 4. Running Example rule
-
-The running example established in Introduction Paragraph 1 should
-reappear:
-
-- In the Methodology as a walkthrough of how the method handles
-  it.
-- In the Experiments as a case study or example in an analysis
-  figure.
-- In the Conclusion optionally, as a closing reference.
-
-A running example that appears only in the Introduction signals
-that the author did not structure the narrative around a single
-concrete anchor; reviewers struggle to follow the paper's story.
-
-## 5. Paragraph discipline
-
-Each paragraph:
-
-- Opens with a topic sentence that states the paragraph's point.
-- Contains three to eight sentences; significantly more usually
-  indicates the paragraph is trying to cover two topics.
-- Closes with a sentence that either concludes the point or
-  bridges to the next paragraph.
-- Contains only one topic; do not mix unrelated points in one
-  paragraph.
-
-Common paragraph failures:
-
-- No topic sentence; the point only emerges in the middle.
-- Topic sentence buried; the reader must infer the point.
-- Too long; the paragraph covers two topics that should be split.
-- Too short; a two-sentence paragraph rarely earns its own line
-  break, fold into a neighbour.
-
-## 6. Section-level consistency
-
-Beyond the paragraph level, sections are expected to follow the
-framework laid out in the Introduction:
-
-- Methodology sections mention the module names introduced in
-  the Introduction.
-- Experiments evaluate the claims made in the Contributions.
-- Related Work is consistent with the Limitations cited in the
-  Introduction.
-
-Inconsistency between sections is among the most common review
-findings. Check that every module name in the Introduction appears
-verbatim as a subsection title in the Methodology. Check that
-every contribution cited in the Introduction has evidence that can
-bear its weight — an experiment for empirical claims, a proof for
-theoretical ones, measurement-validation for benchmark claims. The
-evidence type follows the contribution type (see the shared narrative
-plan in outputs/.plans/<slug>.md); do not demand experiments for
-theorem-only or benchmark-only contributions.
-
-## 7. Failure patterns
-
-| Pattern | Detection | Severity |
-|---|---|---|
-| Broken flowchart (Introduction) | A required argumentative FUNCTION is missing (problem, gap, goal, challenge, solution, contributions — per the paper type; see the shared plan in outputs/.plans/<slug>.md). Paragraph COUNT itself is never a finding | CRITICAL |
-| Orphan contribution | Contribution has no section | CRITICAL |
-| Running example abandoned after Introduction | Search the Methodology and Experiments for the example; not found | MAJOR |
-| Leading text missing | A section or subsection opens with a dense paragraph | MAJOR |
-| Topic sentence absent | Random paragraph sampled; the point is not in the first sentence | MAJOR |
-| Module name mismatch | Methodology subsection titles differ from Introduction module names | MAJOR |
-| Related Work contradicts Limitations | Methods criticised in Introduction appear without critique in Related Work | MAJOR |
-| Paragraph over 10 lines | Length check | MINOR |
-| Paragraph under 2 sentences | Length check | MINOR |
+区分“所给文本没有交代”和“作者没有做”。前者说明缺的是比较口径、来源、原图、数据还是证明。后者要有材料依据。不因无法访问实验日志就直接判定数字造假。

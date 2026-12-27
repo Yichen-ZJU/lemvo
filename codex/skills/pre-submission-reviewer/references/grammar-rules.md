@@ -1,135 +1,16 @@
-# Grammar rules for non-native English authors
+# 英语与清晰度
 
-## Table of contents
+用原句、问题对理解的影响和一个保义改写支持意见。以下编号沿用旧项目的校对习惯。作者有指定英美拼写或会议格式时优先遵守。
 
-1. Article usage
-2. Subject-verb agreement
-3. Tense consistency
-4. Sentence complexity
-5. Which versus that
-6. Passive voice
-7. Chinglish patterns
-8. Punctuation in quotations
+| 编号 | 关注点 | 判断与示例 |
+|---|---|---|
+| G1 | 冠词与限定词 | 可数名词单数通常需要限定词。写 We propose a method 或 We evaluate our method。固定表达 in descending order 无须加冠词。 |
+| G2 | 主谓一致 | 找真正的中心词。The number of steps decreases 与 The steps decrease 主语不同。 |
+| G3 | 时态和范围 | 方法性质可用现在时，完成的运行常用过去时。同段可以同时写普遍性质和一次观测，留意时间范围是否清楚。 |
+| G4 | 句子边界 | 避免只用逗号连接独立主句。若一句同时承担设置、结果和解释，可在实测结果之后拆开，保持比较对象清楚。 |
+| G5 | 限定与补充 | The runs that failed 仅指失败的那些运行。The runs, which failed, 对整组作补充。限定性 which 在部分文体中也成立，先看修饰范围。 |
+| G6 | 语态和执行者 | 说清是谁选基线、设阈值或打分。执行者不重要且对象更清楚时可以用被动语态。 |
+| G7 | 指代和术语 | this improvement 或 it 若可能指向两个指标，改为具体指标。为保持技术含义，同一个量宁可重复原名。删除失去信息的重复、套话和多重保留语。 |
+| G8 | 拼写和标点 | 核对全文变体一致性、引号内外标点和项目样式。只在改变含义、可读性或违反明确要求时报告。 |
 
-## 1. Article usage
-
-Rule G1: singular countable nouns require an article (a, an, the)
-unless they are generic plurals or proper nouns.
-
-| Bad | Good |
-|---|---|
-| We propose novel method. | We propose a novel method. |
-| in descending order | in a descending order |
-| Our model supports the case changed. | Our model supports the case that changed. |
-
-Quick test: if the noun is countable and singular, and the
-sentence is about a specific instance, the article is required.
-For generic plurals, articles are omitted. For uncountable nouns
-(information, evidence), articles are usually omitted.
-
-## 2. Subject-verb agreement
-
-Rule G2: third-person singular subjects take third-person
-singular verbs.
-
-- it predicts, it proposes, it improves.
-- we propose, we show, we introduce.
-- they demonstrate, they report.
-
-The ICML or VLDB paper (singular) uses the third-person singular
-verb form:
-
-- The method predicts accurately.
-- Not: The method predict accurately.
-
-## 3. Tense consistency
-
-Rule G3: different sections have different default tenses.
-
-- Abstract: present tense for the paper, past tense for
-  experiments.
-- Introduction: present for the paper's claims, past for related
-  work references.
-- Methodology: present tense (the method does X).
-- Experiments: past tense (we ran the experiment, we observed).
-- Related Work: past tense for summarising prior work's
-  contributions.
-- Conclusion: present perfect tense (we have shown, we have
-  proposed).
-
-Mixing tenses within a single sentence or paragraph is a common
-reviewer complaint.
-
-## 4. Sentence complexity
-
-Rule G4: one sentence, one main idea. Two verbs in one sentence
-require a connector. Avoid sentences with two independent clauses
-joined only by a comma (comma splice).
-
-| Bad | Good |
-|---|---|
-| We propose a method has high efficiency. | We propose a method that has high efficiency. |
-| We propose a method has high efficiency. | We propose a high-efficiency method. |
-| We propose a method, it has high efficiency. | We propose a method. It has high efficiency. |
-| We propose a method, it has high efficiency. | We propose a method with high efficiency. |
-
-Long sentences should be split at natural boundaries. Use
-"Specifically," or "In particular," to start the continuation
-sentence rather than stuffing everything into one complex
-sentence.
-
-## 5. Which versus that
-
-Rule G5: use "that" for restrictive clauses (essential to the
-meaning); use "which" for non-restrictive clauses (parenthetical
-and set off by commas).
-
-- Restrictive: "the method that achieves state of the art" (out
-  of a set, the one that achieves).
-- Non-restrictive: "the method, which achieves state of the art,"
-  (an aside).
-
-Non-native authors commonly use "which" in both cases. Correct
-to "that" when the clause is restrictive.
-
-## 6. Passive voice
-
-Rule G6: prefer active voice unless the subject is genuinely not
-important. "The method was evaluated" is acceptable when the
-evaluator's identity does not matter; "We evaluated the method"
-is stronger when it does.
-
-Over-use of passive voice makes prose feel evasive. Audit
-paragraphs for strings of passive constructions and replace the
-most important sentences with active voice.
-
-## 7. Chinglish patterns
-
-Common Chinglish patterns to flag:
-
-- Direct translation of Chinese idioms that do not carry in
-  English.
-- Overuse of "very" (赶很多中文用户会用 "very"; often unnecessary).
-- Use of the same word several times in short succession where
-  a synonym would be clearer.
-- Over-hedged statements ("it may be the case that perhaps the
-  method possibly") when a direct statement is clearer.
-- Translating a Chinese draft with a machine translator. Never do
-  this; the output accumulates un-idiomatic phrasing that
-  reviewers notice immediately. Write in English from the start.
-
-## 8. Punctuation in quotations
-
-Rule G8: in an academic writing context, use logical punctuation
-(punctuation inside quotation marks only if part of the quoted
-material). LLM-generated text often defaults to American typography
-(punctuation always inside); correct this for academic English.
-
-| American (avoid) | Logical (use) |
-|---|---|
-| approach is called "data-centric AI," which emphasises | approach is called "data-centric AI", which emphasises |
-| outputs what it calls "semantic summaries." | outputs what it calls "semantic summaries". |
-
-Also: use backticks and single or double quotation marks per
-LaTeX convention: `` `` `` for open and `'' '` for close, not the
-straight typewriter character.
+改写后再查原有数字、程度、否定、比较方向和因果力度。不要把“was associated with”润色成“caused”。

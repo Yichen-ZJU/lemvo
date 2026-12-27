@@ -5,7 +5,7 @@
 
 <p align="center"><a href="#quickstart">始め方</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja#walkthrough">研究事例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">文献検索</a> &nbsp;·&nbsp; <a href="#run-modes">実行モード</a> &nbsp;·&nbsp; <a href="#commands">スキル</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ja">公式サイト ↗</a></p>
 
-**Lemvo 4.0 は Claude Code と Codex CLI で使える研究支援 AI です。** 問い、論文、進行中のプロジェクトから始められます。内側のループで実装と比較実験を進め、外側のループで結果を説明できる仮説と次の一手を考えます。
+**Lemvo 4.1 は Claude Code と Codex CLI で使える研究支援 AI です。** 問い、論文、進行中のプロジェクトから始められます。内側のループで実装と比較実験を進め、外側のループで結果を説明できる仮説と次の一手を考えます。
 
 [研究が進化する過程を体験](https://yichen-zju.github.io/lemvo/?lang=ja#evolution) · [はじめる](#quickstart) · [設定ガイド（英語）](docs/USAGE.md#lens-4) · [更新履歴](CHANGELOG.md)
 
@@ -109,7 +109,7 @@ bash setup.sh install
 |---|---|
 | 最近の論文を調べ、手法が働く仕組み、根拠となる研究、効果が出ない条件をたどります。 | 手元の採択論文リストを会議と年で検索し、比較するベースラインと評価条件を選びます。 |
 
-[4.0 の新機能](CHANGELOG.md) · 実験を決める前に原論文の手法と限界を確認しましょう。近い先行研究は比較対象にして、未解決の部分を検証できます。
+[研究の進め方](docs/USAGE.md#lens-4) · 実験を決める前に原論文の手法と限界を確認しましょう。近い先行研究は比較対象にして、未解決の部分を検証できます。
 
 <details>
 <summary><strong>プロジェクトから Lens と Peers を使う</strong></summary>
@@ -206,7 +206,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 114 のスキルを組み合わせる
+## 115 のスキルを組み合わせる
 
 [Claude Code](claude/skills/) と [Codex CLI](codex/skills/) は共通のスキル名を使い、それぞれのツールと設定に合わせて実装しています。
 
@@ -223,6 +223,8 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
 ### 実験結果から論文で何を主張できるか
+
+[Paper Story](claude/skills/paper-story/SKILL.md) は手法と重要な比較から論文の主張を組み立てます。必要なときに 56 件の執筆例をローカルで検索できます。
 
 [Paper Narrative](claude/skills/paper-narrative/SKILL.md) で主張と裏付けとなる結果や図を対応付け、[Paper Production](claude/skills/paper-production/SKILL.md) で執筆、引用の確認、[投稿前の査読](claude/skills/pre-submission-reviewer/SKILL.md)を進めます。完成原稿を外部で採択論文と比較するには、別途設定と原稿送信への明示的な許可が必要です。評価点は原稿の改善にだけ使い、実験の継続には影響しません。
 

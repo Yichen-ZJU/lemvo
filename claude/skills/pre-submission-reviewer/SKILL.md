@@ -1,279 +1,36 @@
 ---
 name: pre-submission-reviewer
-description: >-
-  Runs a pre-submission review of a technical paper across five
-  dimensions: macro logic, writing details, English grammar, LaTeX
-  formatting, and figure quality. Uses a reviewer-style severity
-  taxonomy (CRITICAL / MAJOR / MINOR) and flags banned AI-tone
-  vocabulary and em-dash misuse. Use when the user asks to 'review
-  this paper', 'audit before submission', 'check the draft', 'find
-  issues', 'proofread', or within one week of a submission
-  deadline.
+description: Audit a manuscript or supplied sections for evidence, contribution, reader comprehension, figures, language, LaTeX and real submission risks. Use for 投稿前检查、审整篇稿、主张与证据核查、格式与匿名审查. Report located issues and repairs. For rewriting an intro or prose alone use the appropriate drafting skill.
 license: CC-BY-4.0
 ---
 
 # Pre-Submission Reviewer
 
-## Overview
+先回答作者最关心的事。当前最值得保留的贡献是什么，哪个问题最可能改变读者的判断或影响送审，应该先改哪里？只检查委托范围。审稿默认给定位和建议，用户要求修改时才改稿。
 
-Three to five days before a submission deadline is the window where
-a careful external review pays off most. This skill takes a full
-paper or key sections and produces a structured review across five
-dimensions, each with severity-tagged findings and concrete
-rewrite suggestions. It enforces the mechanical rules from the
-writing-checklist section (no em-dashes, no banned AI-tone
-vocabulary, leading text per paragraph, topic-sentence discipline,
-citation-format uniformity) and surfaces the patterns that
-non-native English-speaking authors most commonly violate
-(articles, subject-verb agreement, tense consistency, which versus
-that, Chinglish phrasing).
+## 两次阅读，各自解决一个问题
 
-The output is not a rewrite. It is a prioritised list of findings
-with severity tags; the author decides which to fix. CRITICAL items
-should block submission until addressed.
+**先从读者能看到的内容出发。** 用标题、摘要、引言、首图、主表和结尾复原读者带走的结论。读者会拿谁作对照，以为保留什么、改善什么，方法靠哪一步做到？留意真正有价值的改动是否在正文深处才出现。看不到的页、原始数据和图像都标为未核验，不假定它们缺失。
 
-**Lemvo Peers · optional external calibration.** This skill performs
-single-manuscript internal verification (logic, provenance, writing,
-LaTeX, figures). When a full compiled PDF is ready and the user
-explicitly wants calibrated acceptance positioning against prior-year
-accepted papers from a target venue (e.g., ICLR/NeurIPS/ICML/CVPR/ACL),
-resolve internal issues first. Only with authorization for external processing
-of this manuscript, use `lemvo-peers.py evaluate` in `research-orchestrator/templates`.
-This optional action delegates to the separately installed `p-accept` CLI. Treat its
-probability and duel weaknesses as diagnostic guidance for the author,
-never as an automated rejection gate or experiment-loop stopping rule.
+**再从证据回查。** 有 `outputs/.plans/<slug>.md` 时对照作者意图、主张与证据位置，兼容 `paper-story`、`paper-narrative` 和普通项目笔记。计划本身不能证明结论。回到方法、表行、图注、协议、引用和可用的原始材料。哪里更强、哪里说弱了、哪里在新版本已不成立？没有计划仍可审。详见 [论证核查](references/logic-and-structure.md)。
 
-## When to use this skill
+## 按本次材料选择检查
 
-- Three to five days before a submission deadline.
-- The user asks to 'review this paper', 'audit before submission',
-  'check the draft', 'find issues', 'proofread'.
-- After a camera-ready revision, before sending the final version.
-- After any major rewrite (rebuttal responses, Section 3 overhaul).
-- When the user suspects AI-tone contamination in a section.
+- 全文看承诺是否兑现、重要证据是否好找、贡献和已知做法能否分开。按稿型查 [各节与证据](references/section-guides.md)。读者能复述设计且判断有依据时，尊重实际段序、贡献数量、例子安排和模块依赖。
+- 图表看显示的比较是否公平、范围是否与正文相同、图注能否独立读懂。写作和 AI 腔检查关注夸大、重复和含混，见 [容易误判的写法与图表](references/forbidden-patterns.md)。词频、连接词和标点无法证明作者身份。
+- 英语问题用 [语法与清晰度](references/grammar-rules.md)。排版、引文、图像、匿名和编译检查读 [LaTeX 与交稿](references/latex-rules.md)。只有源码时区分源码发现与未看过的渲染。作者明确要求的文风单列为风格建议。
+- 以当届官方政策为准。未指定会议就不声称违反其规范。仅凭片段不做整稿就绪判断。默认本地审阅，不外传稿件。外部同行比较仅在明确要求并获授权时按 `paper-production` 的交稿工具指引办理。
 
-## When NOT to use this skill
+## 按后果分级，给可执行的修复
 
-- The paper is still being structured. Use `tech-paper-template`,
-  `intro-drafter`, or `benchmark-paper-template` (separate plugin) first.
-- The user wants structural advice rather than review. Use the
-  drafting skills instead.
+| 级别 | 判断依据 |
+|---|---|
+| CRITICAL | 当前中心结论与证据矛盾、关键数据或证明失效，或已核实会阻止送审的硬性问题。指出具体受影响的承诺和解除条件。 |
+| MAJOR | 实质影响读者判断但可局部修复，如比较口径未交代、关键近邻漏引、重要发现被埋、图表易让人误解。 |
+| MINOR | 局部语病、指代、排版或可读性问题。纯偏好按要求另列。 |
 
-## Core procedure
+每个发现给**准确位置或原句、可核实依据、实际后果、最小修复**。缺失项用检查范围与应在何处出现定位，不能编引文。相同问题波及多处时合并并列出所有位置。区分确认错误、材料不足与可选加强。指出贡献被说弱的原句，给出同一证据支持的更清楚写法。补测建议要能说清结果会怎样改变中心判断或排除有力的竞争解释。先找已有证据。可有可无的扩展不报成缺陷，实质反例不能以“偏离主线”为由忽略。
 
-### Step 1: Dimension 1 Macro logic review
+若需要把本地发现交回 Lemvo，按 [意见交接](../paper-production/references/submission.md#意见交接) 复用现有评审接口。日常阅读直接给作者建议，无需生成第二份报告。
 
-See: references/logic-and-structure.md for the Logic First rule,
-Self-contained rule, Leading Text rule, and Running Example rule.
-
-Check:
-
-- **Read the shared narrative plan first** (`outputs/.plans/<slug>.md`,
-  written by paper-narrative): judge the paper against its declared
-  mainline and contribution type, not against one fixed template.
-- Introduction flowchart is intact (Background, Limitations, Goal
-  or Key Idea, Challenges, Methodology, Contributions) — **for
-  technique/system papers**. Theory papers: intro must state the
-  recognized gap the result closes and the result's meaning before
-  technicalities. Benchmark papers: intro must justify why existing
-  metrics cannot answer the target question. Section count per se is
-  never a finding.
-- Contributions map to what actually delivers them — modules and
-  section numbers for system papers; theorems/proofs for theory papers;
-  the measurement construction and validation for benchmark papers.
-- Experiments validate the paper's main claims, not tangential
-  ones.
-- Related Work covers the necessary prior art.
-- Running example is consistent across Introduction, Methodology,
-  Experiments.
-
-Every break in the chain is CRITICAL.
-
-### Step 2: Dimension 2 Writing details review
-
-See: references/logic-and-structure.md for paragraph-level rules.
-
-Check:
-
-- Every paragraph has a topic sentence.
-- Paragraphs transition smoothly; no orphan paragraphs.
-- Paragraphs are not over 10 lines; split if so.
-- No repeated or redundant passages.
-- Abstract covers problem, method, result.
-
-### Step 3: Dimension 3 English grammar review
-
-See: references/grammar-rules.md for the canonical list of errors
-common to non-native English authors, with corrections and
-examples.
-
-Check the usual suspects:
-
-- Article use (a, an, the).
-- Subject-verb agreement (third-person singular).
-- Tense consistency (Related Work past, method present).
-- Passive-voice overuse.
-- Which versus that.
-- Sentence length; split long sentences at "Specifically,".
-- Chinglish patterns.
-
-### Step 4: Dimension 4 LaTeX format review
-
-See: references/latex-rules.md for the canonical list of LaTeX-
-specific issues.
-
-Check:
-
-- Equation numbering contiguous; every numbered equation
-  referenced.
-- Figures and tables have captions; captions are detailed.
-- Citations use the correct command and the non-breaking tilde
-  (for example, `ResNet~\cite{X}`, never `ResNet\cite{X}`).
-- Labels use underscores, not spaces or hyphens.
-- Vector figure format; no raster.
-- Page-limit compliance.
-
-### Step 5: Dimension 5 Figure quality review
-
-See: references/forbidden-patterns.md for chartjunk patterns and
-the full figure-quality checklist.
-
-For each figure:
-
-- Vector format.
-- Font size large enough post-scaling.
-- Colour-blind-safe palette; dual encoding.
-- Self-contained caption with a finding in the first sentence.
-- No chartjunk.
-- Motivated example is concrete and failure-revealing.
-- Solution overview has labels matching section titles.
-
-### Step 6: Banned-vocabulary and em-dash scan
-
-See: references/forbidden-patterns.md for the banned-word list.
-
-Scan the full paper for:
-
-- Em-dashes used as sentence connectors (banned; project rule).
-- AI-tone words: innovative, pioneering, revolutionary paradigm,
-  transformative framework, superior, surpass, excel, remarkable,
-  unprecedented, breakthrough performance, general-purpose, is
-  capable of, notably, yet, yielding, at its essence, encompass,
-  differentiate, reveal, underscore, pave the way for, highlight
-  the potential of, profound challenges, stems from, rigid,
-  impede.
-
-Flag each occurrence with a severity tag. Em-dashes are MAJOR by
-default; banned AI-tone words are MAJOR if they appear three or
-more times.
-
-### Step 7: Section-by-section review
-
-See: references/section-guides.md for the per-section writing
-guides for Abstract, Introduction, Problem Formulation, Framework
-or Method, Experiments, Related Work, and Conclusion.
-
-For each section, check that the section's content matches the
-guide's canonical structure **as conditioned by the shared narrative plan
-and contribution type** (read outputs/.plans/<slug>.md first): the
-canonical forms (e.g. Abstract's what/why/challenges/how/results) are
-defaults for technique papers, not cross-type blockers — theory papers
-lead with the gap closed and the result's meaning; benchmark papers lead
-with why existing metrics cannot answer the target question.
-
-### Step 8: Integrity gate
-
-Run the checks in the Integrity gate section below.
-
-### Step 9: Output
-
-Emit the review in the Output format below.
-
-## Severity taxonomy
-
-- **CRITICAL**: evidence or method errors that invalidate the
-  central claim. Example: contributions do not map to any deliverable
-  section; a central claim has no supporting evidence of any valid
-  type; missing key baseline; page-limit violation.
-- **MAJOR**: fixable scope/structure problems reviewers would flag
-  in round one (claim-evidence mismatch, abandoned running example,
-  broken cross-references).
-- **MINOR**: taste and format. Style preferences the author actually
-  holds (word choices, dash usage) are applied as style, never
-  escalated; figure format is judged by information and resolution
-  (vector preferred for line diagrams; photography judged as imaging
-  results). Taste never determines whether the paper stands.
-- **MAJOR**: reviewers will flag in first round. Example:
-  topic-sentence absent from 3+ paragraphs; em-dash in 5+ places;
-  banned AI-tone word in 3+ places; Table 1 comparison missing;
-  chart type mismatched with data.
-- **MINOR**: polish. Example: two long sentences that could be
-  split; default Matplotlib styling; single article error.
-
-## Integrity gate
-
-Each bullet is tagged [inspection] (LLM verifies from the paper
-text) or [attestation] (LLM runs the procedure and states it has
-done so; user remains responsible for confirming completeness).
-
-Before emitting the review:
-
-1. **[inspection]** Every finding quotes specific text (sentence,
-   phrase, figure name); no "the Introduction is unclear" without
-   a quoted line.
-2. **[inspection]** Every CRITICAL finding has a concrete fix
-   suggestion, not "rewrite entirely".
-3. **[inspection]** No fabricated quotes: only text actually
-   present in the submitted material.
-4. **[inspection]** Severity assignments follow the taxonomy;
-   nothing is marked CRITICAL for taste reasons.
-5. **[inspection]** Dimension 3 (grammar) findings cite the
-   specific grammar rule from `references/grammar-rules.md`.
-6. **[attestation]** Dimension 6 banned-vocabulary scan is run in
-   full on the entire paper, not sampled. The skill attests the
-   full scan; if the paper is extremely long, the skill states it
-   chunked the input and describes the chunking strategy.
-7. **[inspection]** Final score matches the CRITICAL + MAJOR
-   count; a score of 9 or 10 requires zero CRITICAL and at most
-   two MAJOR items.
-
-If any [inspection] check fails, mark the output as "needs user
-attention". For [attestation] bullets, the skill states the scope
-of its scan and the user confirms completeness.
-
-## Output format
-
-### Summary
-- CRITICAL: <n>
-- MAJOR: <m>
-- MINOR: <k>
-- Top three fixes first: ...
-
-### Dimension 1: Macro logic
-| # | Finding | Severity | Suggested fix |
-|---|---|---|---|
-| 1 | <quoted text> | CRITICAL or MAJOR or MINOR | <fix> |
-
-### Dimension 2: Writing details
-<same table shape>
-
-### Dimension 3: English grammar
-<same table shape, citing grammar-rule ID>
-
-### Dimension 4: LaTeX format
-<same table shape>
-
-### Dimension 5: Figure quality
-<same table shape>
-
-### Banned-vocabulary and em-dash scan
-<list with line references>
-
-### Integrity gate result
-- Gate 1 through 7: <pass or fail>
-
-### Final score (1-10)
-<score>
-
-### Submission recommendation
-- <Ready to submit | Needs 1-2 days more work | Needs major revision before submission>
+按风险排序，说明查了什么、未查什么。完整审稿给出就绪建议及主要理由。要求按维度汇总、统计、打分或扫描时再提供，计数按独立问题，解释评分依据。没有实质问题就直说。只读片段、抽查或自查不能写成完整独立复核。

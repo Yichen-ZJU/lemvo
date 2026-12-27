@@ -5,7 +5,7 @@
 
 <p align="center"><a href="#quickstart">Get started</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en#walkthrough">Research cases ↗</a> &nbsp;·&nbsp; <a href="#research-tools">Research tools</a> &nbsp;·&nbsp; <a href="#run-modes">Run modes</a> &nbsp;·&nbsp; <a href="#commands">Skills</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=en">Website ↗</a></p>
 
-**Lemvo 4.0 is a research agent for Claude Code and Codex CLI.** Give it a question, a paper or a project in progress. The inner loop writes code and runs experiments. The outer loop asks which explanation still fits the evidence and what to try next.
+**Lemvo 4.1 is a research agent for Claude Code and Codex CLI.** Give it a question, a paper or a project in progress. The inner loop writes code and runs experiments. The outer loop asks which explanation still fits the evidence and what to try next.
 
 [See research evolve](https://yichen-zju.github.io/lemvo/?lang=en#evolution) · [Get started](#quickstart) · [Enable cross-project experience](docs/USAGE.md#lens-4) · [Release notes](CHANGELOG.md)
 
@@ -109,7 +109,7 @@ Imagine a paper reports an improvement after adding a new loss. **Did the loss h
 |---|---|
 | Search recent work for the proposed mechanism, the papers behind it and the conditions where it breaks down. | Search a local index of accepted papers by venue and year to choose a baseline and evaluation protocol. |
 
-[New in 4.0](CHANGELOG.md) · Read the original methods before committing to an experiment. If a paper already answers part of your question, use it as a control and test what remains open.
+[Research approach](docs/USAGE.md#lens-4) · Read the original methods before committing to an experiment. If a paper already answers part of your question, use it as a control and test what remains open.
 
 <details>
 <summary><strong>Try Lens and Peers from your project</strong></summary>
@@ -223,6 +223,8 @@ The same skill names are available for [Claude Code](claude/skills/) and [Codex 
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
 ### What can you claim in a paper?
+
+[Paper Story](claude/skills/paper-story/SKILL.md) turns a method and its strongest comparison into a central argument. The 56 local examples are available on demand.
 
 [Paper Narrative](claude/skills/paper-narrative/SKILL.md) connects each claim to a result or figure. [Paper Production](claude/skills/paper-production/SKILL.md) coordinates drafting, citations, and [pre-submission review](claude/skills/pre-submission-reviewer/SKILL.md). Comparing a finished manuscript with accepted papers via an external reviewer requires separate setup and explicit permission to send the manuscript. Review scores never decide whether an experiment continues.
 

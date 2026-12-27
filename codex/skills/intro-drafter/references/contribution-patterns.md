@@ -1,116 +1,14 @@
-# Contribution-paragraph patterns
+# 如何收住引言
 
-## Table of contents
+贡献写读者读完能多做什么、知道什么或判断什么。先把同一结果的几种措辞合并。删除一项后若没有损失独立信息，通常可以并入同一段。互不依赖、分别有依据的成果可以分开。
 
-1. Canonical structure
-2. Strong contribution phrasing
-3. Weak contribution phrasing
-4. Anti-patterns
-5. Section-number mapping
-6. Pre-submission contribution audit
+| 原句的问题 | 可用的改法，均为虚构例 |
+|---|---|
+| We design a cache, a selector, and a scheduler. | We use the events found in an initial pass to decide where to spend the remaining frame budget. |
+| Extensive experiments confirm our superiority. | At 64 frames, revisiting distant segments improved paired-event accuracy from 48% to 62%. Both policies scored 70% on single-event questions. |
+| We provide a unified model for interactive segmentation. | A single coordinate query updates the visible crop during editing and can also render the full mask at export. |
+| We are the first to model disagreement. | We use disagreement between successive predictions to decide when to request another observation. |
 
-## 1. Canonical structure
+第一项讲操作，第二项讲发现。若两者只共同支撑一个判断，可以并写。要主张优先权，先核对范围内最接近的公开工作。要主张独立因果效果，就要有隔离该选择的证据。发布代码、数据或模型的承诺跟随真实状态。
 
-A typical Introduction Paragraph 6 contains three or four numbered
-contributions:
-
-- **C1**: Problem formulation or setting (only for New Problem/Setting
-  Papers) or a system or framework design (for Technique Papers).
-- **C2**: One or two key technical contributions. These are the
-  specific algorithms, data structures, or theoretical results the
-  paper introduces.
-- **C3**: Empirical evaluation with specific highlights.
-- **C4** (optional): A secondary contribution such as an open-source
-  release, a specialised model, or a cross-domain transfer result.
-
-Each contribution should be:
-
-- One to two sentences long.
-- Specific enough that removing it changes the paper's claim.
-- Mapped to a section number or set of section numbers.
-
-## 2. Strong contribution phrasing
-
-Strong contributions name the specific mechanism or result, cite a
-section, and are defensible against a reviewer who asks "where in
-the paper do you deliver this?".
-
-Examples:
-
-- "We propose `<framework name>`, the first system to do X under
-  constraint Y, described in Section 3."
-- "We introduce `<algorithm name>`, which reduces Z from O(n^2) to
-  O(n log n), with proofs in Section 4."
-- "We evaluate on `<benchmark>` against 12 baselines and show <gain>
-  point gains on <metric>, with fine-grained analysis in Section 5."
-- "We release `<dataset name>`, the first dataset to contain
-  <property>, available at <url>. See Section 6."
-
-## 3. Weak contribution phrasing
-
-Weak contributions are vague, unfalsifiable, or are expected work
-that should not count as a contribution.
-
-Examples of weak phrasing to avoid:
-
-- "Extensive experiments demonstrate the effectiveness of our
-  method." (Expected; not a contribution.)
-- "We provide a comprehensive analysis." (Vague; describes every
-  paper ever written.)
-- "Our approach is state-of-the-art." (Claim, not contribution.)
-- "We improve on prior work." (By how much, on what?)
-- "We propose a new method." (Which? What does it do?)
-
-## 4. Anti-patterns
-
-- **Padded contribution count**: using four contributions when the
-  paper only has three. The last slot is a vague phrase. Cut it.
-- **Overlapping contributions**: contribution 2 and contribution 3
-  describe the same mechanism from different angles. Merge them.
-- **Contribution-section mismatch**: contribution cites Section 5 but
-  Section 5 does not deliver it. Reviewers will quote this in major
-  revisions.
-- **Promise-and-forget**: contribution promises a specific result
-  (say, "10x speedup") that the experiments section does not
-  support.
-- **Retrofit**: contributions written after the experiments succeeded
-  that cherry-pick only what worked. Discipline: write contributions
-  before running experiments.
-- **Marketing-style inflation**: "revolutionary", "paradigm-shifting",
-  "breakthrough" as adjectives. Cut these; let the evidence speak.
-
-## 5. Section-number mapping
-
-Every contribution references at least one section. Typical mapping:
-
-- C1 (problem formulation or framework design) -> Section 2 or 3.
-- C2 (key technical contribution) -> Section 3 or 4.
-- C3 (empirical evaluation) -> Section 5.
-- C4 (optional: dataset, release, cross-domain transfer) -> Section 6
-  or appendix.
-
-The mapping is explicit in the Introduction, for example
-"(Section 3.2)" or "(Sections 4-5)". If a contribution does not map
-to a section, either the section is missing or the contribution is
-overreach; fix accordingly.
-
-## 6. Pre-submission contribution audit
-
-Before submitting, run this quick audit on the Contributions
-paragraph.
-
-- [ ] Contribution count is 3 or 4.
-- [ ] Each contribution fits one to two sentences.
-- [ ] Each contribution names a specific mechanism, result, or
-  artefact.
-- [ ] Each contribution cites a section.
-- [ ] No contribution uses only vague phrases.
-- [ ] Every challenge from Paragraph 4 is addressed by a
-  contribution.
-- [ ] Every claim in a contribution is delivered by the cited
-  section.
-- [ ] No contribution overclaims beyond what the paper's experiments
-  show.
-
-Failing any item is a MAJOR gap. Missing section-mapping for even
-one contribution is CRITICAL.
+把每个主张追到正文的图、表、定义或证明。已有稳定章节引用且能帮助跳读时保留。稿件尚未定号，直接指出可验证的内容。摘要和引言可以详略不同，要让读者推得出相容的结论。

@@ -1,3 +1,9 @@
+# 4.1.0 - 2026-12-27
+
+- Paper Production reuses one argument plan. Methods papers can use Paper Story and its searchable local index of 56 examples. An introduction, a prose edit or a review opens its own skill directly.
+- Manuscript turns keep measured effects, costs, uncertainties and contrary results in view. The writer can decline a peripheral test with reasons while leaving a decisive missing control open. Writing alone grants no permission to train, share a draft or submit.
+- Local review tables can carry the exact claim and response type. Unrecognized prose prompts a source check. Existing review histories, experiment ledgers and controller handoffs remain usable.
+
 # 4.0.2 - 2026-12-21
 
 - Lens keeps a selected passage and its location through scouting and local challenges. It separates references from prose, honors explicit read depth beyond the focus list, and explains shortfalls.

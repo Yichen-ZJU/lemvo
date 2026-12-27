@@ -28,6 +28,7 @@ TESTS=(
   tests/v40_premise_test.py
   tests/v40_candidate_first_test.py
   tests/v40_evolution_test.py
+  tests/v41_writing_test.py
   tests/v402_experience_test.py
   tests/v402_passage_test.py
   tests/v402_peers_test.py

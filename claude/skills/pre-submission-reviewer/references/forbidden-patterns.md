@@ -1,169 +1,18 @@
-# Forbidden patterns
+# 容易误判的写法与图表
 
-## Table of contents
+保留原文件名供已有项目使用。检查的是一句话让读者相信什么，以及一幅图允许读者怎样比较。
 
-1. Em-dash misuse
-2. Banned AI-tone vocabulary
-3. Chartjunk patterns
-4. Overclaim patterns
-5. Plagiarism red lines
-6. Detection heuristics
+## 措辞和独创性
 
-## 1. Em-dash misuse
+- 遇到 first、state of the art、universally、lossless、eliminates、significant，回到检索范围、比较集合、输出条件、效应和统计判据。结论成立就直接写出，条件不足就最小幅度收窄。
+- 遇到 innovative、transformative、remarkable、comprehensive、general-purpose、extensive experiments，检查具体信息是否被笼统评价代替。可以用操作、对象、成本、实测量或一个明确发现换掉空话。
+- notably、yet、yielding、reveal、underscore、surpass、stems from、rigid 等属于普通词语。检查转折是否存在、归因是否成立、比较是否准确。连接词无法修补缺少的推理。
+- 作者要求禁词、破折号或文风扫描时，按其确切要求核对位置。区分正文、引用、代码、范围符号、参考文献和 TeX 命令。完整扫描时说明实际范围，按上下文分类，风格偏好单列。没有可见原文或只给摘要时不可宣称已扫全文。
+- 涉及过度复用时对照可见来源，定位接近的文字，保留必要的技术术语，建议独立表述和适当引用。没有原文依据不作抄袭判定，也不擅自上传到查重服务。
 
-Em-dashes used as sentence connectors are banned in this
-project's writing conventions. Two common misuse patterns:
+## 图表核对
 
-### Misuse A: connecting two independent clauses
-
-- Bad: "... closes the research loop, from literature analysis to
-  deployment."
-- Good (using comma plus subordinate clause): "... closes the
-  research loop, covering literature analysis, hypothesis
-  generation, simulation, validation, and deployment."
-
-### Misuse B: inserting a parenthetical
-
-- Bad: "This approach, though simple, is highly effective."
-- Good (using a subordinate clause): "Although simple, this
-  approach is highly effective."
-
-Acceptable em-dash uses are rare in academic writing. When in
-doubt, do not use them. Commas, colons, or periods handle nearly
-every case.
-
-Detection: grep for the Unicode em-dash character. Every
-occurrence in the body is a MAJOR finding unless explicitly in a
-code sample or preserved quotation.
-
-## 2. Banned AI-tone vocabulary
-
-检查对象是**准确度，不是词频**：一个词出现在文里不是错，错的是它
-传达的能力、比较范围或证据强于实际。空泛 hype（revolutionary、
-groundbreaking）改成具体发现；有数据支持的 exceeds/surpasses 直接
-写清超过谁、在哪个指标、什么设置；确实偏好少用某些词时按风格执行，
-不升级为研究严重性问题。下面词表是线索清单，不是自动判罚器。
-
-The following vocabulary signals AI-authored or AI-assisted prose
-to experienced reviewers and should be avoided. Seeing three or
-more uses in a paper is a MAJOR finding.
-
-### Innovation hyperbole
-
-innovative, pioneering, revolutionary paradigm, transformative
-framework
-
-### Performance hyperbole
-
-superior, surpass, excel, remarkable, unprecedented, achieves
-SOTA, breakthrough performance
-
-### Contribution-summary markers
-
-general-purpose, is capable of
-
-### Logical connective markers
-
-notably, yet, yielding, at its essence
-
-### Overused verbs
-
-encompass, differentiate, reveal, underscore, surpass, exhibit
-superior capability, exceed, pave the way for, highlight the
-potential of
-
-### Overused phrases
-
-profound challenges (this collocation does not exist in standard
-writing), stems from
-
-### Overused adjectives and verbs
-
-rigid, impede
-
-Replace with neutral technical verbs from the section-guides
-reference: propose, introduce, design, present, show, demonstrate,
-report, observe.
-
-## 3. Chartjunk patterns
-
-Chart elements that add visual noise without information:
-
-- 3D bar charts, 3D pie charts.
-- Drop shadows on bars or points.
-- Gradient fills except where a gradient encodes a continuous
-  variable.
-- Heavy grid lines.
-- Cross-hatching for decoration.
-- Chart titles duplicating the caption.
-- Legend keys with more than six entries (try grouping instead).
-
-Each chartjunk instance is a MINOR or MAJOR finding depending on
-severity.
-
-## 4. Overclaim patterns
-
-Overclaims common in draft papers:
-
-- "Our method is state-of-the-art" without qualification. State
-  state-of-the-art on which benchmark, under which conditions.
-- "Comprehensive experiments" as a contribution. Experiments are
-  expected; what was specifically shown?
-- "Extensive analysis". Name what the analysis found, not that
-  analysis exists.
-- "We solve the problem of X". Solving is a strong claim; usually
-  the paper improves on X rather than solves.
-- "We are the first to". Verify carefully; if the claim is wrong,
-  reviewers will find and quote it.
-
-Each overclaim is a MAJOR finding. Reviewers keep a running
-grudge against papers that overclaim in the Introduction; the
-cost compounds over the review cycle.
-
-## 5. Plagiarism red lines
-
-Never copy sentences from other papers, including the author's
-own prior papers without explicit reuse acknowledgement. This
-applies to:
-
-- Related Work summaries of prior methods.
-- Introduction references to prior work.
-- Method descriptions that resemble baseline papers' own
-  descriptions.
-
-Plagiarism detection is a CRITICAL finding that blocks submission.
-When the paper's Related Work or Introduction paraphrases prior
-work too closely, rewrite in the author's own words.
-
-## 6. Detection heuristics
-
-For the banned-vocabulary scan:
-
-- Case-insensitive substring search for each banned term.
-- Count occurrences per term.
-- Three or more occurrences of any single banned term is MAJOR.
-- Single occurrence is MINOR.
-
-For em-dash scan:
-
-- Search for the Unicode em-dash character.
-- Every occurrence is a finding.
-- Severity is MAJOR if in body; MINOR if in preserved quotations.
-
-For chartjunk scan:
-
-- Cannot be done automatically; the skill relies on the user's
-  figure description or on an uploaded figure.
-
-For overclaim scan:
-
-- Look for unconditional superlatives: "is state-of-the-art", "is
-  superior", "beats all".
-- Flag each occurrence with a request to qualify or substantiate.
-
-For plagiarism:
-
-- Random sentence-level search of the Related Work and
-  Introduction against public texts is not feasible inside the
-  skill. Recommend an external plagiarism checker for final
-  submission.
+1. 读图注、坐标、图例、颜色、误差条和比较条件。分清范围、标准差、标准误与置信区间。折线是否暗示了不存在的中间测点？柱状图截轴、不同面板缩放、双轴或三维装饰是否放大差异？
+2. 检查加粗和排序是否符合指标方向及比较组。缺失值、失败和确实为零的值要能区分。留意主图、表、附录是否在模型规模、训练量、选点、样本数和时间单位上发生变化。
+3. 按最终列宽检查可读性和色觉友好性。线条和文字可用矢量，实拍、深度图和生成样例需合适的栅格分辨率。空白、网格、颜色数量本身不决定严重性。
+4. 对照示意图与实际执行顺序。例子只要能解释设计即可。若暗示实测，必须能追溯到真实输入或明确标记为示意。看不到图像时只核对图注与描述。

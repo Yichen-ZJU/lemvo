@@ -5,7 +5,7 @@
 
 <p align="center"><a href="#quickstart">시작하기</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko#walkthrough">연구 사례 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">문헌 검색</a> &nbsp;·&nbsp; <a href="#run-modes">실행 모드</a> &nbsp;·&nbsp; <a href="#commands">스킬</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=ko">웹사이트 ↗</a></p>
 
-**Lemvo 4.0은 Claude Code와 Codex CLI에서 쓰는 AI 연구 도우미입니다.** 질문이나 논문, 진행 중인 프로젝트로 시작하세요. 안쪽 루프는 코드를 작성하고 대조 실험을 진행합니다. 바깥쪽 루프는 새 결과를 설명할 수 있는 가설과 다음 실험을 검토합니다.
+**Lemvo 4.1은 Claude Code와 Codex CLI에서 쓰는 AI 연구 도우미입니다.** 질문이나 논문, 진행 중인 프로젝트로 시작하세요. 안쪽 루프는 코드를 작성하고 대조 실험을 진행합니다. 바깥쪽 루프는 새 결과를 설명할 수 있는 가설과 다음 실험을 검토합니다.
 
 [연구가 진화하는 과정 체험하기](https://yichen-zju.github.io/lemvo/?lang=ko#evolution) · [시작하기](#quickstart) · [설정 안내서(영어)](docs/USAGE.md#lens-4) · [변경 기록](CHANGELOG.md)
 
@@ -109,7 +109,7 @@ bash setup.sh install
 |---|---|
 | 최근 논문에서 방법이 작동하는 원리와 근거가 된 연구, 효과가 사라지는 조건을 살펴봅니다. | 로컬에 저장한 채택 논문 목록을 학회와 연도별로 검색해 베이스라인과 평가 조건을 정합니다. |
 
-[4.0의 새 기능](CHANGELOG.md) · 실험을 설계하기 전에 원문의 방법과 한계를 확인하세요. 비슷한 선행 연구를 비교 대상으로 삼아 아직 풀리지 않은 부분을 실험할 수 있습니다.
+[연구 방식](docs/USAGE.md#lens-4) · 실험을 설계하기 전에 원문의 방법과 한계를 확인하세요. 비슷한 선행 연구를 비교 대상으로 삼아 아직 풀리지 않은 부분을 실험할 수 있습니다.
 
 <details>
 <summary><strong>프로젝트에서 Lens와 Peers 실행하기</strong></summary>
@@ -206,7 +206,7 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="114-research-skills"></a>
 <a id="commands--core-skills-quick-reference"></a>
 
-## 연구에 맞게 스킬 114개 조합하기
+## 연구에 맞게 스킬 115개 조합하기
 
 [Claude Code](claude/skills/)와 [Codex CLI](codex/skills/)는 스킬 이름을 공유하며 각각의 도구와 설정에 맞게 동작합니다.
 
@@ -223,6 +223,8 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
 ### 실험 결과로 논문에서 무엇을 주장할 수 있을까요?
+
+[Paper Story](claude/skills/paper-story/SKILL.md)는 방법과 핵심 비교 결과를 바탕으로 논문의 주장을 정리합니다. 필요할 때 56편의 논문 사례를 로컬에서 검색할 수 있습니다.
 
 [Paper Narrative](claude/skills/paper-narrative/SKILL.md)는 각 주장과 이를 뒷받침하는 결과나 그림을 연결합니다. [Paper Production](claude/skills/paper-production/SKILL.md)은 집필, 인용 확인, [투고 전 검토](claude/skills/pre-submission-reviewer/SKILL.md)를 조율합니다. 완성 원고와 채택 논문을 외부에서 비교하려면 별도 설정과 원고 전송에 대한 명시적 승인이 필요합니다. 검토 점수는 원고 수정에만 참고하며 실험 지속 여부에 영향을 주지 않습니다.
 

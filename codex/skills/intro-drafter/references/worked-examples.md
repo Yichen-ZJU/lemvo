@@ -1,161 +1,37 @@
-# Worked Introduction outlines
+# 三种改写，三种不同的第一问
 
-## Table of contents
+每组先交代可借鉴的真实论文动作，再给原创虚构练习。示例数据只用于演示。不要把范文的结论、术语或优先权移到新项目。
 
-1. How to read these examples
-2. Example A: Alpha-SQL (ICML 2025), Technique
-3. Example B: AFlow (ICLR 2025), Technique with cross-domain framing
-4. Example C: LEAD (VLDB 2026), New Problem/Setting
-5. What the examples teach
+## 读者知道缓存，为什么还需要这篇论文
 
-## 1. How to read these examples
+[SeaCache 引言](https://arxiv.org/pdf/2602.18993v2#page=1)追问特征距离测到了什么。[SenCache 引言](https://arxiv.org/pdf/2602.24208v2#page=1)追问输入变化会造成多大的输出变化。两篇都从已有缓存方法出发，后一个问题需要的证据已经不同。
 
-Each example below reverse-engineers a published Introduction into
-the six-paragraph outline this skill produces. The outlines are
-faithful to the published papers, with some writing points
-paraphrased. Sources are
-`handbook/06_Case_Studies/6.1`, `6.2`, and
-`6.3`.
+**原稿**　Our novel adaptive caching framework improves video inference.
 
-The purpose is to show the outline at the level of detail this skill
-should produce when given similar inputs.
+**改为具体问题**
 
-## 2. Example A: Alpha-SQL (ICML 2025), Technique
+> Two video clips can change by the same number of pixels. In one, the movement comes from a timestamp. In the other, it comes from the hand whose motion determines the answer. A cache keyed only to the amount of change treats the two clips alike. We ask whether the question can tell us which changes warrant another pass.
 
-### Type positioning
+接下来若只有设计，就解释如何在决定复用之前获得与问题有关的信号。若要承诺节省时间，给出含信号计算在内的完整计时。不要把构造的例子写成数据集统计。
 
-Technique Paper. Text-to-SQL is a long-established problem with
-active benchmarks (Spider, BIRD). The contribution is a method:
-MCTS-based inference-time search.
+## 三项工程设计能否从同一个问题引出
 
-Paragraph 3 is a one-sentence bridge.
+[D4RT 图 2](https://arxiv.org/pdf/2512.08924v2#page=2)让读者先看到一次点查询，[表 1](https://arxiv.org/pdf/2512.08924v2#page=3)再展示不同参数如何产生多种用途。可借用它的讲解顺序。
 
-### Outline
+**虚构素材**　旧系统已缓存图像，点击后重算全图。新系统更新点击历史，再按坐标查询。旧法、直接裁片、新法的可见区域延迟为 66、20、18 ms，移窗后可见区域 IoU 为 .90、.79、.89。导出全图旧法 66 ms，新法 81 ms。
 
-1. **Background and Motivation**. Real-world Text-to-SQL applications
-   in production analytics; running example: a multi-table aggregation
-   query on a retail database. Existing open-source LLM-based SQL
-   generators struggle on complex cases.
-2. **Limitations of existing work**:
-   - L1: prior open-source methods rely on single-pass generation and
-     fail on complex JOIN reasoning.
-   - L2: fine-tuning approaches are expensive and do not generalise
-     across schemas.
-   - L3 is not claimed; the paper uses only two limitations to keep
-     focus.
-3. **Problem essence and Goal**. Hard constraint: open-source
-   deployable without fine-tuning. Goal bridge: "Our goal is to
-   improve complex-query SQL generation on open-source LLMs without
-   fine-tuning."
-4. **Key challenges**:
-   - Ch1: decision-space explosion when enumerating SQL candidates.
-   - Ch2: reward modelling without a trained critic.
-5. **Solution overview**. Alpha-SQL with MCTS-guided inference and
-   self-supervised reward signals. Module A addresses Ch1 via
-   structured search. Module B addresses Ch2 via execution feedback.
-6. **Contributions**:
-   1. MCTS-based inference search for Text-to-SQL (Section 3).
-   2. Self-supervised reward design from execution feedback
-      (Section 4).
-   3. Experiments on BIRD and Spider, showing N-point accuracy gains
-      over strong open-source baselines (Section 5).
+**两句转折**
 
-## 3. Example B: AFlow (ICLR 2025), Technique with cross-domain framing
+> A click changes the segmentation history for the whole image, but the user sees only the current viewport. We store the updated history immediately and evaluate the mask only at coordinates the user asks to see.
 
-### Type positioning
+这里先把视窗和整图分开。后文用移窗后质量回答“为什么不直接裁片”，用全图计时交代延后了哪部分工作。不能用交互延迟宣称导出也更快。
 
-Technique Paper, framed to emphasise Broader-dimension cross-domain
-transplantation (operator search for agent workflows, borrowed from
-neural architecture search).
+## 好配方来自搜索，怎样把分析接上去
 
-Paragraph 3 bridges briefly; the Key Idea weight is in Paragraph 4
-and 5.
+[Gated Attention 的引言与图 1](https://arxiv.org/pdf/2505.06708v1#page=2)先把门控位置作为可选设计，[表 1](https://arxiv.org/pdf/2505.06708v1#page=4)展示比较，再让解释性分析回答为什么。可以诚实地让发现先于解释。
 
-### Outline
+**虚构示例**
 
-1. **Background and Motivation**. LLM agents for code generation;
-   running example: an agent workflow for HumanEval tasks that fails
-   when operators are mis-composed.
-2. **Limitations of existing work**:
-   - L1: prompt-engineering alone produces brittle workflows.
-   - L2: single-agent architectures do not capture operator
-     composition.
-   - L3: hand-designed workflows do not generalise across task
-     families.
-3. **Problem essence and Goal**. Hard constraint: workflow design
-   must generalise to unseen operators. Goal bridge: "Our goal is
-   to automate workflow design for code-generation agents."
-4. **Key challenges**:
-   - Ch1: search space of operator graphs is combinatorial.
-   - Ch2: evaluation signal for a workflow is discrete and sparse.
-5. **Solution overview**. AFlow with operator-graph search (borrowed
-   from NAS) and structured reward via code execution. Module A
-   addresses Ch1; Module B addresses Ch2.
-6. **Contributions**:
-   1. Formulate agent-workflow design as operator-graph search
-      (Section 2).
-   2. AFlow algorithm with search guided by execution feedback
-      (Section 3).
-   3. Evaluation on HumanEval, MBPP, and adjacent benchmarks showing
-      consistent gains over hand-designed and prompt-engineered
-      workflows (Section 4).
+> A layer can take an unusually large step even when the global learning rate stays fixed. We compared two ways to limit such steps. One reduces the rate for all layers. The other rescales each layer using its recent updates.
 
-## 4. Example C: LEAD (VLDB 2026), New Problem/Setting
-
-### Type positioning
-
-New Problem/Setting Paper. Paragraph 3 is load-bearing: the
-contribution is the new setting "iterative data selection without
-additional inference".
-
-### Outline
-
-1. **Background and Motivation**. LLM instruction tuning; data
-   quality beats quantity. Running example: a 50k-sample instruction
-   corpus where iterative selection improves tuning quality but
-   incurs full-dataset inference per round.
-2. **Limitations of existing work**:
-   - L1: non-iterative selection does not adapt to model evolution.
-   - L2: iterative methods require expensive full-dataset inference
-     per round.
-3. **Problem essence and Goal**. Hard constraint: no additional
-   inference budget on top of the existing fine-tuning loop.
-   Research question as the core contribution: "Can iterative
-   selection benefits be preserved while eliminating repeated
-   full-dataset inference?" Key Idea: use the training loss already
-   computed inside the fine-tuning loop as a zero-overhead utility
-   signal.
-4. **Key challenges**:
-   - Ch1: extract a reliable utility signal from noisy training-loss
-     trajectories.
-   - Ch2: integrate the selection signal into the training loop
-     without disturbing convergence.
-5. **Solution overview**. LEAD framework with Instance-level Dynamic
-   Uncertainty (IDU) as the utility signal; selection runs inline
-   with training. Module A addresses Ch1 via statistical
-   denoising; Module B addresses Ch2 via deferred selection.
-6. **Contributions**:
-   1. Formulation of iterative data selection without additional
-      inference as a new problem setting (Section 2).
-   2. Instance-level Dynamic Uncertainty signal and its theoretical
-      analysis (Sections 3, 4).
-   3. LEAD framework design (Section 3).
-   4. Extensive experiments on multiple instruction-tuning
-      benchmarks, showing matched-or-better quality at an order-of-
-      magnitude lower cost (Section 5).
-
-## 5. What the examples teach
-
-- Alpha-SQL shows a tight Technique Paper: three contributions, two
-  limitations, two challenges. Focus wins.
-- AFlow shows a Technique Paper with cross-domain framing: three
-  contributions, three limitations, two challenges. The Broader-
-  dimension framing earns the ICLR slot without changing type.
-- LEAD shows a New Problem Paper: Paragraph 3 is load-bearing; the
-  contributions include the problem setting itself as C1; the
-  framework and method are C2-C4.
-- All three have a one-to-one mapping between challenges and
-  modules; none has more than three challenges. None has vague
-  phrases as contributions.
-- None reuses prior work in C1 without crediting prior limitations
-  in Paragraph 2.
+若两种方案都减少尖峰而验证损失各异，就把两个指标并列。分析落实到逐层更新能否解释差异，别把事后观察改写成已证机制。若用户只要改开头，交付可粘贴的句子即可。

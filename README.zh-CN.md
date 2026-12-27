@@ -5,9 +5,9 @@
 
 <p align="center"><a href="#quickstart">开始使用</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh#walkthrough">研究案例 ↗</a> &nbsp;·&nbsp; <a href="#research-tools">构思方法</a> &nbsp;·&nbsp; <a href="#run-modes">运行模式</a> &nbsp;·&nbsp; <a href="docs/USAGE.zh-CN.md">使用教程</a> &nbsp;·&nbsp; <a href="https://yichen-zju.github.io/lemvo/?lang=zh">官网 ↗</a> &nbsp;·&nbsp; <a href="#wechat">微信用户群</a></p>
 
-**Lemvo 4.0 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 给它一个问题、一篇论文，或一组没跑完的实验。内循环写代码、跑对照，外循环用新结果重新判断，哪种解释还站得住，下一步该改什么。
+**Lemvo 4.1 是运行在 Claude Code 和 Codex CLI 里的科研助手。** 给它一个问题、一篇论文，或一组没跑完的实验。内循环写代码、跑对照，外循环用新结果重新判断，哪种解释还站得住，下一步该改什么。
 
-[体验科研自演进](https://yichen-zju.github.io/lemvo/?lang=zh#evolution) · [从零开始](docs/USAGE.zh-CN.md#first-project) · [启用跨项目经验](docs/USAGE.zh-CN.md#lens-4) · [按评审意见补实验](docs/USAGE.zh-CN.md#paper-feedback) · [更新记录](CHANGELOG.md)
+[体验科研自演进](https://yichen-zju.github.io/lemvo/?lang=zh#evolution) · [从零开始](docs/USAGE.zh-CN.md#first-project) · [启用跨项目经验](docs/USAGE.zh-CN.md#lens-4) · [处理评审意见](docs/USAGE.zh-CN.md#paper-feedback) · [更新记录](CHANGELOG.md)
 
 ## 科研自演进，让这次发现启发下一个课题
 
@@ -213,6 +213,8 @@ bash "$RUN" supervise "$PWD" --engine "$ENGINE" --mode unattended
 <a id="paper-narrative-a-coherent-scientific-story"></a>
 
 ### 实验结果能支撑哪些论文主张？
+
+[Paper Story](claude/skills/paper-story/SKILL.md) 从方法和关键对照中提炼主张，按需检索 56 篇写作案例。原因尚待验证时，保留已经测到的收益。影响结论的反例放在对应结果旁。
 
 [论文叙事](claude/skills/paper-narrative/SKILL.md)将主要论点与结果、图表一一对应。[论文制作](claude/skills/paper-production/SKILL.md)负责组织草稿、核对引用、协调[投稿前评阅](claude/skills/pre-submission-reviewer/SKILL.md)。可以[用实验记录生成表格、导入评审意见](docs/USAGE.zh-CN.md#paper-feedback)，区分已回复的问题和还需要补实验的主张。对完整稿件做外部同行对比需另行配置，并获得你发送稿件的明确授权。外部评分仅供修订参考，不会触发实验停机。
 
