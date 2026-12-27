@@ -5404,7 +5404,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         old_branch = last.get('settled_method_branch') or last.get('method_branch')
         direction = _ev.obj((strategy or {}).get('direction_frontier')).get('active_direction_id')
         if (not last.get('invalid_observation') and _current_handoff(last, delivery['invalid_ids']) is last
-                and (not old_branch or old_branch == branch) and last.get('lens_direction_id') == direction):
+                and (not old_branch or old_branch == branch) and last.get('settled_lens_direction_id', last.get('lens_direction_id')) == direction):
             worker_question = str(last['supervisor_request'])[:500]
     supervisor_verdict = None if not supervisor_on else _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
@@ -6368,7 +6368,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                     and (not prior_branch or prior_branch == branch)
                     and not _ev.obj(last).get('invalid_observation')
                     and _current_handoff(last, delivery['invalid_ids']) is last
-                    and _ev.obj(last).get('lens_direction_id') == active_dir_id_now)
+                    and _ev.obj(last).get('settled_lens_direction_id', _ev.obj(last).get('lens_direction_id')) == active_dir_id_now)
     prediction = ''
     if design_turn and not (stale_by_version or deanchored_mode):
         prediction = _lens_prediction(last, branch, delivery['invalid_ids'], active_dir_id_now)
@@ -7237,17 +7237,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if (plan['supervisor_enabled'] and not is_paper_or_writing and not stale_by_version
             and not (ideation_checkpoint_triggered or macro_review_active)):
         plan['patrol_scope'] = _lc.patrol_scope(Path.cwd(), plan)
-        anchor = _ev.obj(last).get('patrol_start')
-        plan['patrol_start'] = anchor if isinstance(anchor, (float, int)) and 0 < anchor <= time.time() else int(time.time())
+        elapsed = _ev.obj(last).get('patrol_elapsed')
+        if (_ev.obj(last).get('patrol_scope') == plan['patrol_scope']
+                and isinstance(elapsed, (int, float)) and elapsed >= 0):
+            plan['patrol_elapsed'] = elapsed
         plan['patrol_evidence'] = brief.get('decision_evidence_id') or brief.get('evidence_id')
         if run_pi_arbiter and not occupied:
-            notice = _lc.patrol_notice(Path.cwd(), td, plan)
+            notice = _lc.patrol_notice(Path.cwd(), td, plan, prepare=True)
             if notice:
                 parts.insert(1, notice)
                 occupied = True
         if engine == 'codex':
             parts.append('On a long turn you can read pending Supervisor advice once before the next '
-                         'decision: python3 %s/research-colleague.py --notice. Never poll.' % tools_dir)
+                         'decision: python3 %s/research-colleague.py --notice --turn-dir %s. Never poll.'
+                         % (tools_dir, shlex.quote(str(td.resolve()))))
     if plan['supervisor_enabled'] and not is_paper_or_writing and not occupied:
         parts.append('Optional: flag a concrete uncertainty in work-result.json as "supervisor_request": '
                      '"question". Do not wait for it or create a separate turn.')
@@ -7256,7 +7259,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             and (not prior_branch or prior_branch == branch)
             and not _ev.obj(last).get('invalid_observation')
             and _current_handoff(last, delivery['invalid_ids']) is last
-            and (not last or last.get('lens_direction_id') == active_dir_id_now)):
+            and (not last or last.get('settled_lens_direction_id', last.get('lens_direction_id')) == active_dir_id_now)):
         try:
             _supervise_research(td, engine, run_pi_arbiter, phase, kind, task, plan, parts,
                                 brief, comp_lines, delivery, _ev.obj(last), pending_receipts,
@@ -7282,6 +7285,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         else:
             transfer.pop('shown', None)
         plan['lens_experience'] = transfer
+    if plan.get('patrol_prompt'):
+        if notice in rendered and Path(target).resolve().parent == td.resolve():
+            plan['patrol_prompt'].update(prompt=Path(target).name, prompt_hash=hashlib.sha256(
+                rendered.replace('\n', os.linesep).encode('utf-8')).hexdigest())
+        else:
+            plan.pop('patrol_prompt', None)
     atomic(td/'context-plan.json', plan)
     atomic(target, rendered)
     if BRANCH_PROVENANCE.is_file():
@@ -8500,10 +8509,18 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         presented = (plan.get('research_view') or {}).get('evidence_id')
         if presented:
             result['presented_evidence_id'] = presented
-        if delivered and plan.get('patrol_start'):
-            result['patrol_start'] = plan['patrol_start']
-        if delivered and plan.get('branch'):
-            result['settled_method_branch'] = plan['branch']
+        if delivered:
+            # These identify the evidence just produced, independently of next_task.
+            result['settled_method_branch'] = plan.get('branch') or ''
+            result['settled_lens_direction_id'] = plan.get('lens_direction_id')
+            if plan.get('patrol_scope'):
+                result['patrol_scope'] = plan['patrol_scope']
+                clock = _ev.obj(load(td/'supervisor-clock.json', {}))
+                if (clock.get('scope') == plan['patrol_scope'] and clock.get('turn_id') == td.name
+                        and clock.get('ready') is False):
+                    result['patrol_elapsed'] = clock.get('elapsed')
+                else:
+                    result['patrol_elapsed'] = plan.get('patrol_elapsed', 0)
         if delivered and plan.get('colleague_proactive') and not plan.get('colleague_cached'):
             result['colleague_read_at'] = int(time.time())
         if delivered and _ev.obj(plan.get('design_observation')).get('key'):
@@ -8597,8 +8614,9 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             settlement['analogy_delivered'] = True
         if lens_displays:
             settlement['lens_displays'] = lens_displays
-        if delivered and (td/'supervisor-notice.json').is_file():
-            settlement['supervisor_notice'] = True
+        notice_key = _lc.patrol_delivery(td, plan) if delivered else None
+        if notice_key:
+            settlement['supervisor_notice'] = notice_key
         atomic(td/'work-settlement.json', settlement)
         if settlement.get('supervisor_notice'):
             _lc.patrol_notice(Path.cwd(), td, commit=True)

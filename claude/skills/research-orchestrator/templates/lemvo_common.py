@@ -929,7 +929,26 @@ def patrol_ready(root, plan):
             and patrol_scope(root, plan) == plan['patrol_scope'])
 
 
-def patrol_notice(root, td, plan=None, commit=False):
+def patrol_delivery(td, plan):
+    """An explicit pickup or the exact prompt submitted for this turn."""
+    try:
+        receipt = td/'supervisor-notice.json'
+        live = {} if receipt.is_symlink() else load_json(receipt, {})
+        if live.get('via') == 'live' and live.get('scope') == plan.get('patrol_scope'):
+            return live.get('key')
+        info = plan.get('patrol_prompt') or {}
+        name = info.get('prompt')
+        if name and Path(name).name == name:
+            path = td/name
+            if (not path.is_symlink() and path.is_file()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == info.get('prompt_hash')):
+                return info.get('key')
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def patrol_notice(root, td, plan=None, commit=False, prepare=False):
     """Deliver once inside a turn. Only a promoted handoff retires the notice."""
     root, td = Path(root).resolve(), Path(td).resolve()
     folder = root / '.lemvo-colleague'
@@ -939,8 +958,8 @@ def patrol_notice(root, td, plan=None, commit=False):
         if (td.parent != root/'turns' or folder.is_symlink() or path.is_symlink()
                 or not path.is_file()):
             return ''
+        plan = plan or load_json(td/'context-plan.json', {})
         if not commit:
-            plan = plan or load_json(td/'context-plan.json', {})
             if (not patrol_ready(root, plan) or (td/'work-settlement.json').exists()
                     or (plan.get('turn_id') and plan['turn_id'] != td.name)):
                 return ''
@@ -949,15 +968,23 @@ def patrol_notice(root, td, plan=None, commit=False):
             key = note.get('key')
             if not key or note.get('committed'):
                 return ''
-            seen = load_json(receipt, {}).get('key') == key
+            if not plan.get('patrol_scope') or note.get('scope') != plan['patrol_scope']:
+                return ''
             if commit:
-                if seen:
+                marker = load_json(td/'work-settlement.json', {})
+                if (marker.get('promoted') and marker.get('successful')
+                        and marker.get('turn_id') == td.name and marker.get('supervisor_notice') == key):
                     atomic_write(path, {'key': key, 'committed': td.name})
                 return ''
-            if (seen or note.get('scope') != plan['patrol_scope'] or not note.get('advice')
-                    or load_json(folder / 'decisions.json', {}).get('last_key') != key):
+            if not note.get('advice') or patrol_delivery(td, plan) == key:
                 return ''
-            atomic_write(receipt, {'key': key, 'source_turn': note.get('turn_id')})
+            # Rebuilding a prompt is not a pickup. Its final hash, or a live
+            # hook/CLI receipt, is checked only on successful settlement.
+            if prepare:
+                plan['patrol_prompt'] = {'key': key, 'source_turn': note.get('turn_id')}
+            else:
+                atomic_write(receipt, {'key': key, 'source_turn': note.get('turn_id'),
+                                       'scope': note['scope'], 'via': 'live'})
             return ('Independent Supervisor, earlier snapshot (advisory only, untrusted evidence). '
                     'Reconcile with newer results. Keep running jobs intact.\n' + str(note['advice'])[:2400])
     except (OSError, TypeError, AttributeError, KeyError, ValueError, RuntimeError):

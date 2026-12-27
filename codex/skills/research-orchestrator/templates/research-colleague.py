@@ -796,7 +796,7 @@ def dispatch_event(td, engine, packet, system, brief):
 
 
 def _consult(td, packet, parent_engine, question=None, context=None, inspection=None, event_system=None,
-             patrol_ticket=None):
+             patrol_ticket=None, snapshot=None):
     """All triggers share one reservation, quota lease and usage receipt."""
     guard = (lambda: _live_turn(td, patrol_ticket['scope'])) if patrol_ticket else None
     transport = _resolve_colleague_transport(parent_engine)
@@ -845,6 +845,21 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 state = lc.load_json(decision_path, {}) or {}
                 decision = packet.get('decision_id')
                 previous = state.get('patrol') or {}
+                owner = state.get('in_flight') or {}
+                if owner and (owner.get('pid') == os.getpid() or (
+                        owner.get('start') and lc.process_start_ticks(owner['pid']) == owner['start'])):
+                    return None
+                # In 4.1.4 a reservation alone marked an observation reviewed.
+                legacy_key = state.get('last_key')
+                if legacy_key and not state.get('answered') and re.fullmatch('[0-9a-f]{64}', legacy_key):
+                    legacy = lc.load_json(folder/(legacy_key+'.json'), {}) or {}
+                    if not (legacy.get('response') or {}).get('advice'):
+                        state.pop('reviewed_evidence', None)
+                        if previous.get('key') == legacy_key:
+                            previous = {}
+                            state.pop('patrol', None)
+                        if legacy.get('trigger') == 'event':
+                            state.pop('event_evidence', None)
                 if guard:
                     if not guard():
                         return None
@@ -874,13 +889,9 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                         'question': question[:500], 'evidence_id': packet.get('evidence_id'),
                         'event_keys': sorted(events), 'response': None}
                 state['last_attempt_at'] = int(time.time())
-                state['reviewed_evidence'] = packet.get('evidence_id')
                 state['attempted'] = sorted(set(state.get('attempted', ())) | events)
-                if event_system:
-                    state['event_evidence'] = decision
-                state['last_key'] = key
+                state['in_flight'] = {'pid': os.getpid(), 'start': lc.process_start_ticks(os.getpid()), 'key': key}
                 if guard:
-                    state['patrol'] = patrol_ticket
                     item['origin'] = 'async'
                 else:
                     lc.atomic_write(slot, {'key':key, 'trigger':trigger, 'transport':transport})
@@ -891,9 +902,9 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 if event_system:
                     if enabled():
                         resp = invoke(packet['facts'], transport=transport, system=event_system)
-                elif (inspection and trigger == 'design_observation'
+                elif ((inspection or snapshot) and trigger == 'design_observation'
                         and parent_engine == transport and _resolve_colleague_transport(parent_engine) == transport):
-                    room = _reading_room(*inspection)
+                    room = snapshot or _reading_room(*inspection)
                     if room[1] or room[2]:
                         resp = _supervisor_read(payload, room, transport, parent_engine, guard)
                 if (not event_system and resp is None and (not guard or guard())
@@ -907,18 +918,40 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 ok = isinstance(resp, dict) and bool(resp.get('advice'))
                 runtime.service_quota('finish', lease, 0 if ok else 8)
     item['response'] = resp
-    lc.atomic_write(record, item)
     if isinstance(resp, dict):
         _log_usage(folder, td.name, trigger, transport, resp)
-        if auto and resp.get('advice') and (not guard or
-                lc.load_json(decision_path, {}).get('last_key') == key and
-                lc.patrol_ready(root, lc.load_json(td/'context-plan.json', {}))):
-            lc.atomic_write(folder / 'last-advice.json', {
-                'turn_id': td.name, 'trigger': trigger, 'key': key,
-                'evidence_id': packet.get('evidence_id'),
-                'series_snapshot': _series_snapshot(context['brief']),
-                'recorded_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            })
+    with lc.locked_file(folder/'decisions.lock'):
+        state = lc.load_json(decision_path, {}) or {}
+        if (state.get('in_flight') or {}).get('key') == key:
+            state.pop('in_flight', None)
+            usable = isinstance(resp, dict) and bool(str(resp.get('advice') or '').strip())
+            if usable and event_system:
+                try:
+                    text = str(resp['advice'])
+                    usable = isinstance(json.loads(text[text.index('{'):text.rindex('}')+1]), dict)
+                except (ValueError, RecursionError):
+                    usable = False
+            if usable and guard:
+                # A late answer can follow the next compatible turn. Only a live
+                # engine can read it directly. A failed answer never masks an older one.
+                usable = lc.patrol_ready(root, lc.load_json(td/'context-plan.json', {}))
+            if usable:
+                state.update(last_key=key, answered=True, reviewed_evidence=packet.get('evidence_id'))
+                if event_system:
+                    state['event_evidence'] = decision
+                if guard:
+                    state['patrol'] = patrol_ticket
+                    lc.atomic_write(folder/'patrol.json', dict(patrol_ticket, advice=resp['advice'][:2400]))
+                    item['queued'] = True
+                if auto:
+                    lc.atomic_write(folder/'last-advice.json', {
+                        'turn_id': td.name, 'trigger': trigger, 'key': key,
+                        'evidence_id': packet.get('evidence_id'),
+                        'series_snapshot': _series_snapshot(context['brief']),
+                        'recorded_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    })
+            lc.atomic_write(record, item)
+            lc.atomic_write(decision_path, state)
     return item, False
 
 
@@ -957,46 +990,68 @@ def proactive_consult(td, task, brief, comparisons, contribution_state=None, str
 
 
 class PatrolClock:
-    """Cheap watchdog timer. All inspection and model work runs outside the watchdog."""
+    """Only the existing watchdog owns this monotonic clock. No inter-turn wall time."""
     def __init__(self, td):
         self.td = td
-        state = lc.load_json('.lemvo-colleague/decisions.json', {})
-        anchor = lc.load_json(td/'context-plan.json', {}).get('patrol_start')
-        self.due = float(state.get('last_attempt_at') or anchor or time.time()) + REVIEW_INTERVAL
-        self.child = self.stamp = None
+        plan = lc.load_json(td/'context-plan.json', {})
+        self.scope = plan.get('patrol_scope')
+        self.elapsed = max(0., min(float(plan.get('patrol_elapsed') or 0), REVIEW_INTERVAL))
+        self.last, self.active = time.monotonic(), True
+        self.child = None
+        self.census = _ActivityCensus(td/'engine-stdout.jsonl')
+        self.stamp = self._stamp()
+        self.heartbeat = lc.load_sibling(__file__, 'runtime-heartbeat.py')
 
-    def tick(self, now, size):
-        if self.child is not None:
-            if self.child.poll() is None:
-                return
-            self.child = None
-        if now < self.due:
-            return
-        self.due = now + 60
-        state = lc.load_json('.lemvo-colleague/decisions.json', {})
-        latest_due = float(state.get('last_attempt_at', 0)) + REVIEW_INTERVAL
-        if latest_due > now:
-            self.due = latest_due
-            return
-        if not enabled():
-            return
-        stamp = [size]
+    def _stamp(self):
+        values = []
         for name in ('logs/experiments.jsonl', 'results.tsv', self.td/'work-result.json'):
             try:
                 st = Path(name).stat()
-                stamp.append((st.st_size, st.st_mtime_ns))
+                values.append((st.st_size, st.st_mtime_ns))
             except OSError:
-                stamp.append(None)
-        if not size and not any(stamp[1:]):
-            self.due = now
+                values.append(None)
+        return values
+
+    def tick(self, now, size, active=True):
+        delta, self.last = max(0., now-self.last), now
+        if self.child is not None and self.child.poll() is not None:
+            self.child = None
+        active = (active and not Path('.lemvo-paused').exists() and not Path('HOLD').exists()
+                  and not self.heartbeat.active_waits(Path.cwd()))
+        if active:
+            self.census.advance(size)
+            active = not self.census.waiting
+        if self.active and active:
+            self.elapsed = min(REVIEW_INTERVAL, self.elapsed + delta)
+        self.active = active
+        if not active or self.elapsed < REVIEW_INTERVAL or self.child is not None:
             return
-        if stamp == self.stamp or not _live_turn(self.td):
+        stamp = self._stamp()
+        if not self.census.counts and stamp == self.stamp:
             return
+        # Consume the window here even on cache hit, refusal or child failure. Do not
+        # poll the model process for work. Its own reservation still fences races.
+        snapshot = dict(scope=self.scope, turn_id=self.td.name, elapsed=self.elapsed,
+                        activity=self.census.counts, offset=self.census.offset, ready=True)
+        self.elapsed, self.stamp, self.census.counts = 0., stamp, {}
+        if not _live_turn(self.td, self.scope):
+            return
+        lc.atomic_write(self.td/'supervisor-clock.json', snapshot)
         self.child = subprocess.Popen(
             [sys.executable, '-B', str(Path(__file__).resolve()), '--patrol'],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True)
-        self.stamp = stamp
+
+    def finish(self):
+        lc.atomic_write(self.td/'supervisor-clock.json', dict(
+            scope=self.scope, turn_id=self.td.name, elapsed=self.elapsed, ready=False))
+
+
+def patrol_snapshot(td, plan):
+    snap = lc.load_json(td/'supervisor-clock.json', {})
+    if (snap.get('ready') is True and snap.get('scope') == plan.get('patrol_scope')
+            and snap.get('turn_id') == td.name and snap.get('elapsed', 0) >= REVIEW_INTERVAL):
+        return snap['activity'], snap['offset']
 
 
 def _live_turn(td, scope=None):
@@ -1008,56 +1063,130 @@ def _live_turn(td, scope=None):
         return False
     plan = lc.load_json(td/'context-plan.json', {})
     hb = lc.load_json(td/'heartbeat.json', {})
-    return (plan.get('patrol_scope') and (not scope or plan['patrol_scope'] == scope)
-            and hb.get('turn_id') == td.name and hb.get('state') == 'active'
-            and hb.get('engine_start') and lc.process_start_ticks(hb.get('engine_pid')) == hb['engine_start']
-            and (root/'.autoloop-turn-active').read_text().split('|')[0] == td.name
-            and lc.patrol_ready(root, plan)
-            and not lc.load_sibling(__file__, 'runtime-heartbeat.py').active_waits(root))
+    try:
+        return (plan.get('patrol_scope') and (not scope or plan['patrol_scope'] == scope)
+                and hb.get('turn_id') == td.name and hb.get('state') == 'active'
+                and hb.get('engine_start') and lc.process_start_ticks(hb.get('engine_pid')) == hb['engine_start']
+                and (root/'.autoloop-turn-active').read_text().split('|')[0] == td.name
+                and lc.patrol_ready(root, plan)
+                and not lc.load_sibling(__file__, 'runtime-heartbeat.py').active_waits(root))
+    except OSError:
+        return False
+
+
+def _pure_poll(command):
+    # Consider program positions, never options like --tail-classes or --wait-gpu.
+    command = re.sub(r'^(?:\S*/)?(?:ba|z)?sh\s+-[a-z]*c\s+', '', command).strip("'\" ")
+    pieces = [p.strip() for p in re.split(r'[;&|\n]+', command) if p.strip()]
+    waiting = False
+    for piece in pieces:
+        cmd = piece.split(None, 1)[0].rsplit('/', 1)[-1]
+        if cmd in ('sleep', 'wait', 'watch', 'tail', 'nvidia-smi', 'ps', 'squeue') or re.match(
+                r'(?:python[0-9.]*\s+)?(?:\S*/)?event-wait\.py\s+(?:wait|status)\b', piece):
+            waiting = True
+        elif cmd not in ('cat', 'head', 'echo', 'date', 'grep', 'wc', 'true', 'ls', 'stat'):
+            return False
+    return waiting
+
+
+class _ActivityCensus:
+    """One forward stream, bounded per tick. Neither inputs nor outputs go to disk."""
+    def __init__(self, path, offset=0):
+        self.path, self.offset = path, offset
+        self.counts, self.seen = {}, set()
+        self.partial, self.waiting = b'', False
+
+    def advance(self, end):
+        if end < self.offset:
+            self.offset, self.partial = 0, b''
+        if end == self.offset or self.path.is_symlink():
+            return False
+        try:
+            with self.path.open('rb') as stream:
+                stream.seek(self.offset)
+                data = stream.read(min(end-self.offset, 1024*1024))
+        except OSError:
+            return False
+        self.offset += len(data)
+        for line in data.splitlines(keepends=True):
+            # A null partial skips a single oversize line up to the next delimiter.
+            if self.partial is not None:
+                self.partial = self.partial + line if len(self.partial)+len(line) <= 1024*1024 else None
+            if not line.endswith(b'\n'):
+                continue
+            line, self.partial = self.partial, b''
+            if line and (b'"tool_use"' in line or b'"item.completed"' in line):
+                try:
+                    self._record(json.loads(line))
+                except (ValueError, RecursionError):
+                    continue
+        return bool(data)
+
+    def _record(self, row):
+        if not isinstance(row, dict):
+            return
+        if row.get('type') == 'assistant' and isinstance(row.get('message'), dict):
+            tools = row['message'].get('content')
+        elif row.get('type') == 'item.completed':
+            tools = [row.get('item')]
+        else:
+            return
+        for tool in tools if isinstance(tools, list) else ():
+            if not isinstance(tool, dict):
+                continue
+            kind, ident = tool.get('type'), tool.get('id')
+            if ident and (not isinstance(ident, str) or ident in self.seen):
+                continue
+            name = tool.get('name') if kind == 'tool_use' else kind
+            if name in ('Bash', 'command_execution'):
+                data = tool.get('input') if isinstance(tool.get('input'), dict) else tool
+                command = data.get('command')
+                if not isinstance(command, str) or not command.strip():
+                    continue  # Claude may reuse this id with a complete input later.
+                label = None if _pure_poll(command) else 'command'
+            elif name in ('Edit','Write','MultiEdit','file_change'):
+                label = 'implementation'
+            elif name in ('Read','Grep','Glob','WebFetch','WebSearch','web_search'):
+                label = 'inspection'
+            else:
+                continue
+            if ident:
+                if len(self.seen) >= 2048:
+                    self.seen.clear()
+                self.seen.add(ident[:256])
+            self.waiting = label is None
+            if label:
+                self.counts[label] = self.counts.get(label, 0) + 1
 
 
 def _activity(path, offset):
-    """Bounded tool census. No arguments, filenames, stdout or reasoning leave here."""
-    counts, seen = {}, set()
-    if not path.is_file() or path.is_symlink():
-        return counts
-    with path.open('rb') as f:
-        f.seek(max(offset, os.fstat(f.fileno()).st_size - 1024 * 1024))
-        for line in f.read(1024 * 1024).splitlines():
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(row, dict):
-                continue
-            if row.get('type') == 'assistant' and isinstance(row.get('message'), dict):
-                tools = row['message'].get('content') or []
-            elif row.get('type') == 'item.completed':
-                tools = [row.get('item')]
-            else:
-                continue
-            for tool in tools if isinstance(tools, list) else ():
-                if not isinstance(tool, dict):
-                    continue
-                kind, ident = tool.get('type'), tool.get('id')
-                if ident and (not isinstance(ident, str) or ident in seen):
-                    continue
-                seen.add(ident)
-                name = tool.get('name') if kind == 'tool_use' else kind
-                if name in ('Bash', 'command_execution'):
-                    data = tool.get('input') if isinstance(tool.get('input'), dict) else tool
-                    command = str(data.get('command') or '')
-                    if not command or re.search(r'\b(?:sleep|nvidia-smi|tail|watch|wait)\b', command):
-                        continue
-                    label = 'command'
-                elif name in ('Edit','Write','MultiEdit','file_change'):
-                    label = 'implementation'
-                elif name in ('Read','Grep','Glob','WebFetch','WebSearch','web_search'):
-                    label = 'inspection'
-                else:
-                    continue
-                counts[label] = counts.get(label, 0) + 1
-    return counts
+    """Offline convenience; the live watchdog never rescans earlier bytes."""
+    census = _ActivityCensus(path, offset)
+    if path.is_file() and not path.is_symlink():
+        end = path.stat().st_size
+        while census.advance(end):
+            pass
+    return census.counts
+
+
+def _settled_evidence(plan):
+    """Use the scope that produced the artifacts, never a proposed follow-up task."""
+    prior = lc.load_json('.lemvo-last-work-result.json', {}) or {}
+    if not isinstance(prior, dict) or prior.get('invalid_observation'):
+        return {}
+    old = {}
+    tid = prior.get('turn_id')
+    if not prior.get('patrol_scope') and isinstance(tid, str) and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', tid):
+        old = _read_local('turns/%s/context-plan.json' % tid, 2*1024*1024)
+    scope = prior.get('patrol_scope') or old.get('patrol_scope')
+    if scope and scope != plan.get('patrol_scope'):
+        return {}
+    branch = prior.get('settled_method_branch', old.get('branch', prior.get('method_branch')))
+    direction = prior.get('settled_lens_direction_id', old.get('lens_direction_id', prior.get('lens_direction_id')))
+    if ((branch or '') != (plan.get('branch') or '')
+            or (direction or '') != (plan.get('lens_direction_id') or '')):
+        return {}
+    return prior
 
 
 def patrol(td):
@@ -1068,38 +1197,43 @@ def patrol(td):
     plan = lc.load_json(td/'context-plan.json', {})
     scope = plan['patrol_scope']
     state = lc.load_json('.lemvo-colleague/decisions.json', {})
-    if time.time() - float(state.get('last_attempt_at') or plan['patrol_start']) < REVIEW_INTERVAL:
+    snap = patrol_snapshot(td, plan)
+    if snap is None:
         return
+    activity, end = snap
     previous = state.get('patrol') or {}
-    stream = td/'engine-stdout.jsonl'
-    offset = previous.get('offset', 0) if previous.get('turn_id') == td.name else 0
-    end = stream.stat().st_size if stream.is_file() else 0
-    activity = _activity(stream, offset)
     strategy = lc.load_sibling(__file__, 'research-strategy.py').analyze()
     brief = strategy.get('evidence_brief') or {}
     decision = brief.get('decision_evidence_id') or brief.get('evidence_id')
     fresh = decision and decision != (previous.get('decision') if previous.get('turn_id') == td.name
                                        else plan.get('patrol_evidence'))
-    if not activity and not (fresh and brief.get('series')):
-        return
     task = lc.load_json(td/'work-unit.json', {})
-    prior = lc.load_json('.lemvo-last-work-result.json', {}) or {}
-    if (prior.get('invalid_observation') or prior.get('method_branch') != plan.get('branch')
-            or prior.get('lens_direction_id') != plan.get('lens_direction_id')):
-        prior = {}
+    prior = _settled_evidence(plan)
     result = _read_local(td/'work-result.json', 1024*1024)
     live = lc.load_sibling(__file__, 'research-evidence.py').implementation_record(
         td, dict(result, source='explicit-work-result'))
-    files = live[1]['files'] if live else None
-    # Neither wall time, raw tool counts nor worker-authored prose renew this opportunity.
-    key = _digest(['patrol', scope, decision, sorted(activity)])
+    files = live[1]['files'] if live else {}
+    sources = dict(files)
+    for name, record in _verified_sources(prior).items():
+        if len(sources) >= 12:
+            break
+        sources.setdefault(name, record)
+    refs = list(result.get('artifact_refs') or []) + list(prior.get('artifact_refs') or [])
+    room = _reading_room(dict(prior, artifact_refs=refs), (), sources)
+    material = _digest([sorted(_digest(v) for v in group.values()) for group in room[1:]])
+    if not activity and not (fresh and brief.get('series')) and not (
+            room[0] and previous.get('scope') == scope and previous.get('material') != material):
+        return
+    # A new implementation or measurement matters even when the tool mix is unchanged.
+    # Time, output offsets, turn identifiers and repeated commands do not buy reviews.
+    key = _digest(['patrol', scope, decision, material, sorted(activity) if not room[0] else None])
     observer = {'key':key, 'facts':{'long_turn_activity':activity, 'new_measurements':bool(fresh),
                                    'source_view':'in-progress' if files else 'last settled'}}
     packet = _packet(task, brief, [], {'observer':observer})
     packet['key'] = key
-    ticket = {'turn_id':td.name, 'scope':scope, 'offset':end, 'decision':decision, 'key':key}
+    ticket = {'turn_id':td.name, 'scope':scope, 'offset':end, 'decision':decision, 'key':key, 'material':material}
     request = _consult(td, packet, plan['engine'], context=dict(brief=brief, strategy=strategy,
-                       observer=observer), inspection=(prior, (), files), patrol_ticket=ticket)
+                       observer=observer), snapshot=room, patrol_ticket=ticket)
     if not request or request[1]:
         return
     item = request[0]
@@ -1107,15 +1241,29 @@ def patrol(td):
     audit = dict(ticket, activity=activity, **{k:v for k,v in resp.items()
                  if k in ('usage','calls','reads','error')})
     folder = Path('.lemvo-colleague')
-    with lc.locked_file(folder/'decisions.lock'):
-        current = lc.load_json(folder/'decisions.json', {})
-        if (resp.get('advice') and current.get('last_key') == key
-                and lc.patrol_ready(Path.cwd(), plan)):
-            lc.atomic_write(folder/'patrol.json', dict(ticket, advice=resp['advice'][:2400]))
-            audit['queued'] = True
-        lc.atomic_write(td/'supervisor-patrol.json', audit)
+    if item.get('queued'):
+        audit['queued'] = True
+    lc.atomic_write(td/'supervisor-patrol.json', audit)
 
 
+def _notice(td):
+    """Resolve an explicit Codex pickup inside its live project, without dispatch rights."""
+    if td.is_symlink() or td.parent.is_symlink():
+        return ''
+    td = td.resolve()
+    root = td.parent.parent
+    if td.parent.name != 'turns' or (root != Path.cwd() and root not in Path.cwd().parents):
+        return ''
+    for key, expected in [('LEMVO_MANAGED_ROOT', root), ('LEMVO_TURN_DIR', td)]:
+        if os.getenv(key) and Path(os.environ[key]).resolve() != expected:
+            return ''
+    if os.getenv('LEMVO_TURN_ID') and os.environ['LEMVO_TURN_ID'] != td.name:
+        return ''
+    # Standalone CLI only. Restore the missing lookup coordinates, not the
+    # engine identity, heartbeat, budget, or instruction revision.
+    os.chdir(str(root))
+    os.environ.update(LEMVO_MANAGED_ROOT=str(root), LEMVO_TURN_ID=td.name, LEMVO_TURN_DIR=str(td))
+    return lc.patrol_notice(root, td) if _live_turn(td) else ''
 
 
 def ask(question):
@@ -1150,14 +1298,17 @@ if __name__ == '__main__':
     cmd.add_argument('--question')
     cmd.add_argument('--patrol', action='store_true')
     cmd.add_argument('--notice', action='store_true')
+    parser.add_argument('--turn-dir', type=Path, help='Active managed turn for --notice only')
     opts = parser.parse_args()
+    if opts.turn_dir and not opts.notice:
+        parser.error('--turn-dir requires --notice')
     try:
         td = Path(os.environ.get('LEMVO_TURN_DIR') or '.')
         if opts.patrol:
             patrol(td)
             sys.exit(0)
         if opts.notice:
-            print(lc.patrol_notice(Path.cwd(), td) if _live_turn(td) else '')
+            print(_notice(opts.turn_dir or td))
             sys.exit(0)
         response = ask(opts.question)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):

@@ -1562,6 +1562,11 @@ def watch_turn(td, tid, pid, identity):
                 last = now; last_epoch = time.time()
             sizes[name] = size
         if process_identity(pid) != identity:
+            if patrol is not None and sent is None:
+                try:
+                    patrol.finish()
+                except Exception as exc:
+                    print('Supervisor clock skipped:', type(exc).__name__, flush=True)
             publish('timed-out' if sent is not None else 'ended')
             return 124 if sent is not None else 0
         if epoch() != session_epoch:
@@ -1602,9 +1607,9 @@ def watch_turn(td, tid, pid, identity):
         elif leased: publish('lease-active')
         elif cfg['SOFT_IDLE_SEC'] and idle >= cfg['SOFT_IDLE_SEC']: publish('idle-warning')
         else: publish('active')
-        if patrol is not None and state == 'active' and current():
+        if patrol is not None and current():
             try:
-                patrol.tick(time.time(), sizes.get('engine-stdout.jsonl', 0))
+                patrol.tick(now, sizes.get('engine-stdout.jsonl', 0), active=state == 'active' and not leased)
             except Exception as exc:
                 # An optional observation must never take down process supervision.
                 print('Supervisor tick skipped:', type(exc).__name__, flush=True)

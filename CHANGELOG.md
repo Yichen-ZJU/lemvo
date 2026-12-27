@@ -1,3 +1,9 @@
+# 4.1.5 - 2026-12-28
+
+- The existing Supervisor follows the settled research scope across turns. It can inspect retained code and measurements without a proposed next task, and recognizes changed implementations.
+- Active time carries across compatible handoffs. The watchdog reads tool events incrementally and excludes waits. A failed review no longer consumes a worker question or hides an earlier reply.
+- Codex can locate the live turn for a one-time pickup. Rebuilding a prompt preserves unread advice until successful delivery.
+
 # 4.1.4 - 2026-12-28
 
 - The existing Supervisor can review an active research turn in a separate process. It shares the project reservation, evidence history, model route and quota with handoff reviews. Waiting alone costs no model calls.
