@@ -285,7 +285,7 @@ class Lemvo382UpgradeTests(unittest.TestCase):
         }), mock.patch.object(peer, 'invoke', return_value={'advice': 'Test label-free margin routing on discordant items.', 'usage': {'input_tokens': 120}}) as col_mock:
             # Make sure work-unit loads our patched peer module
             wu._MOD_CACHE[str((T / 'research-colleague.py').resolve())] = peer
-            plan = wu.prepare(td, src, out_prompt, engine='claude')
+            plan = wu.prepare(td, src, out_prompt, engine='claude', run_pi_arbiter=True)
             prompt = out_prompt.read_text(encoding='utf-8')
             self.assertIn('EVIDENCE-TO-DESIGN HANDOFF', prompt)
             self.assertIn('lemvo-lens.py collide', prompt)
@@ -307,7 +307,7 @@ class Lemvo382UpgradeTests(unittest.TestCase):
             out_prompt2 = td2 / 'prompt.txt'
             os.environ['LEMVO_TURN_ID'] = td2.name
             os.environ['LEMVO_TURN_DIR'] = str(td2)
-            plan2 = wu.prepare(td2, src2, out_prompt2, engine='claude')
+            plan2 = wu.prepare(td2, src2, out_prompt2, engine='claude', run_pi_arbiter=True)
             self.assertTrue(plan2.get('colleague_cached'))
             self.assertEqual(col_mock.call_count, 1)
 

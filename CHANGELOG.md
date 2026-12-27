@@ -1,3 +1,8 @@
+# 4.1.3 - 2026-12-28
+
+- One Supervisor for unattended work. Both event handling and scientific review default on independently of worker delegation. The primary launcher runs in a fresh context. Use `LEMVO_SUPERVISOR_MODE=off` to disable both. Legacy `LEMVO_COLLEAGUE` settings no longer disable reviews or redirect code to another provider.
+- Optional `supervisor_request` in a settled work result shares the next eligible decision with automatic signals. Event and research paths now use one reservation, quota check and usage journal. No additional wake or training control.
+
 # 4.1.2 - 2026-12-28
 
 - Lens can recover local survey material after a proposal, including when invoked through a Python wrapper. Empty lookups and failures are visible separately from delivered references.

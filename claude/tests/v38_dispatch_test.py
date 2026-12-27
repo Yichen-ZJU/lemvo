@@ -72,11 +72,11 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn('prior opinion', p.read_text())
         w.atomic(self.t/'context-plan.json', dict(colleague_packet=str(p)))
 
-    def test_off_by_default_and_reuse(self):
+    def test_one_switch_and_reuse(self):
         self.offer()
         with mock.patch.object(peer, 'invoke', return_value={'advice': 'Try Y'}) as call:
-            self.assertIsNone(peer.ask('why?'))
-            os.environ['LEMVO_COLLEAGUE'] = 'claude'
+            with mock.patch.dict(os.environ, LEMVO_SUPERVISOR_MODE='off'):
+                self.assertIsNone(peer.ask('why?'))
             with mock.patch.dict(os.environ, LEMVO_QUOTA_PROBE='1'):
                 self.assertIsNone(peer.ask('why?'))
             self.assertEqual(peer.ask('why?'), {'advice': 'Try Y'})

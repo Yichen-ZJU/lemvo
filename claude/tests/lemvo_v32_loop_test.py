@@ -1003,8 +1003,9 @@ class LemvoV32LoopTests(unittest.TestCase):
         td_live = self.root / 'turns/t_live_pre'
         work.prepare(td_live, self.input, td_live / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=False)
 
-        orig_cli = work._invoke_readonly_cli
-        def _concurrent_cli(engine, prompt, timeout, err_log):
+        peer = work._lc.load_sibling(work.__file__, 'research-colleague.py', work._MOD_CACHE)
+        def _concurrent_cli(packet, transport, system):
+            prompt = system
             if 'Event-Driven Research Supervisor' not in prompt:
                 return {'decision': 'CONTINUE', 'reason': 'ok'}, {}
             (td_live / 'progress.json').write_text(json.dumps({
@@ -1017,14 +1018,12 @@ class LemvoV32LoopTests(unittest.TestCase):
                 'status': 'completed', 'summary': 'Implemented encoder', 'artifact_refs': ['src/enc.py'], 'metrics': [], 'limitations': [],
             }), encoding='utf-8')
             work.settle(td_live, 0, '.autoloop-session-id')
-            return {'action': 'REASSIGN_ACTION', 'next_action': 'Stale directive', 'expected_deliverable': 'X'}, {}
+            return {'advice': json.dumps({'action': 'REASSIGN_ACTION', 'next_action': 'Stale directive', 'expected_deliverable': 'X'})}
 
-        work._invoke_readonly_cli = _concurrent_cli
-        try:
+        with mock.patch.object(peer, 'invoke', side_effect=_concurrent_cli) as call:
             td_race = self.root / 'turns/t_race'
             plan_race = work.prepare(td_race, self.input, td_race / 'prompt.md', 'codex', '.autoloop-session-id', run_pi_arbiter=True)
-        finally:
-            work._invoke_readonly_cli = orig_cli
+            self.assertEqual(call.call_count, 1)
         self.assertFalse(plan_race['supervisor_invoked'])
         self.assertFalse(work.SUPERVISOR_LOG.exists())
         self.assertFalse(work.SUPERVISOR_STATE.exists())
@@ -2124,7 +2123,7 @@ class LemvoV32LoopTests(unittest.TestCase):
             })
         (self.root / 'logs/experiments.jsonl').write_text('\n'.join(json.dumps(r) for r in exp_rows) + '\n', encoding='utf-8')
         snap = strategy.analyze(self.root)
-        self.assertEqual(snap['strategy_version'], '4.1.2')
+        self.assertEqual(snap['strategy_version'], '4.1.3')
         self.assertEqual(snap['effective_idea_checkpoint_mode'], 'advisory')
         self.assertEqual(snap['pi_arbiter_mode'], 'off')
         self.assertFalse(snap['ideation_tournament_enabled'])

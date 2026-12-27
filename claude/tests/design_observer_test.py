@@ -36,7 +36,7 @@ class ObserverTests(unittest.TestCase):
         ctx = mock.patch.dict(w._MOD_CACHE, {str(h.T/'research-colleague.py'): peer})
         ctx.start()
         self.addCleanup(ctx.stop)
-        os.environ['LEMVO_COLLEAGUE'] = 'auto'
+        self.dispatch = True
         ctx = mock.patch.object(peer, 'invoke', return_value=dict(advice='Read the actual waveform.',usage={'input_tokens':123}))
         call = ctx.start()
         self.addCleanup(ctx.stop)
@@ -78,15 +78,15 @@ class ObserverTests(unittest.TestCase):
         self.assertNotIn('DESIGN OBSERVATION', prompt)
         self.assertEqual(call.call_count,1)
 
-    def test_inline_reports_local_only(self):
+    def test_inline_includes_independent_review(self):
         h.put('x.json',dict(contrast_pairs=[pair(),pair(right='b',expect='input_equal')]))
         self.previous(['x.json'])
         call=self.patch()
         Path('.lemvo-delegation').write_text('inline')
         _,plan,prompt=self.prepare('b')
         self.assertIn('identical inputs with different targets',prompt)
-        self.assertNotIn('colleague_packet',plan)
-        self.assertEqual(call.call_count,0)
+        self.assertIn('colleague_packet',plan)
+        self.assertEqual(call.call_count,1)
 
     def test_stale_or_wrong_scope_never_revives_conclusion(self):
         self.previous(concrete_delta='Reservoir sampling',invalid_observation=True)

@@ -4636,7 +4636,7 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
 
     if not (observer or brief.get('series') or brief.get('notable_contrasts') or comparisons):
         return
-    if not run_supervisor and not os.getenv('LEMVO_COLLEAGUE'):
+    if not run_supervisor:
         return
     if not peer._resolve_colleague_transport(engine):
         return
@@ -4654,6 +4654,9 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
     key = str((load(path, {}) or {}).get('key') or '')
     record = Path('.lemvo-colleague') / (key + '.json')
     if not record.is_file():
+        if observer and observer.get('worker_question'):
+            parts.append('Supervisor request noted. No additional review available for these observations.')
+            return
         parts.append('If an independent perspective would change your next decision, ask the Supervisor '
                      'a neutral question with python3 %s/research-colleague.py --question "...". '
                      'Advice only. Continue if unavailable.' % tools_dir)
@@ -4662,6 +4665,8 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
     plan['supervisor_research'] = review or {'mode':'consultation',
         'status':'delivered' if advice else 'unavailable'}
     plan['supervisor_invoked'] = True
+    plan['supervisor_trigger'] = ('worker_request' if (observer or {}).get('worker_question')
+                                  else (advice or {}).get('trigger') or 'research')
     if not advice:
         return
     cached = bool(advice.get('cached'))
@@ -4691,14 +4696,15 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
 
 
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
-                              discovery_due=False, reviewed=False, display_delivery=None):
+                              discovery_due=False, reviewed=False, display_delivery=None, worker_question=''):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None
     kind_low = str(branch_kind or '').lower()
     if phase.lower() in ('confirmation', 'replication', 'reproduction') or kind_low in ('confirmation', 'replication', 'reproduction'):
         return None
-    if isinstance(strategy, dict) and str(strategy.get('supervisor_mode') or 'event_driven').lower() == 'off':
+    peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
+    if not peer.enabled(strategy):
         return None
 
     sv_state = load(SUPERVISOR_STATE, {})
@@ -4928,6 +4934,8 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         }
         if isinstance(strategy, dict) and ((strategy.get('direction_frontier') or {}).get('exists')):
             packet['direction_frontier'] = _compact_frontier(frontier)
+        if worker_question:
+            packet['worker_question'] = worker_question
         atomic(td / 'supervisor-packet.json', packet)
         prompt_txt = (
             'You are the Event-Driven Research Supervisor. You have clean context (no conversational drift).\n'
@@ -4953,8 +4961,14 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
         if mock_spec:
             verdict = _load_mock_json(mock_spec)
         else:
-            timeout_sec = max(15, int(os.environ.get('LEMVO_SUPERVISOR_TIMEOUT_SEC') or 120))
-            verdict, usage = _invoke_readonly_cli(engine, prompt_txt, timeout_sec, td / 'supervisor-error.log')
+            try:
+                verdict, usage = peer.dispatch_event(td, engine, packet, prompt_txt.split(
+                    'SUPERVISOR_PACKET_JSON:', 1)[0], (strategy or {}).get('evidence_brief') or {})
+            except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                atomic(td / 'supervisor-error.log', type(exc).__name__)
+                return None
+            if not peer.enabled(strategy):
+                return None
 
     if not isinstance(verdict, dict) or verdict.get('action') not in VALID_SUPERVISOR_ACTIONS:
         return None
@@ -5375,10 +5389,27 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     discovery_due = bool(disc_candidate and not active_job_running)
     # Explicit user and protocol work stay in charge. Resolve the Discovery
     # request before optional reviews or blueprints can rewrite the assignment.
-    supervisor_verdict = None if not auto_research else _run_supervisor_if_needed(
+    # Both triggers obey the same operator policy. Delegation only applies to
+    # the worker's team. A review request is a lead, never a new wake or order.
+    supervisor_on = False
+    if auto_research:
+        try:
+            supervisor_on = _lc.load_sibling(
+                __file__, 'research-colleague.py', _MOD_CACHE).enabled(strategy)
+        except (OSError, ImportError, SyntaxError, AttributeError):
+            # A partial upgrade should not block result collection.
+            atomic(td / 'supervisor-error.log', 'Supervisor component unavailable')
+    worker_question = ''
+    if supervisor_on and not stale_by_version and isinstance(last, dict) and last.get('supervisor_request'):
+        old_branch = last.get('settled_method_branch') or last.get('method_branch')
+        direction = _ev.obj((strategy or {}).get('direction_frontier')).get('active_direction_id')
+        if (not last.get('invalid_observation') and _current_handoff(last, delivery['invalid_ids']) is last
+                and (not old_branch or old_branch == branch) and last.get('lens_direction_id') == direction):
+            worker_question = str(last['supervisor_request'])[:500]
+    supervisor_verdict = None if not supervisor_on else _run_supervisor_if_needed(
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
-        discovery_due=discovery_due, reviewed=seen_review, display_delivery=delivery,
+        discovery_due=discovery_due, reviewed=seen_review, display_delivery=delivery, worker_question=worker_question,
     )
     supervisor_override_active = False
     single_decision_locked = False
@@ -7202,11 +7233,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'supervisor_invoked', 'pi_arbiter_invoked', 'ideation_tournament_invoked'))
         or any((td/name).exists() for name in (
             'supervisor-packet.json', 'pi-arbiter-packet.json', 'ideation-clean-packet.json')))
-    if (managed and can_design and auto_research and mode_str == 'unattended'
+    plan['supervisor_enabled'] = bool(supervisor_on and managed and mode_str == 'unattended')
+    if plan['supervisor_enabled'] and not is_paper_or_writing and not occupied:
+        parts.append('Optional: flag a concrete uncertainty in work-result.json as "supervisor_request": '
+                     '"question". Do not wait for it or create a separate turn.')
+    if (plan['supervisor_enabled'] and (can_design or (worker_question and open_handoff and not is_paper_or_writing))
             and not (occupied or bootstrap_scout_suggested or explicit_discovery or stale_by_version)
-            and str((strategy or {}).get('supervisor_mode', '')).lower() != 'off'
-            and os.environ.get('LEMVO_SUPERVISOR_MODE','').lower() != 'off'
-            and os.environ.get('LEMVO_QUOTA_PROBE') != '1' and not Path('.lemvo-paused').exists()
             and (not prior_branch or prior_branch == branch)
             and not _ev.obj(last).get('invalid_observation')
             and _current_handoff(last, delivery['invalid_ids']) is last
@@ -7311,6 +7343,10 @@ def clean_result(obj, td, rc):
         r['invalid_observation'] = True
         r['excluded_metrics'] = obj.get('excluded_metrics', metrics)
         r['metrics'] = []
+    if rc == 0 and status in ('completed', 'waiting', 'partial') and not r.get('invalid_observation'):
+        question = obj.get('supervisor_request')
+        if isinstance(question, str) and question.strip():
+            r['supervisor_request'] = question.strip()[:500]
     if isinstance(obj.get('public_query'), str) and obj['public_query'].strip():
         r['public_query'] = obj['public_query'].strip()[:240]
     if rc == 0 and status in ('completed', 'waiting', 'partial') and isinstance(obj.get('handled_events'), list):
@@ -8688,10 +8724,12 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
 
 
 def report(td, status, summary, next_objective=None, next_kind=None, artifacts=None,
-           metrics_file=None, evidence_scope=None, tier=None, family=None):
+           metrics_file=None, evidence_scope=None, tier=None, family=None, supervisor_request=None):
     td = Path(td)
     obj = {'status': status, 'summary': summary, 'artifact_refs': artifacts or [],
            'metrics': load(metrics_file, []) if metrics_file else []}
+    if supervisor_request:
+        obj['supervisor_request'] = supervisor_request
     if evidence_scope:
         obj['evidence_scope'] = evidence_scope
     if tier:
@@ -8723,6 +8761,7 @@ def main(argv=None):
     p.add_argument('--metrics-file'); p.add_argument('--evidence-scope')
     p.add_argument('--tier', choices=('T0', 'T1', 'T2', 'T3'))
     p.add_argument('--family')
+    p.add_argument('--supervisor-request')
     p = sub.add_parser('fork-branch')
     p.add_argument('source_root')
     p.add_argument('--target')
@@ -8738,7 +8777,7 @@ def main(argv=None):
         print('WORK_RESULT=%s status=%s' % (Path(a.turn_dir)/'work-result.json', result['status']))
     elif a.command == 'report':
         report(a.turn_dir, a.status, a.summary, a.next_objective, a.next_kind, a.artifact,
-               a.metrics_file, a.evidence_scope, tier=a.tier, family=a.family)
+               a.metrics_file, a.evidence_scope, tier=a.tier, family=a.family, supervisor_request=a.supervisor_request)
         print('WORK_RESULT=' + str(Path(a.turn_dir)/'work-result.json'))
     elif a.command == 'fork-branch':
         prov = create_clean_branch_workspace(

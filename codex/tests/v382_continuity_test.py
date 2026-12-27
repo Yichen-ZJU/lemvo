@@ -76,7 +76,7 @@ class Continuity(unittest.TestCase):
         os.environ.update(LEMVO_TURN_DIR=str(td), LEMVO_TURN_ID=td.name,
                           LEMVO_MESSAGE_KIND='user' if user else 'runtime',
                           LEMVO_CURRENT_MESSAGE_PATH=str(src) if user else '')
-        plan = w.prepare(td, src, td / 'prompt.md', engine='claude')
+        plan = w.prepare(td, src, td / 'prompt.md', engine='claude', run_pi_arbiter=getattr(self,'dispatch',False))
         return td, plan, (td / 'prompt.md').read_text(encoding='utf-8')
 
     @staticmethod
@@ -102,7 +102,10 @@ class Continuity(unittest.TestCase):
         self.assertIn('fresh_arm', third)
 
     def test_same_signal_different_notes_and_new_conflict(self):
-        os.environ['LEMVO_COLLEAGUE'] = 'auto'
+        self.dispatch = True
+        # This fixture writes measurements outside the worker's empty settlements.
+        # Keep the separate unresolved-commitment scenario out of this series.
+        os.environ['LEMVO_SCI_STALL_AUDIT_TURNS'] = '10'
         with mock.patch.dict(w._MOD_CACHE, {str(T / 'research-colleague.py'): adv}), \
                 mock.patch.object(adv, 'invoke', return_value=dict(advice='Compare matched subsets.', usage={'input_tokens': 123})) as call:
             rows = [row(role='baseline'), row('slice', 0.35, purpose='diagnostic', outcome='reversal')]
@@ -361,7 +364,7 @@ class Continuity(unittest.TestCase):
         self.assertIsNone(w.observe_request_context(trace)['input_tokens'])
         self.assertFalse(w.load(td/'request-context-live.json')['handoff_suggested'])
 
-    def test_child_quota_recovers_without_resetting_the_parent(self):
+    def test_legacy_child_override_cannot_bypass_parent_quota(self):
         os.environ['LEMVO_COLLEAGUE'] = 'codex'
         td = Path('turns/probe')
         td.mkdir()
@@ -373,11 +376,11 @@ class Continuity(unittest.TestCase):
         with mock.patch.object(adv, 'invoke', return_value={'advice': 'test'}) as call:
             result = adv.proactive_consult(td, {}, {'evidence_id': 'q', 'series': [{'x': 1}],
                                            'notable_contrasts': [{'id': 'sample', 'delta_vs_reference': -1}]}, [])
-            self.assertTrue(result)
-            self.assertEqual(call.call_count, 1)
+            self.assertFalse(result)
+            call.assert_not_called()
         self.assertTrue(rt.service_quota('check'))
         with adv._transport_quota_env('codex', parent_engine='claude'):
-            self.assertFalse(rt.service_quota('check'))
+            self.assertEqual(rt.service_quota('check'), 'probe-pending')
 
     def test_reviewer_table_responses_evidence_retraction_and_escalation(self):
         md = ('### Summary\n- CRITICAL: 1\n| # | Finding | Severity | Suggested fix |\n'
@@ -419,14 +422,14 @@ class Continuity(unittest.TestCase):
         pp.update_review(responses=[dict(fingerprint=item['fingerprint'], note='Revised caption', disposition='addressed')])
         self.assertFalse(pp.review_queue())
 
-    def test_colleague_consumes_only_requested_question_and_respects_inline(self):
+    def test_supervisor_consumes_only_requested_question_and_respects_preview(self):
         os.environ['LEMVO_COLLEAGUE'] = 'auto'
         Path('.lemvo-delegation').write_text('inline\n')
-        self.assertIsNone(adv._resolve_colleague_transport('claude'))
-        self.assertIsNone(adv._resolve_colleague_transport('codex'))
+        self.assertEqual('claude', adv._resolve_colleague_transport('claude'))
+        self.assertEqual('codex', adv._resolve_colleague_transport('codex'))
         write_ledger(row(role='baseline'), row('anomaly', 0.23, purpose='diagnostic'))
         with mock.patch.dict(w._MOD_CACHE, {str(T / 'research-colleague.py'): adv}), \
-                mock.patch.object(adv, 'invoke', side_effect=AssertionError('inline calls an advisor')) as call:
+                mock.patch.object(adv, 'invoke', side_effect=AssertionError('preview calls a model')) as call:
             _, plan, _ = self.prepare('solo')
             call.assert_not_called()
             self.assertFalse(plan.get('colleague_usage'))

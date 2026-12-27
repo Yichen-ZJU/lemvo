@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -310,7 +311,7 @@ def _pages(wanted, room):
 
 def _review_allowed(engine, transport, revision):
     registry = _read_local('.lemvo-instructions.json', 1024 * 1024)
-    return (_delegated() and _resolve_colleague_transport(engine) == transport
+    return (_resolve_colleague_transport(engine) == transport
             and not Path('.lemvo-paused').exists() and registry.get('revision') == revision
             and Path('.lemvo-mode').read_text(encoding='utf-8').strip() == 'unattended')
 
@@ -318,7 +319,7 @@ def _review_allowed(engine, transport, revision):
 def _supervisor_read(packet, room, transport, engine):
     """One consultation, at most one bounded follow-up. No worker diagnosis."""
     index, sources, results = room
-    base = {k:packet[k] for k in ('goal','observations','comparisons') if packet.get(k)}
+    base = {k:packet[k] for k in ('goal','observations','comparisons','worker_question') if packet.get(k)}
     base['index'] = index
     revision = _read_local('.lemvo-instructions.json', 1024 * 1024).get('revision')
     usage = {}
@@ -383,7 +384,9 @@ def observation(brief, comparisons, prior, receipts, history, branch, prediction
     results = sorted(set(str(r.get('event_key') or r.get('run_id') or r.get('job_id') or '')
                          for r in receipts if isinstance(r, dict)
                          and r.get('status') in ('completed','succeeded')) - {''}) if comparisons else []
-    if not (measured or results or local.get('reported_pairs')):
+    question = prior.get('supervisor_request')
+    question = question.strip()[:500] if isinstance(question, str) else ''
+    if not (measured or results or local.get('reported_pairs') or question):
         return {}
     scope = _digest(branch)[:16]
     signals = [(_r['group'], _r['expected'], _r['mismatches'], _r['same_input_different_target'])
@@ -396,6 +399,10 @@ def observation(brief, comparisons, prior, receipts, history, branch, prediction
         alerts = False
         local = {}
     key = _digest([scope, measured, results])
+    if question:
+        # Rewording a question is not new evidence. Merge with a concurrent design alert.
+        return {'key':key, 'alert':alert if alerts else '', 'time':now, 'facts':local,
+                'worker_question':question}
     if not alerts:
         # Paid or inline periodic reflection needs new observations. A code edit,
         # clock tick, or rewritten worker explanation cannot renew the opportunity.
@@ -459,6 +466,8 @@ def offer(td, task, brief, comparisons, extra=None):
         packet['notable_contrasts'] = contrasts
     if isinstance(extra, dict):
         observer = extra.get('observer') or {}
+        if observer and observer.get('worker_question'):
+            packet['worker_question'] = observer['worker_question']
         if observer:
             packet['design_observation'] = {k: observer[k] for k in ('facts', 'prediction', 'proposed_claim') if observer.get(k)}
         contrib = extra.get('contribution_state') if not observer else None
@@ -470,7 +479,7 @@ def offer(td, task, brief, comparisons, extra=None):
         peers = extra.get('known_peers')
         if isinstance(peers, list) and peers:
             packet['known_peers'] = [str(p)[:180] for p in peers[:4]]
-    if not (facts or packet['comparisons'] or contrasts or packet.get('design_observation')):
+    if not (facts or packet['comparisons'] or contrasts or packet.get('design_observation') or packet.get('worker_question')):
         return None
     # A question is paid for at most once per observation packet. Editable
     # notes, suggested actions and retrieved titles are not observations.
@@ -482,36 +491,21 @@ def offer(td, task, brief, comparisons, extra=None):
     if packet.get('design_observation') is not None and observer.get('alert'):
         key = _digest([key, 'design', observer['alert']])
     path = Path(td) / 'colleague-input.json'
-    lc.atomic_write(path, {'key': key, 'facts': packet, 'evidence_id': fact_id})
+    lc.atomic_write(path, {'key': key, 'facts': packet, 'evidence_id': fact_id,
+                           'decision_id': brief.get('decision_evidence_id') or brief.get('evidence_id')})
     return path
 
 
-def _delegated():
-    try:
-        path = Path('.lemvo-delegation')
-        return not path.is_symlink() and path.read_text(encoding='utf-8').strip() == 'auto'
-    except (OSError, UnicodeError):
-        return False
+def enabled(strategy=None):
+    """One switch for dispatch, independent reviews and compatible manual requests."""
+    return (str((strategy or {}).get('supervisor_mode', '')).strip().lower() != 'off'
+            and os.getenv('LEMVO_SUPERVISOR_MODE', '').strip().lower() != 'off'
+            and os.getenv('LEMVO_QUOTA_PROBE') != '1' and not Path('.lemvo-paused').exists())
 
 
 def _resolve_colleague_transport(engine='claude'):
-    # The project owner's explicit single-worker preference wins over environment defaults.
-    if os.getenv('LEMVO_SUPERVISOR_MODE', '').lower() == 'off':
-        return None
-    delegation = Path('.lemvo-delegation')
-    try:
-        if delegation.is_file() and delegation.read_text(encoding='utf-8').strip().lower() == 'inline':
-            return None
-    except (OSError, UnicodeError):
-        return None
-    mode = str(os.environ.get('LEMVO_COLLEAGUE', 'auto' if _delegated() else 'off')).strip().lower()
-    if mode in ('', 'off', '0', 'false', 'none', 'disabled'):
-        return None
-    if mode == 'auto':
-        return 'codex' if str(engine or '').strip().lower() == 'codex' else 'claude'
-    if mode in ('claude', 'codex'):
-        return mode
-    return None
+    route = str(engine or '').strip().lower()
+    return route if route in ('claude', 'codex') and enabled() else None
 
 
 @contextlib.contextmanager
@@ -570,20 +564,20 @@ def _series_snapshot(brief):
 
 
 def invoke(payload, transport='claude', system=SYSTEM):
-    """Opt-in isolated, tool-free transport (Claude or Codex). No worktree access."""
+    """Isolated Supervisor transport using the primary launcher and provider settings."""
     t_kind = 'codex' if str(transport or '').strip().lower() == 'codex' else 'claude'
     parent_eng = (os.environ.get('LEMVO_ENGINE_TAG') or os.environ.get('ENGINE') or '').strip().lower()
     if t_kind == 'codex':
-        binary = shutil.which(os.environ.get('CODEX_BIN') or 'codex')
+        binary = shutil.which('codex')
         if not binary:
             return None
         prompt = system + '\n\nOBSERVATION PACKET (JSON):\n' + json.dumps(payload, ensure_ascii=False)
         args = [str(Path(binary).absolute()), 'exec', '--sandbox', 'read-only',
                 '-c', 'model_reasoning_effort="medium"', '-c', 'mcp_servers={}', '--skip-git-repo-check', '--json', '-']
-        if system == _SUPERVISOR_SYSTEM:
-            args[2:2] = ['--ephemeral','--no-read-memories','--no-subagents','--web-search','disabled',
-                         '-c','project_doc_max_bytes=0','--disable','shell_tool','--disable','hooks',
-                         '--disable','apps','--disable','plugins','--disable','computer_use','--disable','browser_use']
+        args[2:2] = ['--ephemeral', '--no-subagents', '-c', 'web_search="disabled"',
+                     '-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false',
+                     '-c', 'project_doc_max_bytes=0', '--disable', 'shell_tool', '--disable', 'hooks',
+                     '--disable', 'apps', '--disable', 'plugins', '--disable', 'computer_use', '--disable', 'browser_use']
         stdin_bytes = prompt.encode('utf-8')
     else:
         binary = shutil.which(os.environ.get('CLAUDE_BIN') or 'claude')
@@ -593,17 +587,41 @@ def invoke(payload, transport='claude', system=SYSTEM):
                 '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                 '--disable-slash-commands', '--setting-sources', '', '--system-prompt', system,
                 '--output-format', 'json']
+        # Inherit the launcher (including wrappers), not --resume, permissions
+        # or tools. Preserve a model explicitly selected for the worker.
+        try:
+            flags = shlex.split(os.environ.get('CLAUDE_PERMS_EXTRA', ''))
+        except ValueError:
+            return None
+        for i, flag in enumerate(flags):
+            if flag == '--model' and i + 1 < len(flags):
+                args.extend(['--model', flags[i + 1]])
+            elif flag.startswith('--model='):
+                args.extend(['--model', flag.split('=',1)[1]])
         stdin_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('LEMVO_', 'CODEX_THREAD_', 'CODEX_PARENT_', 'CODEX_TURN_'))
            and k not in ('CLAUDECODE', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ID',
                          'PWD', 'OLDPWD', 'INIT_CWD')}
-    if env.get('CLAUDE_CONFIG_DIR'):
-        env['CLAUDE_CONFIG_DIR'] = str(Path(env['CLAUDE_CONFIG_DIR']).resolve())
+    # Preserve the model and provider settings of a standard Claude launcher
+    # without inheriting tools, project hooks, arbitrary commands or chat history.
+    if t_kind == 'claude' and Path(binary).name in ('claude','claude.exe','claude.cmd'):
+        config = Path(env.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude')
+        cfg = lc.load_json(config/'settings.json', {}) or {}
+        settings = cfg.get('env') if isinstance(cfg, dict) else None
+        if isinstance(settings, dict):
+            for k, v in settings.items():
+                if k.startswith('ANTHROPIC_') and isinstance(v, str):
+                    env.setdefault(k, v)
+        if isinstance(cfg,dict) and isinstance(cfg.get('model'), str):
+            env.setdefault('ANTHROPIC_MODEL',cfg['model'])
+    for home in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
+        if env.get(home):
+            env[home] = str(Path(env[home]).resolve())
     try:
         with tempfile.TemporaryDirectory(prefix='lemvo-colleague-') as box:
             proc = subprocess.run(args, input=stdin_bytes,
                                   cwd=box, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  timeout=100)
+                                  timeout=max(15, int(os.environ.get('LEMVO_SUPERVISOR_TIMEOUT_SEC') or 100)))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     text = proc.stdout.decode('utf-8', 'replace')
@@ -738,16 +756,39 @@ def detect_proactive_trigger(brief, contribution_state=None, strategy=None, phas
     return None, ''
 
 
-def _consult(td, packet, parent_engine, question=None, context=None, inspection=None):
+def dispatch_event(td, engine, packet, system, brief):
+    # Operational and research triggers share the lock, CLI, quota and receipt.
+    key = _digest(['event', packet['event_fingerprint']])
+    request = _consult(td, {'key':key, 'facts':packet,
+                            'evidence_id':brief.get('evidence_id'),
+                            'decision_id':brief.get('decision_evidence_id') or brief.get('evidence_id')},
+                       engine, event_system=system)
+    if not request:
+        return None, {}
+    item, cached = request
+    # Cached operational actions may only be reapplied by the version-aware
+    # controller. A stale or malformed raw model response never becomes an order.
+    if cached:
+        return None, {}
+    reply = item.get('response') or {}
+    answer = str(reply.get('advice') or '').strip()
+    usage = dict(reply.get('usage') or {})
+    try:
+        return json.loads(answer[answer.index('{'):answer.rindex('}') + 1]), usage
+    except (ValueError, RecursionError):
+        return None, usage
+
+
+def _consult(td, packet, parent_engine, question=None, context=None, inspection=None, event_system=None):
     """Both callers share one reservation, quota lease and usage receipt."""
     transport = _resolve_colleague_transport(parent_engine)
-    if not transport or os.environ.get('LEMVO_QUOTA_PROBE') == '1':
+    if not transport or not enabled((context or {}).get('strategy')):
         return None
     root = Path.cwd()
     folder = root / '.lemvo-colleague'
     key = packet.get('key', '')
     if (not re.fullmatch('[0-9a-f]{64}', str(key)) or folder.is_symlink()
-            or (root / '.lemvo-paused').exists() or (td/'supervisor-packet.json').exists()):
+            or (root / '.lemvo-paused').exists() or (not event_system and (td/'supervisor-packet.json').exists())):
         return None
     auto = context is not None
     record = folder / (key + '.json')
@@ -761,6 +802,9 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
             # Hold the project lock only while claiming the opportunity, never
             # across a model call. A timeout/crash must not buy a second opinion twice.
             with lc.locked_file(folder / 'decisions.lock'):
+                slot = td / 'supervisor-reservation.json'
+                if slot.exists() and (lc.load_json(slot, {}) or {}).get('key') != key:
+                    return None
                 if record.exists():
                     prev = lc.load_json(record, {}) or {}
                     if (auto and prev.get('trigger') == 'design_observation'
@@ -772,15 +816,21 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                         return None
                     return prev, True
                 trigger = 'manual'
+                if event_system:
+                    trigger = 'event'
+                    question = str(packet['facts'].get('worker_question') or '')
                 if auto:
                     trigger, question = detect_proactive_trigger(event_keys=events, **context)
                     if not trigger:
                         return None
                 # Reserve once, even if the worker crashes or the model cannot answer.
                 state = lc.load_json(decision_path, {}) or {}
-                # A changed source line is an immediate local lead, not a new paid review.
+                decision = packet.get('decision_id')
+                if not event_system and decision and state.get('event_evidence') == decision:
+                    return None
                 if trigger == 'design_observation':
-                    if time.time() - float(state.get('last_attempt_at', 0)) < 3 * 3600:
+                    if (not packet['facts'].get('worker_question')
+                            and time.time() - float(state.get('last_attempt_at', 0)) < 3 * 3600):
                         return None
                     if state.get('reviewed_evidence') == packet.get('evidence_id'):
                         return None
@@ -795,18 +845,22 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 state['last_attempt_at'] = int(time.time())
                 state['reviewed_evidence'] = packet.get('evidence_id')
                 state['attempted'] = sorted(set(state.get('attempted', ())) | events)
+                if event_system:
+                    state['event_evidence'] = decision
+                lc.atomic_write(slot, {'key':key, 'trigger':trigger, 'transport':transport})
                 lc.atomic_write(record, item)
                 lc.atomic_write(decision_path, state)
             payload = dict(packet['facts'], question=item['question'])
             try:
-                # Source access is limited to explicit automatic delegation, the
-                # current engine and the original handoff. Legacy summaries stay private.
-                if (inspection and trigger == 'design_observation' and _delegated()
+                if event_system:
+                    if enabled():
+                        resp = invoke(packet['facts'], transport=transport, system=event_system)
+                elif (inspection and trigger == 'design_observation'
                         and parent_engine == transport and _resolve_colleague_transport(parent_engine) == transport):
                     room = _reading_room(*inspection)
                     if room[1] or room[2]:
                         resp = _supervisor_read(payload, room, transport, parent_engine)
-                if (resp is None and not (root / '.lemvo-paused').exists()
+                if (not event_system and resp is None and not (root / '.lemvo-paused').exists()
                         and _resolve_colleague_transport(parent_engine) == transport):
                     resp = invoke(payload) if transport == 'claude' else invoke(payload, transport=transport)
             except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
@@ -832,7 +886,7 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
 def proactive_consult(td, task, brief, comparisons, contribution_state=None, strategy=None,
                       known_peers=None, engine='claude', phase='', kind='', packet_path=None, observer=None, inspection=None):
     """Ask once for new evidence, with no extra task or approval round."""
-    if not _resolve_colleague_transport(engine) or os.environ.get('LEMVO_QUOTA_PROBE') == '1':
+    if not _resolve_colleague_transport(engine) or not enabled(strategy):
         return None
     td = Path(td)
     path = packet_path or offer(td, task, brief, comparisons, extra={
@@ -880,6 +934,8 @@ def ask(question):
         return None
     plan = lc.load_json(td/'context-plan.json', {})
     path = td/'colleague-input.json'
+    if (plan.get('engine') and plan['engine'] != parent_engine):
+        return None
     if (not plan.get('colleague_packet') or Path(plan['colleague_packet']).resolve() != path
             or plan.get('supervisor_invoked') or (td/'supervisor-packet.json').exists()):
         return None
