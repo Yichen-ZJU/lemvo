@@ -636,6 +636,10 @@ class Runtime:
         turn = self.managed_turn()
         if turn is None:
             return reply
+        notice = _lc.patrol_notice(self.root, turn)
+        if notice:
+            out = reply.setdefault('hookSpecificOutput', {'hookEventName': 'PreToolUse'})
+            out['additionalContext'] = (out.get('additionalContext', '') + '\n' + notice).strip()
         live = read(turn / 'request-context-live.json', {})
         if (not isinstance(live, dict) or live.get('handoff_suggested') is not True
                 or live.get('turn_id', turn.name) != turn.name):

@@ -29,6 +29,7 @@ TESTS=(
   tests/v40_candidate_first_test.py
   tests/v40_evolution_test.py
   tests/supervisor_research_test.py
+  tests/async_patrol_test.py
   tests/design_observer_test.py
   tests/lens_local_challenge_test.py
   tests/observer_scope_test.py

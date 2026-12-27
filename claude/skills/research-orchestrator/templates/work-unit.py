@@ -4643,7 +4643,7 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
     titles = [str(h.get('title') or '')[:155] for h in ((literature or {}).get('peer_hits') or [])[:4]
               if isinstance(h, dict) and not plan.get('lens_frame')]
     path = peer.offer(td, task, brief, comparisons, extra={
-        'contribution_state': contribution, 'known_peers': titles, 'observer': observer})
+        'contribution_state': contribution, 'known_peers': titles, 'observer': observer, 'scope': plan.get('patrol_scope')})
     if not path:
         return
     plan['colleague_packet'] = str(path)  # legacy CLI and existing usage receipts
@@ -7234,6 +7234,20 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         or any((td/name).exists() for name in (
             'supervisor-packet.json', 'pi-arbiter-packet.json', 'ideation-clean-packet.json')))
     plan['supervisor_enabled'] = bool(supervisor_on and managed and mode_str == 'unattended')
+    if (plan['supervisor_enabled'] and not is_paper_or_writing and not stale_by_version
+            and not (ideation_checkpoint_triggered or macro_review_active)):
+        plan['patrol_scope'] = _lc.patrol_scope(Path.cwd(), plan)
+        anchor = _ev.obj(last).get('patrol_start')
+        plan['patrol_start'] = anchor if isinstance(anchor, (float, int)) and 0 < anchor <= time.time() else int(time.time())
+        plan['patrol_evidence'] = brief.get('decision_evidence_id') or brief.get('evidence_id')
+        if run_pi_arbiter and not occupied:
+            notice = _lc.patrol_notice(Path.cwd(), td, plan)
+            if notice:
+                parts.insert(1, notice)
+                occupied = True
+        if engine == 'codex':
+            parts.append('On a long turn you can read pending Supervisor advice once before the next '
+                         'decision: python3 %s/research-colleague.py --notice. Never poll.' % tools_dir)
     if plan['supervisor_enabled'] and not is_paper_or_writing and not occupied:
         parts.append('Optional: flag a concrete uncertainty in work-result.json as "supervisor_request": '
                      '"question". Do not wait for it or create a separate turn.')
@@ -8418,6 +8432,8 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
     if marker.get('successful'):
         if marker.get('promoted') and marker.get('refresh_engine'):
             _refresh_source(marker['refresh_engine'])
+        if marker.get('promoted') and marker.get('supervisor_notice'):
+            _lc.patrol_notice(Path.cwd(), td, commit=True)
         if marker.get('promoted') and marker.get('analogy_delivered'):
             _confirm_analogy(td, (load(td/'context-plan.json', {}) or {}).get('lens_experience'))
         if marker.get('promoted') and marker.get('lens_displays'):
@@ -8484,6 +8500,8 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
         presented = (plan.get('research_view') or {}).get('evidence_id')
         if presented:
             result['presented_evidence_id'] = presented
+        if delivered and plan.get('patrol_start'):
+            result['patrol_start'] = plan['patrol_start']
         if delivered and plan.get('branch'):
             result['settled_method_branch'] = plan['branch']
         if delivered and plan.get('colleague_proactive') and not plan.get('colleague_cached'):
@@ -8579,7 +8597,11 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             settlement['analogy_delivered'] = True
         if lens_displays:
             settlement['lens_displays'] = lens_displays
+        if delivered and (td/'supervisor-notice.json').is_file():
+            settlement['supervisor_notice'] = True
         atomic(td/'work-settlement.json', settlement)
+        if settlement.get('supervisor_notice'):
+            _lc.patrol_notice(Path.cwd(), td, commit=True)
         if settlement.get('refresh_engine'):
             _refresh_source(settlement['refresh_engine'])
         if settlement.get('analogy_delivered'):

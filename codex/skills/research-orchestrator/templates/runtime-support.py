@@ -1516,6 +1516,12 @@ def watch_turn(td, tid, pid, identity):
     sizes = {}; state = ''; sent = None; reason = None
     diagnostic_window = []
     session_epoch = epoch()
+    patrol = None
+    try:
+        if os.getenv('LEMVO_MANAGED_ROOT') and load(td/'context-plan.json', {}).get('patrol_scope'):
+            patrol = _lc.load_sibling(__file__, 'research-colleague.py').PatrolClock(td)
+    except Exception as exc:
+        print('Optional Supervisor unavailable:', type(exc).__name__, flush=True)
     def current():
         try:
             return epoch() == session_epoch and Path('.autoloop-turn-active').read_text().split('|')[0] == tid
@@ -1596,6 +1602,12 @@ def watch_turn(td, tid, pid, identity):
         elif leased: publish('lease-active')
         elif cfg['SOFT_IDLE_SEC'] and idle >= cfg['SOFT_IDLE_SEC']: publish('idle-warning')
         else: publish('active')
+        if patrol is not None and state == 'active' and current():
+            try:
+                patrol.tick(time.time(), sizes.get('engine-stdout.jsonl', 0))
+            except Exception as exc:
+                # An optional observation must never take down process supervision.
+                print('Supervisor tick skipped:', type(exc).__name__, flush=True)
         time.sleep(cfg['POLL_SEC'])
 
 

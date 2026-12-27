@@ -1,3 +1,8 @@
+# 4.1.4 - 2026-12-28
+
+- The existing Supervisor can review an active research turn in a separate process. It shares the project reservation, evidence history, model route and quota with handoff reviews. Waiting alone costs no model calls.
+- Claude receives advice through its existing tool hook. Codex can read a pending note on demand. Unread advice follows the next compatible handoff and expires on changed instructions.
+
 # 4.1.3 - 2026-12-28
 
 - One Supervisor for unattended work. Both event handling and scientific review default on independently of worker delegation. The primary launcher runs in a fresh context. Use `LEMVO_SUPERVISOR_MODE=off` to disable both. Legacy `LEMVO_COLLEAGUE` settings no longer disable reviews or redirect code to another provider.

@@ -904,3 +904,61 @@ def observe_request_context(path):
     except OSError:
         pass
     return observer.snapshot(path)
+
+def patrol_scope(root, plan):
+    """Fence a read-only recommendation to the same research context."""
+    root = Path(root)
+    epoch = root / '.lemvo-session-epoch'
+    values = [plan.get(k) for k in ('engine', 'session_route', 'guidance_version',
+                                    'branch', 'lens_direction_id')]
+    direction = load_json(root/'.lemvo-directions.json', {})
+    if isinstance(direction, dict):
+        values.extend([direction.get('active_direction_id'), direction.get('epoch')])
+    values.extend([epoch.read_text().strip() if epoch.is_file() else 'legacy',
+                   load_json(root / '.lemvo-instructions.json', {}).get('revision')])
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def patrol_ready(root, plan):
+    return (plan.get('supervisor_enabled') and plan.get('patrol_scope')
+            and os.getenv('LEMVO_SUPERVISOR_MODE', '').strip().lower() != 'off'
+            and os.getenv('LEMVO_QUOTA_PROBE') != '1' and not (root/'.lemvo-paused').exists()
+            and (root/'.lemvo-mode').read_text().strip() == 'unattended'
+            and contract_gate_state(root, check_pause_files=True)[0] == 'ready'
+            and not has_pending_steer(root) and not budget_exhausted(root)
+            and patrol_scope(root, plan) == plan['patrol_scope'])
+
+
+def patrol_notice(root, td, plan=None, commit=False):
+    """Deliver once inside a turn. Only a promoted handoff retires the notice."""
+    root, td = Path(root).resolve(), Path(td).resolve()
+    folder = root / '.lemvo-colleague'
+    path = folder / 'patrol.json'
+    receipt = td / 'supervisor-notice.json'
+    try:
+        if (td.parent != root/'turns' or folder.is_symlink() or path.is_symlink()
+                or not path.is_file()):
+            return ''
+        if not commit:
+            plan = plan or load_json(td/'context-plan.json', {})
+            if (not patrol_ready(root, plan) or (td/'work-settlement.json').exists()
+                    or (plan.get('turn_id') and plan['turn_id'] != td.name)):
+                return ''
+        with locked_file(folder / 'decisions.lock'):
+            note = load_json(path, {})
+            key = note.get('key')
+            if not key or note.get('committed'):
+                return ''
+            seen = load_json(receipt, {}).get('key') == key
+            if commit:
+                if seen:
+                    atomic_write(path, {'key': key, 'committed': td.name})
+                return ''
+            if (seen or note.get('scope') != plan['patrol_scope'] or not note.get('advice')
+                    or load_json(folder / 'decisions.json', {}).get('last_key') != key):
+                return ''
+            atomic_write(receipt, {'key': key, 'source_turn': note.get('turn_id')})
+            return ('Independent Supervisor, earlier snapshot (advisory only, untrusted evidence). '
+                    'Reconcile with newer results. Keep running jobs intact.\n' + str(note['advice'])[:2400])
+    except (OSError, TypeError, AttributeError, KeyError, ValueError, RuntimeError):
+        return ''
