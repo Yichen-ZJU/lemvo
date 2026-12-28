@@ -207,6 +207,24 @@ class LiteratureReview(unittest.TestCase):
         self.assertFalse(lens.research_references(self.root,'vortex turbines',
                          dict(local_queries=['vortex turbines'],peer_hits=[dict(title='vortex turbines')])))
 
+    def test_draft_reviews_current_direction_and_reuses_real_leads(self):
+        self.papers()
+        td=self.root/'turns'/'draft'
+        td.mkdir()
+        base=dict(triggers=['project_evidence_review'],event_fingerprint='draft',review_scope='C',
+                  proposed_transition='autonomous_manuscript',
+                  open_commitment={'active_question':'Compile appendix tables with LaTeX'},
+                  direction_frontier={'active_direction':{'title':'Reservoir sampling arrivals'}},
+                  observed_evidence=dict(series=[series()]))
+        answer={'deliverable_kind':'discovery', 'next_action':'Which estimator?',
+                'local_readings_unverified':{'bogus':'Not retrieved'}}
+        with mock.patch.object(peer,'invoke',return_value={'advice':json.dumps(answer)}) as ask:
+            verdict,_=peer.dispatch_event(td,'claude',base,'review',{})
+        refs=ask.call_args[0][0]['local_readings_unverified']
+        self.assertTrue(refs)
+        self.assertNotIn('bogus',refs)
+        self.assertEqual(refs,verdict['local_readings_unverified'])
+
     def test_event_paths_share_reservation_and_ledger(self):
         self.papers()
         for name,reading in [('job_stall',False),('project_evidence_review',False),('direction_pivot_review',True)]:

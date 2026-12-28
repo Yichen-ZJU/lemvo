@@ -18,6 +18,23 @@ class GlobalReview(unittest.TestCase):
         h.put(td/'work-result.json', row)
         return td
 
+    def test_independent_decision_preserves_intermediate_comparison(self):
+        for i in range(1, 10):
+            self.record(i)
+        edge=self.record(10)
+        facts=dict(original_mandate={'objective':'test an algorithm'}, current_guidance='keep the scope',
+                   proposed_transition='autonomous_manuscript',active_blueprint=dict(status='executed',summary='prior result',derived_next_task='old plan'),
+                   contribution_state={'desired_types':['analysis']},open_commitment={'active_question':'typeset'})
+        review,_=peer._review_material(edge,facts,'current',{}, {})
+        view=review(facts)
+        self.assertIn('completed: finding 04',view['trajectory']['historical_reports_unverified'])
+        self.assertEqual(view['current_guidance'],'keep the scope')
+        self.assertEqual(view['earlier_report_unverified'],'prior result')
+        self.assertNotIn('old plan',str(view))
+        self.assertNotIn('typeset',str(view))
+        self.assertNotIn('autonomous_manuscript',str(view))
+        self.assertNotIn('analysis',str(view))
+
     def test_reports_respect_cut_and_settlement(self):
         self.record(1, limitations=['same corpus n=80'])
         self.record(2, promoted=False)
@@ -33,6 +50,22 @@ class GlobalReview(unittest.TestCase):
         self.assertEqual(history['historical_reports_unverified'], ['completed: finding 01', 'completed: finding 06'])
         self.assertEqual(history['scope_notes_reported'], ['new protocol', 'same corpus n=80'])
         self.assertEqual(peer._project_path(Path('arbitrary')), {})
+
+    def test_method_handoff_recalls_earlier_comparison_without_following_old_plans(self):
+        self.record(1,contribution_update={'candidate_claims':[
+            {'claim':'earlier counterexample'},
+            {'claim':'扰动轨迹在低速下更差'},
+            {'claim':'扰动轨迹低速高速 invalid', 'ledger_verified':False}]})
+        self.record(2,promoted=False,contribution_update={'candidate_claims':[{'claim':'discarded perturbation'}]})
+        for i in range(3,30):
+            self.record(i)
+        query='分析低速轨迹和高速 perturbation'
+        edge=self.record(30,contribution_update={'candidate_claims':[{'claim':query}]})
+        found=peer._project_path(edge,query=query)['related_reports_unverified']
+        self.assertEqual([r['report'] for r in found],['扰动轨迹在低速下更差'])
+        self.assertEqual(found[0]['main_observation'],'earlier counterexample')
+        self.assertNotIn('instruction leak',str(found))
+        self.assertEqual(peer._project_path(edge,query='wholly different')['related_reports_unverified'],[])
 
     def test_bounded_and_ignores_worker_plans(self):
         for i in range(32):

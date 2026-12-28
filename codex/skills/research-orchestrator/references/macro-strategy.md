@@ -26,7 +26,7 @@ python3 "$T/research-strategy.py" direction-list --root . --json
 
 看新结果与已有对照一起改变了哪个判断，并把最强支持证据与最强竞争解释或最接近的已录用同行放在一起权衡。定位影响目标的瓶颈，再把想法落实成改变信息、结构、训练信号、干预条件或测量的操作。判断方法价值时考虑收益、代价、适用条件与能排除的解释。允许少量改动直接解决大问题，也允许离开当前脚手架，采用真正不同的机制。
 
-- **已有可信趋势**。追踪同一口径下的变化，选择能把趋势变成可信结论的下一步。可补公平对照、测试适用边界、放大训练、做减法或直接写作。
+- **已有可信趋势**。追踪同一口径下的变化，选择能把趋势变成可信结论的下一步。可补公平对照、测试适用边界、放大训练或做减法。证据足以支持用户要求的贡献时可提议写作。
 - **连续微调只产生噪声**。保留已有最佳结果，把同一假说的变体放在一起看。根据失效条件选另一种可区分的解释或更有信息量的实验。改名、调单个比例或整理更多日志本身不能证明进步。
 - **诊断有价值时继续**。例如两个机制都能解释现象，因子拆分可以决定保留哪一个。若连续排查只反复确认相同事实，回到原问题，选择能改变实现或结论的动作。工程修复可单独记录，能测量后接回原定比较。
 - **没有提升时收窄结论**。区分测量无力、实现偏差、真实负效应和成本权衡。只排除被数据直接检验的假说和适用条件。旧的正面证据继续可见，换了关键前提可以重开。已有完整证据时直接交付，不为了维持循环追加无意义的试验。
@@ -66,7 +66,7 @@ python3 "$T/research-strategy.py" direction-pivot --root . --from A --to B \
 ## Lemvo 4.0 · Discovery / Evolution, Branch Lineage & Deterministic Stats
 
 - **方法构思**。先用本项目的证据提出一个会改变决策的操作和预测。再用工作单的 `challenge` 在本地查近邻机制、适用边界与反例。让不同解释在同一条件下做出可区分的预测，保留经得起比较的部分。跨项目经验需要[显式授权](lens-experience.md)。
-- **Lens Discovery vs. Evolution**：开题及主动重开题走 `Discovery`（`next_task: {"kind": "discovery", "objective": "..."}` + 可选公开英文 `public_query`），保留实测正反事实、约束、资产与分支谱系，移出旧 `next_task` 与调参惯性；日常结果回流走轻量 `Evolution`，不重复加载两本交互构思教材，并优先引用 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 将机制落到真实代码。
+- **Lens Discovery 与 Evolution**。日常结果回流由 Evolution 处理。科研复盘时，Supervisor 可用 Discovery 独立构思一条备选，交给 Evolution 比较。比较本身不重开课题。若数据表明多个变体共享的前提值得重审，Supervisor 可在科研复盘时选择 Discovery，研究者也可用 `next_task: {"kind":"discovery","objective":"..."}` 请求重开题。可选的 `public_query` 只填允许公开的学术检索词。新会话继承原始问题、有效约束、实测正反证据、资产与分支谱系，移出旧计划。结合 `shared-references/{paper-to-method,neighbor-to-method,grounded-ideation}.md` 将有用的机制落到代码。
 - **无锚定单次反思与方向指针一致**：同一段停滞由主动重开题、方向监督复盘或一次 `fresh` 反思中的一种处理，成功交接后共用记录。追加种子和其他分支的新结果仍交给 Evolution。方向重新激活、取得正信号后再次停滞或进入原有升级阶段时可重新判断。权限、作业异常与真实阻塞仍独立处理。更新或搁置方向时保持 `active_direction_id` 与真实活跃状态一致。
 - **大结果文件与零 LLM 工具**：作业包装器分离 `done.json`（退出码）、紧凑 `summary.json` 与原始逐样本预测 JSON；多 Seed 复现可用 `job-events.py run-seeds`，样本级 McNemar / Bootstrap CI 与多 Seed 统计直接用 `research-brief.py --paired-stats` / `--seed-summary`。
 

@@ -271,8 +271,9 @@ def scout_brief(report, query):
 
 # Unified Lens Discovery & Lens Evolution moves.
 # Grounded in InsightPro G01-G06 + non-redundant reframing moves + paper-to-method/neighbor-to-method.
+_DISCOVERY_QUESTION = 'What difference matters that current decisions ignore?'
 _DISCOVERY_OPEN = (
-    'LENS DISCOVERY (opening): Map the problem and its open questions. What difference matters that current decisions ignore? '
+    'LENS DISCOVERY (opening): Map the problem and its open questions. ' + _DISCOVERY_QUESTION + ' '
     'Sketch your own mechanism, then check the closest real methods and where they fall short. '
     'Use paper-to-method / neighbor-to-method to translate the best idea into code and a discriminating comparison.'
 )
@@ -579,7 +580,17 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     if mode != 'evolution' or view.get('outstanding_comparisons') or not include_method:
         choice_gap = None
     parts = []
-    if stage == 'opening':
+    if stage == 'discovery' and view.get('independent'):
+        # Same opening question, in the Supervisor's existing read-only context.
+        # Its caller already supplies local papers and peers. No worker CLI or web.
+        parts.append('LENS DISCOVERY · independent design. ' + _DISCOVERY_QUESTION +
+                     ' Start from the original aim, measured successes and strongest counterexample. '
+                     'What assumption would you replace if you inherited only the evidence? '
+                     'Use a nearby mechanism as a challenge, not proof of novelty. '
+                     'If a different design is credible, describe how its available inputs change an '
+                     'update or decision, and where it should beat the simplest rival or fail. '
+                     'Keep an existing solution if it already answers the question.')
+    elif stage == 'opening':
         parts.append(_DISCOVERY_OPEN)
     elif stage == 'discovery':
         head = _DISCOVERY_REOPEN
@@ -595,7 +606,10 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     else:
         if reflection_prompt:
             parts.append(_FRESH_EYES)
-        if view.get('outstanding_comparisons'):
+        if view.get('independent_method'):
+            move = ('Build your best improvement from the results. Compare it with the independent '
+                    'design below at the point where their predictions differ.')
+        elif view.get('outstanding_comparisons'):
             move = ('While the pair is incomplete, prepare a concrete change conditional on which explanation wins. '
                     'Keep the missing comparison open.')
         elif choice_gap:
@@ -666,9 +680,16 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     if mode == 'evolution':
         if analogy and not draft_only:
             parts.append(analogy)
-        if assigned:
-            parts.append('Within this assignment, what change to the method predicts a different outcome? '
-                         'Preserve the prediction when useful.')
+        if view.get('independent_method'):
+            parts.append('Discovery alternative (unverified, not an order): ' +
+                         json.dumps(view['independent_method'], ensure_ascii=False) +
+                         ' Use prior counterexamples and a simple rival to choose, combine or reject. '
+                         'What feasible comparison would change your choice? '
+                         'If neither premise holds, you can hand off next_task.kind="discovery".')
+        elif assigned:
+            parts.append('Check prior results before repeating work. What change to the method predicts a different outcome? '
+                         'If the premise no longer holds, preserve useful results and propose '
+                         'next_task={"kind":"discovery","objective":"..."} for the next decision.')
         elif choice_gap and choice_gap.get('arms'):
             parts.append('What separates these cases besides chance? Sketch a change to the decision itself. '
                          'After drafting, a mechanism from another field may predict a different outcome. '

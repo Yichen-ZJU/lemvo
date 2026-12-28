@@ -41,6 +41,63 @@ class SupervisorDelivery(unittest.TestCase):
         self.assertNotIn(self.body, self.prepare('after')[2])
         self.assertEqual(paid.call_count, 1)
 
+    def test_structured_advice_uses_existing_discovery_after_delivery(self):
+        self.body = json.dumps(dict(deliverable_kind='discovery', next_action='Which state is missing?')) + '\nRethink.'
+        paid = self.start()
+        td, plan, _ = self.prepare('sync')
+        self.settle(td, next_task={'kind':'experiment','objective':'Old plan for another sweep.'})
+        nt, fresh, text = self.prepare('fresh')
+        self.assertTrue(fresh['explicit_discovery'])
+        self.assertEqual(fresh['session_action'], 'fresh')
+        self.assertIn('Which state is missing?', text)
+        self.assertNotIn('Old plan for another sweep.', text)
+        self.settle(nt)
+        self.assertFalse(self.prepare('next')[1]['explicit_discovery'])
+        self.assertEqual(paid.call_count, 1)
+
+    def test_live_patrol_question_reaches_discovery_without_worker_request(self):
+        paid = self.start()
+        td, plan, _ = self.prepare('live')
+        lc = h.adv.lc
+        folder = Path('.lemvo-colleague')
+        with lc.locked_file(folder/'decisions.lock'):
+            lc.queue_supervisor(folder, dict(scope=plan['patrol_scope'], key='d'*64, turn_id=td.name,
+                                             decision=plan['patrol_evidence'],
+                                             advice='Examine alternatives.', discovery_question='Which feedback is usable?'))
+        self.assertIn('Examine alternatives.', lc.patrol_notice(self.root, td))
+        self.settle(td, next_task={'kind':'research','objective':'Continue tuning.'})
+        nt, fresh, text = self.prepare('fresh')
+        self.assertTrue(fresh['explicit_discovery'])
+        self.assertIn('Which feedback is usable?', text)
+        self.assertNotIn('Continue tuning.', text)
+        self.assertEqual(paid.call_count, 1)
+
+    def test_patrol_question_is_scoped_to_the_observed_evidence(self):
+        self.body = json.dumps(dict(deliverable_kind='discovery',next_action='Outdated question?'))
+        self.start()
+        td, plan, _ = self.prepare('old')
+        self.settle(td)
+        self.assertTrue(h.adv.lc.load_json(h.w.COMMITMENT_STATE,{})['pending_discovery_request'])
+        h.write_ledger(h.row(role='baseline'),h.row('new_arm',0.88,outcome='KEEP'))
+        nt, plan, _ = self.prepare('new-data')
+        self.assertFalse(plan['explicit_discovery'])
+
+    def test_live_reopen_coalesces_with_worker_choice(self):
+        self.start()
+        td, plan, _ = self.prepare('live')
+        lc = h.adv.lc
+        folder = Path('.lemvo-colleague')
+        with lc.locked_file(folder/'decisions.lock'):
+            lc.queue_supervisor(folder, dict(scope=plan['patrol_scope'], key='b'*64, turn_id=td.name,
+                                             advice='Reconsider.', discovery_question='Patrol question'))
+        self.assertIn('Reconsider.', lc.patrol_notice(self.root, td))
+        self.settle(td, next_task=dict(kind='discovery', objective='New worker question'))
+        nt, fresh, text = self.prepare('fresh')
+        self.assertTrue(fresh['explicit_discovery'])
+        self.assertIn('New worker question', text)
+        self.settle(nt)
+        self.assertFalse(self.prepare('done')[1]['explicit_discovery'])
+
     def test_late_patrol_does_not_overwrite_sync_reply_or_forge_its_receipt(self):
         self.start()
         td, plan, _ = self.prepare('pending')

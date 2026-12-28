@@ -1,3 +1,10 @@
+# 4.1.10 - 2026-12-29
+
+- During a scientific review, Supervisor uses Lens Discovery to propose an alternative. The researcher compares it with the current approach in Lens Evolution and can reject it. The comparison reuses the review call and creates no execution order.
+- Supervisor can reopen a research question with Lens Discovery during a scientific review. A fresh session starts from the original goal, current guidance, measured results and reusable assets. Earlier plans stay in the project history.
+- A failed variant narrows the claim only under the conditions tested. Lens Evolution can continue work on promising parts of the method.
+- When the researcher proposes a full manuscript in unattended mode, Supervisor weighs the contribution against the original brief. It can recommend further research, reopen the question or proceed to writing. Direct writing requests keep their existing route.
+
 # 4.1.9 - 2026-12-29
 
 - Supervisor compares the original research goal and current user guidance with the evidence. The researcher's description of the contribution stays separate.
