@@ -113,8 +113,8 @@ class Continuity(unittest.TestCase):
             td, plan, _ = self.prepare(1)
             self.assertEqual(plan['colleague_usage']['input_tokens'], 123)
             lens = load('lemvo-lens')
-            self.assertNotIn('Compare matched subsets.', (td/'prompt.md').read_text(encoding='utf8'))
-            self.assertIn('Compare matched subsets.', lens.deliver_challenge(
+            self.assertIn('Compare matched subsets.', (td/'prompt.md').read_text(encoding='utf8'))
+            self.assertNotIn('Compare matched subsets.', lens.deliver_challenge(
                 Path.cwd(), 'separate subsets using a local representation', td, lambda _: None))
             self.settle(td, contribution_update={'missing_evidence': ['Need stronger baseline']})
             td, plan, prompt = self.prepare(2)

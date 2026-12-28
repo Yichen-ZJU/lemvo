@@ -1,3 +1,8 @@
+# 4.1.6 - 2026-12-28
+
+- Supervisor consultations and asynchronous patrols share a durable inbox. The worker receives the opinion directly, independently of Lens. Only a successful handoff of the matching prompt or live pickup confirms delivery.
+- Lens Evolution can use measured reversals within a paired comparison to suggest a discriminating experiment. Method drafts still precede challenges, with no extra model calls or mandatory reviews.
+
 # 4.1.5 - 2026-12-28
 
 - The existing Supervisor follows the settled research scope across turns. It can inspect retained code and measurements without a proposed next task, and recognizes changed implementations.

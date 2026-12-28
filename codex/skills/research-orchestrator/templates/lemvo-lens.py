@@ -480,6 +480,11 @@ def join_contrast(root, query, goal, excluded=(), local_only=False):
 def _choice_gap(gap):
     """Describe the observed reversal, without declaring a cause or vetoing an arm."""
     rows = [[_short(k, 50), x, y] for k, x, y in gap['values']]
+    if gap.get('arms'):
+        header = [gap['axis']] + [_short(x, 48) for x in gap['arms']]
+        return 'Paired rank reversal on %s (examples only) %s.' % (
+            json.dumps(_short(gap['target'], 60), ensure_ascii=False),
+            json.dumps([header] + rows, ensure_ascii=False, separators=(',', ':')))
     order = ('Pairwise picks ' + json.dumps(gap['preferred'], ensure_ascii=False)
              if gap.get('preferred') else 'The ordering changes across contrasts')
     if gap.get('step'):
@@ -615,7 +620,11 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     if mode == 'evolution':
         if analogy and not draft_only:
             parts.append(analogy)
-        if choice_gap and choice_gap.get('step'):
+        if choice_gap and choice_gap.get('arms'):
+            parts.append('What separates these cases besides chance? Sketch a change to the decision itself. '
+                         'After drafting, a mechanism from another field may predict a different outcome. '
+                         'Use the cheapest matched comparison that separates them; keep uncertainty visible.')
+        elif choice_gap and choice_gap.get('step'):
             parts.append('Which two cases can that shared step treat alike even though they need different '
                          'decisions? Use the missing distinction to construct a change. What would it fix '
                          'that simply fitting the target or borrowing the neighbor would miss? Retain what works.')
@@ -735,9 +744,9 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
     # Keep the comparison local to the proposed change. Neither a borrowed
     # recipe nor its failure in another project is a verdict on this one.
     return '\n'.join(['Local challenge · untrusted references. Check scope before reuse.'] + lines + [
-        'What cases could fool both methods? If the distinction matters here, derive a rival computation '
-        'from it, then choose between that and the draft by a prediction they disagree on. '
-        'Keep the draft when it works.'
+        'What cases could fool both methods? Derive a competing operation from a verified mechanism. If it changes the draft, link the source '
+        'to the changed operation in concrete_delta and the distinguishing prediction in next_task.expected_evidence. '
+        'Keep the draft if it works; a title alone establishes no mechanism.'
     ]), meta
 
 

@@ -941,7 +941,12 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                     state['event_evidence'] = decision
                 if guard:
                     state['patrol'] = patrol_ticket
-                    lc.atomic_write(folder/'patrol.json', dict(patrol_ticket, advice=resp['advice'][:2400]))
+                if auto and (guard or packet.get('scope')):
+                    note = dict(patrol_ticket or dict(turn_id=td.name, scope=packet['scope'], key=key),
+                                trigger=trigger, advice=resp['advice'][:2800])
+                    if not guard and context.get('observer'):
+                        note['observation'] = {k: context['observer'].get(k) for k in ('key', 'time', 'alert')}
+                    lc.queue_supervisor(folder, note)
                     item['queued'] = True
                 if auto:
                     lc.atomic_write(folder/'last-advice.json', {
@@ -974,7 +979,7 @@ def proactive_consult(td, task, brief, comparisons, contribution_state=None, str
     resp = item.get('response')
     if item.get('trigger') == 'design_observation':
         review = {'role':'supervisor', 'mode':'research', 'cached':cached, 'status':
-                  'delivered' if (resp or {}).get('advice') else 'unavailable'}
+                  'answered' if (resp or {}).get('advice') else 'unavailable'}
         review.update({k:v for k,v in (resp or {}).items()
                        if k in ('calls','reads','delivered','error','usage')})
         if cached:

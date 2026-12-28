@@ -134,6 +134,40 @@ def _common_steps(rows):
     return shared or []
 
 
+def _repeat_gap(group, current_keys, raw):
+    """Two witnesses from the same comparison. A changed rank alone has no causal interpretation."""
+    rows = {r['id']: r for r in group['rows']}
+    if len(rows) != len(group['rows']):
+        return None
+    for pair in group.get('paired_comparisons', ()):
+        if pair.get('strength') != 'explicit_paired' or pair.get('n_pairs', 0) < 2:
+            continue
+        available, current = {}, None
+        for p in pair['per_seed']:
+            cand, base = rows.get(p['cand_id']), rows.get(p['ref_id'])
+            if not cand or not base or cand.get('reference_measurement_key') != base['measurement_key']:
+                continue
+            if p['cand_value'] == p['ref_value']:
+                continue
+            side = p['cand_value'] > p['ref_value']
+            available.setdefault(side, p)
+            if cand['measurement_key'] in current_keys or base['measurement_key'] in current_keys:
+                current = side, p
+        if not current or len(available) != 2:
+            continue
+        side, latest = current
+        source = raw.get(rows[latest['cand_id']]['measurement_key'])
+        if not source:
+            continue
+        fields = _steps(source)
+        examples = [[p['seed'], p['cand_value'], p['ref_value']] for p in (latest, available[not side])]
+        return dict(axis=pair.get('repeated_axis') or 'seed', target=group['metric_name'],
+                    arms=[pair['candidate'], pair['reference']], values=examples,
+                    method=' '.join(str(s)[:180] for s in fields).strip()[:300],
+                    inputs=fields, clues=_clues(source),
+                    ref='contrast:' + _digest([group.get('group_key'), pair])[:16])
+
+
 def _contrast(group, current_keys, raw):
     """Find an observed exception to a ranking, not a verdict about its cause.
 
@@ -192,7 +226,7 @@ def _contrast(group, current_keys, raw):
                                    clues=_clues(original),
                                    ref='contrast:' + _digest([group.get('group_key'), name, target, sorted(local)])[:16])))
     if not matches:
-        return None
+        return _repeat_gap(group, current_keys, raw)
     gap = max(matches, key=lambda m: m[0])[1]
     names = {v[0] for v in gap['values']}
     gap['shared_steps'] = _common_steps([raw[r['measurement_key']] for r in rows.values()

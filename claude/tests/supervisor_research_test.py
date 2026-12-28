@@ -104,7 +104,7 @@ class ResearchSupervisor(TestCase):
         Path('.lemvo-delegation').write_text('inline')
         os.environ['LEMVO_COLLEAGUE']='off'
         td,plan,_,calls=self.run_at('solo',[dict(advice='{"read":["S1"]}'),dict(advice='Independent review.')])
-        self.assertTrue(plan['observer_delivered'])
+        self.assertEqual(plan['supervisor_research']['status'], 'prepared')
         self.assertEqual(calls.call_count,2)
         self.assertEqual(w.load(td/'supervisor-reservation.json')['transport'],'claude')
 

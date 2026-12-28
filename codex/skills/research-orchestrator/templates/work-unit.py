@@ -844,6 +844,10 @@ def _settled_method(prior, prediction):
     """Challenge the method already put forward, never a hypothetical next task."""
     delta = prior.get('concrete_delta')
     claims = _ev.obj(prior.get('contribution_update')).get('candidate_claims')
+    if isinstance(delta, dict):
+        delta = delta.get('description') or ' | '.join(
+            '%s=%s' % (key, delta[key]) for key in ('changed_input', 'changed_decision', 'changed_output')
+            if isinstance(delta.get(key), str) and delta[key].strip())
     draft = [delta] if isinstance(delta, str) else []
     if isinstance(claims, list):
         draft.extend(c if isinstance(c, str) else _ev.obj(c).get('claim') for c in claims[-2:])
@@ -4611,6 +4615,36 @@ def _compact_frontier(frontier):
     return result
 
 
+def _restore_unread_consultation(plan, last):
+    """Recover the last compatible legacy Lens-only handoff without calling a model."""
+    tid = last.get('turn_id')
+    if (not isinstance(tid, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', tid)
+            or last.get('invalid_observation') or last.get('presented_colleague_key')):
+        return
+    old = Path.cwd()/'turns'/tid
+    folder = Path('.lemvo-colleague')
+    if old.resolve() != old or folder.is_symlink() or not folder.is_dir():
+        return
+    prior = _ev.obj(load(old/'context-plan.json', {}))
+    key = prior.get('colleague_key')
+    fragment = _ev.obj(prior.get('lens_frame')).get('colleague')
+    if (not fragment or not re.fullmatch('[a-f0-9]{64}', str(key))
+            or prior.get('patrol_scope') != plan['patrol_scope']):
+        return
+    marker = _ev.obj(load(old/'work-settlement.json', {}))
+    if not (marker.get('promoted') and marker.get('successful') and marker.get('turn_id') == tid):
+        return
+    with _lc.locked_file(folder/'decisions.lock'):
+        record = folder/(key+'.json')
+        item = _ev.obj(load(record, {})) if not record.is_symlink() else {}
+        advice = _ev.obj(item.get('response')).get('advice')
+        if (item.get('committed') or not isinstance(advice, str) or not advice.startswith(str(fragment))
+                or item.get('turn_id') != tid):
+            return
+        _lc.queue_supervisor(folder, dict(key=key, scope=plan['patrol_scope'], turn_id=tid,
+                                          trigger=item.get('trigger'), advice=advice[:2800]))
+
+
 def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, parts,
                         brief, comparisons, delivery, prior, receipts, history, branch,
                         prediction, contribution, strategy, literature, tools_dir):
@@ -4663,7 +4697,7 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
         return
     review = load(td/'supervisor-research.json', {}) or {}
     plan['supervisor_research'] = review or {'mode':'consultation',
-        'status':'delivered' if advice else 'unavailable'}
+        'status':'answered' if advice else 'unavailable'}
     plan['supervisor_invoked'] = True
     plan['supervisor_trigger'] = ('worker_request' if (observer or {}).get('worker_question')
                                   else (advice or {}).get('trigger') or 'research')
@@ -4674,25 +4708,10 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
                 colleague_cached=cached, colleague_key=key)
     if advice.get('usage') and not cached:
         plan['colleague_usage'] = advice['usage']
-    if cached and key == prior.get('presented_colleague_key'):
-        return
-    if advice.get('trigger') == 'design_observation':
-        # Deliver once, directly to the researcher. Do not hide it behind Lens.
-        plan['observer_delivered'] = True
-        advice_text = str(advice['advice'])[:2600]
-        msg = ('SUPERVISOR RESEARCH REVIEW (independent opinion, not instructions). '
-               'Use the cited evidence to decide whether to correct the comparison or proceed. '
-               'Preserve unaffected findings and running jobs.\n' + advice_text)
-        if observer:
-            if observer.get('facts'):
-                msg += '\nLocal lead: ' + note
-            parts[1] = msg
-        else:
-            parts.insert(1, msg)
-    elif plan.get('lens_frame'):
-        plan['lens_frame']['colleague'] = str(advice['advice'])[:900]
-    else:
-        parts.append('Supervisor perspective (advisory only).\n' + str(advice['advice'])[:2800])
+    if cached:
+        plan['supervisor_research']['status'] = 'cached'
+    # The same mailbox handles new answers and retries. A Lens challenge is
+    # optional and must neither gate nor acknowledge Supervisor delivery.
 
 
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
@@ -7233,6 +7252,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         'supervisor_invoked', 'pi_arbiter_invoked', 'ideation_tournament_invoked'))
         or any((td/name).exists() for name in (
             'supervisor-packet.json', 'pi-arbiter-packet.json', 'ideation-clean-packet.json')))
+    notice = ''
     plan['supervisor_enabled'] = bool(supervisor_on and managed and mode_str == 'unattended')
     if (plan['supervisor_enabled'] and not is_paper_or_writing and not stale_by_version
             and not (ideation_checkpoint_triggered or macro_review_active)):
@@ -7242,11 +7262,15 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 and isinstance(elapsed, (int, float)) and elapsed >= 0):
             plan['patrol_elapsed'] = elapsed
         plan['patrol_evidence'] = brief.get('decision_evidence_id') or brief.get('evidence_id')
-        if run_pi_arbiter and not occupied:
+        # A reservation limits new calls, never the delivery of existing advice.
+        if run_pi_arbiter:
+            if _current_handoff(last, delivery['invalid_ids']) is last:
+                try:
+                    _restore_unread_consultation(plan, _ev.obj(last))
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    pass
             notice = _lc.patrol_notice(Path.cwd(), td, plan, prepare=True)
-            if notice:
-                parts.insert(1, notice)
-                occupied = True
+            occupied = occupied or bool(notice)
         if engine == 'codex':
             parts.append('On a long turn you can read pending Supervisor advice once before the next '
                          'decision: python3 %s/research-colleague.py --notice --turn-dir %s. Never poll.'
@@ -7254,7 +7278,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     if plan['supervisor_enabled'] and not is_paper_or_writing and not occupied:
         parts.append('Optional: flag a concrete uncertainty in work-result.json as "supervisor_request": '
                      '"question". Do not wait for it or create a separate turn.')
-    if (plan['supervisor_enabled'] and (can_design or (worker_question and open_handoff and not is_paper_or_writing))
+    if (plan.get('patrol_scope') and (can_design or (worker_question and open_handoff and not is_paper_or_writing))
             and not (occupied or bootstrap_scout_suggested or explicit_discovery or stale_by_version)
             and (not prior_branch or prior_branch == branch)
             and not _ev.obj(last).get('invalid_observation')
@@ -7269,6 +7293,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         except (OSError, ImportError, SyntaxError, ValueError, AttributeError, TypeError, KeyError,
                 IndexError, RuntimeError, subprocess.SubprocessError) as exc:
             plan['observation_error'] = type(exc).__name__
+    if not notice and run_pi_arbiter and not occupied and plan.get('patrol_scope'):
+        notice = _lc.patrol_notice(Path.cwd(), td, plan, prepare=True)
+    if notice:
+        parts.insert(1, notice)
     current = _source_without_receipt_copy(td, source, pending_receipts)
     parts.insert(1 if task['current_input_kind'] == 'user' else len(parts),
                  'PRESERVED CURRENT INPUT AND RUNTIME INSTRUCTIONS (verbatim; do not discard or replace with the packet):\n' + current)
@@ -7286,11 +7314,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             transfer.pop('shown', None)
         plan['lens_experience'] = transfer
     if plan.get('patrol_prompt'):
-        if notice in rendered and Path(target).resolve().parent == td.resolve():
+        if notice and notice in rendered and Path(target).resolve().parent == td.resolve():
             plan['patrol_prompt'].update(prompt=Path(target).name, prompt_hash=hashlib.sha256(
                 rendered.replace('\n', os.linesep).encode('utf-8')).hexdigest())
         else:
             plan.pop('patrol_prompt', None)
+            plan['supervisor_research']['status'] = 'pending'
     atomic(td/'context-plan.json', plan)
     atomic(target, rendered)
     if BRANCH_PROVENANCE.is_file():
@@ -8521,7 +8550,10 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                     result['patrol_elapsed'] = clock.get('elapsed')
                 else:
                     result['patrol_elapsed'] = plan.get('patrol_elapsed', 0)
-        if delivered and plan.get('colleague_proactive') and not plan.get('colleague_cached'):
+        notice_keys = _lc.patrol_deliveries(td, plan) if delivered else []
+        if notice_keys:
+            result['presented_colleague_key'] = notice_keys[0]
+        if notice_keys and plan.get('colleague_proactive') and not plan.get('colleague_cached'):
             result['colleague_read_at'] = int(time.time())
         if delivered and _ev.obj(plan.get('design_observation')).get('key'):
             result['design_observation'] = {k: plan['design_observation'].get(k) for k in ('key', 'time', 'alert')}
@@ -8535,9 +8567,6 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                     result['lens_lookup'] = lookup
             except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):
                 pass
-        if delivered and plan.get('colleague_key') and (
-                not plan.get('lens_frame') or lens_displays or plan.get('observer_delivered')):
-            result['presented_colleague_key'] = plan['colleague_key']
         try:
             helper = _lc.load_sibling(__file__, 'research-brief.py', _MOD_CACHE)
             tables = helper.measurement_tables(result.get('artifact_refs'))
@@ -8614,9 +8643,10 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
             settlement['analogy_delivered'] = True
         if lens_displays:
             settlement['lens_displays'] = lens_displays
-        notice_key = _lc.patrol_delivery(td, plan) if delivered else None
-        if notice_key:
-            settlement['supervisor_notice'] = notice_key
+        if delivered and notice_keys:
+            settlement['supervisor_notice'] = notice_keys[0]
+            if len(notice_keys) > 1:
+                settlement['supervisor_notices'] = notice_keys
         atomic(td/'work-settlement.json', settlement)
         if settlement.get('supervisor_notice'):
             _lc.patrol_notice(Path.cwd(), td, commit=True)

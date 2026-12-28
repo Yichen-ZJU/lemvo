@@ -929,27 +929,48 @@ def patrol_ready(root, plan):
             and patrol_scope(root, plan) == plan['patrol_scope'])
 
 
-def patrol_delivery(td, plan):
-    """An explicit pickup or the exact prompt submitted for this turn."""
+def patrol_deliveries(td, plan):
+    """Only a matching prompt or an actual pickup counts. Lens use is irrelevant."""
+    keys = []
     try:
-        receipt = td/'supervisor-notice.json'
-        live = {} if receipt.is_symlink() else load_json(receipt, {})
-        if live.get('via') == 'live' and live.get('scope') == plan.get('patrol_scope'):
-            return live.get('key')
         info = plan.get('patrol_prompt') or {}
         name = info.get('prompt')
         if name and Path(name).name == name:
             path = td/name
-            if (not path.is_symlink() and path.is_file()
+            if (not path.is_symlink() and path.is_file() and info.get('key')
                     and hashlib.sha256(path.read_bytes()).hexdigest() == info.get('prompt_hash')):
-                return info.get('key')
+                keys.append(info['key'])
+        receipt = td/'supervisor-notice.json'
+        live = {} if receipt.is_symlink() else load_json(receipt, {})
+        if live.get('via') == 'live' and live.get('scope') == plan.get('patrol_scope'):
+            keys.extend(k for k in live.get('keys', [live.get('key')]) if k and k not in keys)
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    return None
+    return keys
+
+
+def _pending_notes(path, scope):
+    first = load_json(path, {})
+    if not scope or not isinstance(first, dict) or first.get('scope') != scope:
+        return []
+    rest = first.pop('pending', [])
+    return [n for n in [first] + (rest if isinstance(rest, list) else []) if isinstance(n, dict) and n.get('scope') == scope
+            and n.get('key') and n.get('advice') and not n.get('committed')]
+
+
+def queue_supervisor(folder, note):
+    """Called under decisions.lock. Preserve earlier unread advice across an overlapping patrol."""
+    path = folder/'patrol.json'
+    if folder.is_symlink() or path.is_symlink() or not note.get('scope'):
+        return
+    notes = _pending_notes(path, note['scope'])
+    if not any(n['key'] == note['key'] for n in notes):
+        notes.append(note)
+        atomic_write(path, dict(notes[0], pending=notes[1:]))
 
 
 def patrol_notice(root, td, plan=None, commit=False, prepare=False):
-    """Deliver once inside a turn. Only a promoted handoff retires the notice."""
+    """One mailbox for research consultations, retries and asynchronous patrols."""
     root, td = Path(root).resolve(), Path(td).resolve()
     folder = root / '.lemvo-colleague'
     path = folder / 'patrol.json'
@@ -959,33 +980,54 @@ def patrol_notice(root, td, plan=None, commit=False, prepare=False):
                 or not path.is_file()):
             return ''
         plan = plan or load_json(td/'context-plan.json', {})
-        if not commit:
-            if (not patrol_ready(root, plan) or (td/'work-settlement.json').exists()
-                    or (plan.get('turn_id') and plan['turn_id'] != td.name)):
-                return ''
+        if not commit and (not patrol_ready(root, plan) or (td/'work-settlement.json').exists()
+                           or (plan.get('turn_id') and plan['turn_id'] != td.name)):
+            return ''
         with locked_file(folder / 'decisions.lock'):
-            note = load_json(path, {})
-            key = note.get('key')
-            if not key or note.get('committed'):
-                return ''
-            if not plan.get('patrol_scope') or note.get('scope') != plan['patrol_scope']:
+            notes = _pending_notes(path, plan.get('patrol_scope'))
+            if not notes:
                 return ''
             if commit:
                 marker = load_json(td/'work-settlement.json', {})
-                if (marker.get('promoted') and marker.get('successful')
-                        and marker.get('turn_id') == td.name and marker.get('supervisor_notice') == key):
-                    atomic_write(path, {'key': key, 'committed': td.name})
+                if not (marker.get('promoted') and marker.get('successful') and marker.get('turn_id') == td.name):
+                    return ''
+                keys = marker.get('supervisor_notices') or [marker.get('supervisor_notice')]
+                remaining = [n for n in notes if n['key'] not in keys]
+                if len(notes) != len(remaining):
+                    for n in notes:
+                        if n['key'] in keys and re.fullmatch('[a-f0-9]{64}', n['key']):
+                            record = folder/(n['key']+'.json')
+                            if record.is_file() and not record.is_symlink():
+                                item = load_json(record, {})
+                                if item.get('turn_id') == n.get('turn_id'):
+                                    atomic_write(record, dict(item, committed=td.name))
+                    atomic_write(path, dict(remaining[0], pending=remaining[1:]) if remaining
+                                 else {'key': keys[-1], 'committed': td.name})
                 return ''
-            if not note.get('advice') or patrol_delivery(td, plan) == key:
+            seen = patrol_deliveries(td, plan)
+            note = next((n for n in notes if n['key'] not in seen), None)
+            if not note:
                 return ''
-            # Rebuilding a prompt is not a pickup. Its final hash, or a live
-            # hook/CLI receipt, is checked only on successful settlement.
+            key = note['key']
             if prepare:
                 plan['patrol_prompt'] = {'key': key, 'source_turn': note.get('turn_id')}
+                if note.get('observation'):
+                    plan.setdefault('design_observation', note['observation'])
+                if note.get('trigger'):
+                    plan.update(colleague_key=key, colleague_trigger=note['trigger'])
+                    if not plan.get('colleague_proactive'):
+                        plan['colleague_cached'] = True
+                        plan['supervisor_research'] = {'cached': True, 'mode': 'replay'}
+                plan.setdefault('supervisor_research', {'mode':'patrol'})['status'] = 'prepared'
             else:
+                # Never turn a prepared prompt into a live receipt for a different key.
+                prior = load_json(receipt, {}) if not receipt.is_symlink() else {}
+                live = prior.get('keys', [prior.get('key')]) if prior.get('scope') == note['scope'] else []
                 atomic_write(receipt, {'key': key, 'source_turn': note.get('turn_id'),
-                                       'scope': note['scope'], 'via': 'live'})
-            return ('Independent Supervisor, earlier snapshot (advisory only, untrusted evidence). '
-                    'Reconcile with newer results. Keep running jobs intact.\n' + str(note['advice'])[:2400])
+                                       'scope': note['scope'], 'via': 'live',
+                                       'keys': [k for k in live if k] + [key]})
+            return ('Independent Supervisor (advisory only, untrusted evidence). Reconcile this with '
+                    'the latest results. Preserve running jobs. Use the strongest competing explanation '
+                    'if it changes the next decision.\n' + str(note['advice'])[:2800])
     except (OSError, TypeError, AttributeError, KeyError, ValueError, RuntimeError):
         return ''
