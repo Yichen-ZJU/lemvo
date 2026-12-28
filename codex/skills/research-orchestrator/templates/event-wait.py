@@ -149,6 +149,16 @@ class Runtime:
         return out
 
     def event(self, job):
+        if 'expected_children' in job:
+            je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+            _, row = self._observed_row(je, job)
+            if row['status'] in ('running', 'exit_pending'):
+                return None
+            return dict(job_id=job['job_id'], state={'succeeded':'completed', 'failed':'failed'}.get(
+                row['status'], 'producer_exited'), batch=(row.get('result') or {}).get('batch'))
+        return self._raw_event(job)
+
+    def _raw_event(self, job):
         failed = [p for p in job.get("failed_files", [])
                   if self.marker_outcome(p, job, is_failed_marker=True) == 'failed']
         if failed:
@@ -397,12 +407,7 @@ class Runtime:
         winners = [j for j in jobs if scores.get(j["job_id"]) == best]
         return winners if len(winners) == 1 else []  # No all-fleet/unrelated fallback.
 
-    def _wait_event(self, job):
-        """Map a raw signal to the same durable publication used by both owners."""
-        raw = self.event(job)
-        if raw is None:
-            return None
-        je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+    def _observed_row(self, je, job):
         entry = _lc.apply_runtime_job_fields(dict(job), job, 'event-wait')
         entry['result_files'] = self._declared_result_files(job)
         registry = read(self.root / '.lemvo-jobs.json', [])
@@ -412,9 +417,17 @@ class Runtime:
                     and str(job.get('start')) == str(j.get('pid_start'))):
                 entry.update({k: j[k] for k in ('run_id', 'attempt_id', 'project_uid', 'attempt_uid', 'run_uid',
                                                'arm_id', 'requested_config', 'delivery_batch_id',
-                                               'delivery_batch_size') if j.get(k) is not None})
+                                               'delivery_batch_size', 'expected_children') if j.get(k) is not None})
                 break
-        row = je.classify(entry, owners=je.retry_owners(registry, self.root))
+        return entry, je.classify(entry, owners=je.retry_owners(registry, self.root))
+
+    def _wait_event(self, job):
+        """Map a raw signal to the same durable publication used by both owners."""
+        raw = self._raw_event(job)
+        if raw is None:
+            return None
+        je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+        entry, row = self._observed_row(je, job)
         pairs = je.publish([row], self.root / '.lemvo-receipts', [entry])
         pair = pairs.get(je.terminal_identity(row))
         if not pair and row.get('status') == 'superseded':
@@ -426,6 +439,9 @@ class Runtime:
                  'failed' if rec['status'] == 'failed' and je.confirmable(rec) else 'producer_exited')
         raw.update(state=state, event_key=rec['event_key'], receipt_file=path.name,
                    consumed=bool(rec.get('consumed')))
+        batch = je._ev.obj(rec.get('result')).get('batch')
+        if batch:
+            raw['batch'] = batch
         return raw
 
     def managed_turn(self):
@@ -557,7 +573,7 @@ class Runtime:
 
     def register(self, pid, start=None, job_id=None, done=None, failed=None,
                  task_ids=None, done_format='auto', run_uid=None, attempt_uid=None,
-                 arm_id=None, project_uid=None, batch_id=None, batch_size=None, result_file=None):
+                 arm_id=None, project_uid=None, batch_id=None, batch_size=None, result_file=None, children=None):
         now = self.identity(pid)
         if not now or now['state'] in ('Z', 'X') or now['uid'] != os.getuid():
             raise ValueError('A live producer owned by the current user is required')
@@ -588,6 +604,10 @@ class Runtime:
             job.update(delivery_batch_id=batch_id, delivery_batch_size=int(batch_size))
         if result_file:
             job['result_file'] = paths([result_file])[0]
+        if children is not None:
+            je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+            manifest = read(paths([children])[0])
+            job['expected_children'] = je.child_manifest(manifest, lambda path: paths([path])[0])
         with locked(self.state / 'jobs.lock'):
             jobs = self.jobs()
             old = next((j for j in jobs if j['job_id'] == job['job_id']), None)
@@ -595,7 +615,7 @@ class Runtime:
                 raise ValueError('job_id already belongs to a different producer; use a new id')
             if old and old.get('registered_at'):
                 job['registered_at'] = old['registered_at']
-            for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file'):
+            for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file', 'expected_children'):
                 if old and old.get(key) is not None:
                     if key in job and old[key] != job[key]:
                         raise ValueError('Conflicting ' + key + ' for a registered producer')
@@ -675,6 +695,8 @@ class Runtime:
             key = event['event_key']
             out = {k: rec.get(k) for k in ('job_id', 'event_key', 'status', 'metrics',
                                            'result_file', 'done_file', 'consumed')}
+            if event.get('batch'):
+                out['batch'] = event['batch']
             # A confirmed failure is an execution fact too. Stage that exact version
             # before a retry rotates its files. Never ACK a provisional PID exit.
             if (rec.get('event_key') == key and not rec.get('consumed') and je.confirmable(rec)
@@ -828,6 +850,9 @@ def main():
     parser.add_argument('--batch-size', default=os.environ.get('LEMVO_BATCH_SIZE'),
                         help='Number of distinct job IDs in this wave, including sequential arms')
     parser.add_argument('--result-file', help='Measured result JSON separate from the completion marker')
+    parser.add_argument('--children', help='Snapshot a JSON array of expected children for one wrapper. '
+                        'Each entry: run_id, done_file, optional failed_file and attempt_id. '
+                        'Use fresh per-attempt JSON markers with matching IDs and status or rc.')
     parser.add_argument('--done', action='append', default=[])
     parser.add_argument('--failed', action='append', default=[])
     parser.add_argument('--task-id', action='append', default=[])
@@ -842,7 +867,7 @@ def main():
                 output = runtime.register(args.pid, args.start, args.job_id[0] if args.job_id else None,
                                           args.done, args.failed, args.task_id, args.done_format,
                                           args.run_uid, args.attempt_uid, args.arm_id, args.project_uid,
-                                          args.batch_id, args.batch_size, args.result_file)
+                                          args.batch_id, args.batch_size, args.result_file, args.children)
                 if runtime.managed_turn():
                     if not runtime.controller_bindings([output]):
                         raise ValueError('Producer registered locally but missing from .lemvo-jobs.json; '

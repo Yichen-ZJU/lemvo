@@ -180,6 +180,17 @@ python3 "$T/event-wait.py" register --root "$PWD" --pid "$PID" --job-id "$ID" \
   --done "$DONE" --result-file "$SCORES" --batch-id "$WAVE" --batch-size "$N"
 ```
 
+单个包装脚本代跑多组实验时，注册命令加 `--children children.json`。文件是预期子任务的 JSON 数组，登记时保存快照。例如
+
+```json
+[{"run_id":"arm-a","done_file":"a/done.json","failed_file":"a/failed.json"},
+ {"run_id":"arm-b","done_file":"b/done.json","attempt_id":"second"}]
+```
+
+每份子回执写入匹配的 `run_id`、已声明的 `attempt_id` 和明确的 `rc`、`exit_code` 或终态。所有成员确认成功且父任务成功才结清整批。摘要区分失败和未核实的成员，先查未核实的产物，保留已完成的组。未声明成员的旧作业沿用进程语义。`--batch-id` 只合并唤醒，不能替代子任务清单。
+
+Supervisor 已指定研究任务时，Lens Evolution 可在同一交接中解读新证据和上次预测。它不另开评审、不抢占任务，也不把失败回执当成方法效果。
+
 若完成标志本身就是测量 JSON，省去 `--result-file`。串行包装脚本也可只在自身环境设置 `LEMVO_BATCH_ID` 和 `LEMVO_BATCH_SIZE`。批次仅改变唤醒时间。需要依赖前一步才能设计下一步、或彼此独立决策的作业按原方式单独登记。未注册的下一成员最多等 90 秒，最早待交成功回执最多等两小时（`LEMVO_BATCH_JOIN_SEC`、`LEMVO_BATCH_MAX_SEC`）。失败、更正、里程碑、其他就绪决策和用户指导可提前交付。大批次沿用单次 20 份回执上限。无独立工作时交回 waiting 并结束这一轮。控制器负责等待，保留活作业。
 
 轮内已处理的新增结果，可用 `python3 "$T/event-wait.py" harvest --root "$PWD" --job-id A --job-id B` 一次领取。成功显式提交工作结果后确认所见的准确版本。查询状态、工具失败、进程退出、删除登记都不等于确认。等待时移除且已有成功结果的旧登记可随下一次有效事件一并交付，默认最长一小时（`LEMVO_LATE_JOIN_SEC`）。把对应等待参数设为 0 可取消等待。

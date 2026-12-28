@@ -532,6 +532,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     terms.extend(affected[:4] or [latest.get('id'), latest.get('purpose')])
 
     mode = 'discovery' if stage in ('opening', 'discovery') else 'evolution'
+    assigned = mode == 'evolution' and view.get('assigned')
     if mode != 'evolution' or view.get('outstanding_comparisons') or not include_method:
         choice_gap = None
     parts = []
@@ -556,6 +557,8 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
                     'Keep the missing comparison open.')
         elif choice_gap:
             move = _choice_gap(choice_gap)
+        elif assigned:
+            move = 'Could a simpler mechanism explain the results?'
         elif stage == 'reconsider':
             move = ('What hidden premise keeps recent attempts alike? Retain measured gains in scope; '
                     'consider changing the representation, feedback site, or constraint—or re-open Discovery.')
@@ -570,7 +573,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         if prediction:
             parts.append('Earlier prediction (compare with new evidence, revisable): ' +
                          json.dumps(_short(prediction, 200), ensure_ascii=False))
-        if not view.get('outstanding_comparisons'):
+        if not assigned and not view.get('outstanding_comparisons'):
             parts.append(_EVOLUTION_EXIT)
             ids = affected or [latest.get('id')]
             hints = [_short(i, 55) for i in ids if i][:2]
@@ -620,7 +623,10 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
     if mode == 'evolution':
         if analogy and not draft_only:
             parts.append(analogy)
-        if choice_gap and choice_gap.get('arms'):
+        if assigned:
+            parts.append('Within this assignment, what change to the method predicts a different outcome? '
+                         'Preserve the prediction when useful.')
+        elif choice_gap and choice_gap.get('arms'):
             parts.append('What separates these cases besides chance? Sketch a change to the decision itself. '
                          'After drafting, a mechanism from another field may predict a different outcome. '
                          'Use the cheapest matched comparison that separates them; keep uncertainty visible.')

@@ -1,3 +1,8 @@
+# 4.1.7 - 2026-12-28
+
+- Supervisor keeps the research assignment. Lens Evolution can challenge the mechanism against new evidence in the same handoff, without another model call or a separate review.
+- A wrapper can register its expected children with `--children`. Both runtimes reconcile individual receipts and report failed and unverified IDs to the worker, even when the wrapper exits successfully. Existing single jobs keep their process semantics.
+
 # 4.1.6 - 2026-12-28
 
 - Supervisor consultations and asynchronous patrols share a durable inbox. The worker receives the opinion directly, independently of Lens. Only a successful handoff of the matching prompt or live pickup confirms delivery.

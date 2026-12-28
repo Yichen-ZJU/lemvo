@@ -76,6 +76,9 @@ def classify_marker_json(obj, expected_run_id=None, expected_pid=None, expected_
 
     if norm_status in NON_TERMINAL_MARKER_STATES or (not norm_status and norm_state in NON_TERMINAL_MARKER_STATES):
         return 'non-terminal'
+    # rc is a process return code, including for wrappers without a manifest.
+    if 'rc' in obj and (type(obj['rc']) is not int or obj['rc'] != 0):
+        return 'failed'
     if (norm_status in FAILED_MARKER_STATES
             or (not norm_status and norm_state in FAILED_MARKER_STATES)
             or (is_int_code and code != 0)
@@ -110,7 +113,7 @@ def apply_runtime_job_fields(target, rj, source_label):
             target.pop(key, None)
         if not target.get(key) and rj.get(key):
             target[key] = rj[key]
-    for key in JOB_ROUTING_KEYS:
+    for key in JOB_ROUTING_KEYS + ('expected_children',):
         if not same_process:
             target.pop(key, None)
         if rj.get(key) is not None:

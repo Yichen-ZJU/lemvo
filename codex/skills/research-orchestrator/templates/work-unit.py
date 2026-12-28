@@ -472,15 +472,31 @@ def _has_active_job(raw_jobs):
     return False
 
 
+def _process_only(r):
+    # Old launchers expose rc and timing as inferred metrics. Keep the
+    # original terminal identity for ACK, but do not promote it to evidence.
+    if r.get('trigger') != 'job-terminal' or r.get('status') not in ('completed', 'succeeded'):
+        return False
+    result, metrics = r.get('result') or {}, r.get('metrics') or {}
+    if not isinstance(result, dict) or not isinstance(metrics, dict):
+        return False
+    if r.get('result_file') and r.get('result_file') != r.get('done_file'):
+        return False
+    fields = set(result) | set(metrics)
+    return bool((r.get('exit_code') is not None or fields.intersection(('rc', 'exit_code')))
+                and fields.issubset(('status', 'state', 'run_id', 'job_id', 'rc', 'exit_code',
+                                     'elapsed_s', 'ended_utc', 'log_path')))
+
+
 def _research_view(fixed, locked, active, pending, strategy, previous):
     """A view in the current model turn. Never a wake, a launch or a branch transition."""
     facts = (strategy or {}).get('evidence_brief') or {}
     updated = bool(facts.get('evidence_id') and facts['evidence_id'] != previous.get('evidence_id')
                    and (facts.get('series') or facts.get('latest_qualitative') or facts.get('unassigned_reports')))
-    delivered = any(r.get('status') in ('succeeded', 'milestone', 'completed')
+    delivered = any((r.get('status') in ('succeeded', 'milestone', 'completed') and not _process_only(r))
                     or r.get('trigger') == 'job-milestone' for r in pending)
     choice = bool(not fixed and not locked and (delivered or updated))
-    return dict(available=choice, parallel=bool(active and choice),
+    return dict(available=choice, new_evidence=delivered or updated, parallel=bool(active and choice),
                 affected_runs=[r['run_id'] for r in pending if r.get('run_id')],
                 review=bool(choice and ((strategy or {}).get('direction_pivot_suggested')
                                          or (strategy or {}).get('macro_review_armed'))),
@@ -514,6 +530,25 @@ def _receipt_preview(receipts, covered_keys=None, receipt_keys=None):
     for i, item in enumerate(receipts):
         st = str(item.get('status') or '').strip().lower()
         keys = receipt_keys[i] if receipt_keys else None
+        if _process_only(item):
+            record = {k: item[k] for k in ('run_id', 'trigger', 'done_file') if k in item}
+            record.update(status='process_exit_only', read_full='work-unit.json#delivered_receipts[%d]' % i)
+            rows.append(record)
+            continue
+        batch = _ev.obj(item.get('child_outcome'))
+        if batch:
+            # Keep execution facts visible even though failed measurements
+            # are excluded from the scientific comparison above.
+            record = {k: item[k] for k in ('run_id', 'status', 'trigger') if k in item}
+            record['read_full'] = 'work-unit.json#delivered_receipts[%d]' % i
+            record['children'] = {k: batch.get(k) for k in ('total', 'succeeded')}
+            for kind in ('failed', 'unverified'):
+                ids = batch.get(kind)
+                if isinstance(ids, list) and ids:
+                    record['children'][kind] = [str(x)[:96] for x in ids[:6]]
+                    record['children'][kind + '_count'] = len(ids)
+            rows.append(record)
+            continue
         # The run_id on a batch envelope can be just its last arm. Fold only
         # when every observation in this precise delivery has a shown group.
         if (keys and keys.issubset(covered)
@@ -553,6 +588,8 @@ def _receipt_payload(receipt):
 
 def _receipt_rows(receipt):
     """Accept controller envelopes and historical inline lists without mixing arms."""
+    if _process_only(receipt):
+        return []
     payload = _receipt_payload(receipt)
     batch = isinstance(payload, list)
     unusable = _ev.invalid(receipt) or _ev.pending(receipt) or receipt.get('unverified_exit')
@@ -644,10 +681,14 @@ def _delivery_evidence(root, receipts, strategy=None, ledger_rows=None, include_
         complete = not stale and (not isinstance(payload, list) or len(batch) == len(payload))
         receipt_keys.append(keys if complete else None)
         if stale:
+            outcome = _ev.obj(receipt.get('result'))
             # Retain receipt identity and error state. Full records remain on disk for diagnosis.
             receipt = {k: receipt[k] for k in ('run_id', 'attempt_uid', 'trigger', 'status',
                        'exit_code', 'done_file', 'result_file', 'has_retraction') if k in receipt}
-            receipt['measurement_notice'] = 'Original values invalid, superseded or unresolved. See current ledger.'
+            if outcome.get('reason') == 'incomplete_child_batch' and _ev.obj(outcome.get('batch')):
+                receipt['child_outcome'] = outcome['batch']
+            else:
+                receipt['measurement_notice'] = 'Original values invalid, superseded or unresolved. See current ledger.'
         previews.append(receipt)
     # The initial consolidation may have counted both an envelope and its ledger
     # mirror. Rebuild references on the folded index, never retain that transient tie.
@@ -5751,11 +5792,19 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and (independent_delivery or not any(
             r.get('trigger') in ('job-terminal', 'job-milestone') for r in pending_receipts))
     )
-    open_handoff = (not is_user_turn and not is_guided_mode and not single_decision_locked
+    research_eligible = (not is_user_turn and not is_guided_mode
                     and not (macro_review_active or ideation_checkpoint_triggered or fixed_protocol_task)
                     and (not active_job_running or dag_handoff_override or research_view['parallel'])
                     and kind_low not in ('confirmation', 'replication', 'reproduction'))
+    open_handoff = research_eligible and not single_decision_locked
     can_design = open_handoff and not continuing_impl and not is_paper_or_writing
+    # A decision reserves the action, not the worker's ability to use evidence.
+    # Only a research assignment can carry this local view. It cannot open a
+    # second decision, force external retrieval or replace the directive.
+    assigned_evolution = bool(
+        research_eligible and supervisor_override_active and not is_paper_or_writing
+        and supervisor_verdict.get('action') in ('REASSIGN_ACTION', 'REVISE_AGENT_CONSTRAINT')
+        and research_view['new_evidence'] and not active_job_running and not stale_by_version)
     bootstrap_scout_suggested = bool(
         not disc_candidate and not single_decision_locked and not strategy_issue
         and not has_directions
@@ -5945,6 +5994,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     lens_stage = ''
     if explicit_discovery:
         lens_stage = 'discovery'
+    elif assigned_evolution:
+        lens_stage = 'result'
+        research_view['assigned'] = True
     elif not (single_decision_locked or is_paper_or_writing or fixed_protocol_task or continuing_impl):
         if bootstrap_scout_suggested:
             lens_stage = 'opening'
@@ -5962,7 +6014,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         rel_skills = [writing_entry + '/SKILL.md']
     else:
         rel_skills = list(skill_paths(kind, interactive_ideation=interactive_ideation))
-    if lens_stage:
+    if lens_stage and not assigned_evolution:
         for ref in skill_paths('idea', interactive_ideation=interactive_ideation):
             if ref not in rel_skills:
                 rel_skills.append(ref)
@@ -6356,6 +6408,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                            'Continue the assigned implementation. Keep comparisons local to the affected work. '
                            'Originals in %s/work-unit.json (delivered_receipts).' % td)
         rcpt_blocks = [rcpt_header]
+        if any(r.get('child_outcome') for r in delivery['receipts']):
+            rcpt_blocks.append('Preserve successful children. Check unverified runs before retrying missing work.')
         if managed and any(r.get('delivery_batch_id') for r in pending_receipts):
             rcpt_blocks.append('One decision for the delivered wave. Full precision and event identities in '
                                '%s/receipt-index.json. Use comparable arms together, keep missing arms open, '
@@ -6378,7 +6432,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     shown_lens_refs_turn = []
     shown_peer_refs_turn = []
     analogy, transfer = '', {}
-    design_turn = (can_design and not is_user_turn and not fixed_protocol_task
+    design_turn = ((can_design or assigned_evolution) and not is_user_turn and not fixed_protocol_task
                    and lens_stage in ('result', 'reconsider')
                    and kind_low not in ('scale', 'scale_up', 'scale-up', 'expansion')
                    and not research_view.get('outstanding_comparisons'))
@@ -6478,7 +6532,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 except (OSError, ImportError, SyntaxError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
                     plan['prior_method_lookup'] = 'error'
                     plan['prior_method_error'] = type(exc).__name__
-    if smod is not None and hasattr(smod, 'build_branch_lineage') and has_strategy_data and (
+    if not assigned_evolution and smod is not None and hasattr(smod, 'build_branch_lineage') and has_strategy_data and (
         lens_stage in ('discovery', 'reconsider', 'result') or deanchored_mode
     ):
         try:

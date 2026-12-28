@@ -827,6 +827,11 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
     if is_failed_marker and attempt.get('resumed') and running and not _matches_resumed_attempt(obj, attempt):
         return {'state': 'old-marker'}
 
+    if 'expected_children' in job and 'rc' in obj:
+        # A process wrapper may use rc instead of exit_code. Neither can
+        # override a non-zero or malformed return code from the same wrapper.
+        obj = dict(obj, exit_code=_batch_code(obj))
+        default_succeeded_without_status = True
     code = obj.get('exit_code')
     is_int_code = isinstance(code, int) and not isinstance(code, bool)
     metrics_payload = _extract_metrics_payload(obj)
@@ -2592,6 +2597,97 @@ def retry_owners(jobs, root='.'):
             for slot, procs in slots.items() if len(procs) > 1}
 
 
+def child_manifest(rows, resolve=None):
+    """A launch-time snapshot, independent of what the wrapper manages to finish."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('Expected a nonempty JSON array of child descriptors')
+    ids, markers, children = set(), set(), []
+    for r in rows:
+        rid = r.get('run_id') if isinstance(r, dict) else None
+        if not isinstance(rid, str) or not rid.strip() or rid in ids:
+            raise ValueError('Each child needs a distinct run_id')
+        ids.add(rid)
+        child = {'run_id': rid}
+        if 'attempt_id' in r:
+            if type(r['attempt_id']) not in (str, int) or not str(r['attempt_id']).strip():
+                raise ValueError('Expected a nonempty child attempt_id')
+            child['attempt_id'] = r['attempt_id']
+        for field in ('done_file', 'failed_file'):
+            if field == 'failed_file' and not r.get(field):
+                continue
+            path = r.get(field)
+            if not isinstance(path, str) or not path.strip() or '\0' in path:
+                raise ValueError('Each child needs a valid ' + field)
+            path = resolve(path) if resolve else os.path.normpath(path)
+            if path in markers:
+                raise ValueError('Use distinct terminal markers for each child')
+            markers.add(path)
+            child[field] = path
+        children.append(child)
+    return children
+
+
+def _batch_code(doc):
+    codes = [doc[k] for k in ('rc', 'exit_code') if k in doc]
+    return next((v if type(v) is int else 1 for v in codes if type(v) is not int or v), 0)
+
+
+def _child_state(child, started):
+    """Read small terminal JSON markers only. Child and parent PIDs need not match."""
+    states = []
+    for field in ('done_file', 'failed_file'):
+        if not child.get(field):
+            continue
+        path = Path(child[field])
+        try:
+            if not path.is_file() or (started and path.stat().st_mtime < started):
+                continue
+            doc, _ = _load_bounded_json(path)
+        except (OSError, RecursionError):
+            return 'unverified'
+        if not isinstance(doc, dict) or doc.get('run_id') != child['run_id']:
+            return 'unverified'
+        if 'attempt_id' in child and (doc.get('attempt_id') is None or
+                                       str(doc['attempt_id']) != str(child['attempt_id'])):
+            return 'unverified'
+        coded = 'rc' in doc or 'exit_code' in doc
+        obj = dict(doc, exit_code=_batch_code(doc)) if coded else doc
+        state = _lc.classify_marker_json(obj, default_succeeded_without_status=coded,
+                                         is_failed_marker=field == 'failed_file')
+        if field == 'failed_file' or _ev.invalid(obj) or _ev.pending(obj):
+            state = 'failed' if state == 'failed' else 'unverified'
+        if obj.get('state') and obj.get('status') and str(obj['state']).lower() not in _lc.SUCCEEDED_MARKER_STATES:
+            state = 'unverified'
+        states.append(state)
+    return states[0] if len(states) == 1 and states[0] in ('succeeded', 'failed') else 'unverified'
+
+
+def _batch_outcome(job, attempt, observed, running):
+    """The parent's exit is necessary but not sufficient for batch success."""
+    if not observed or observed.get('state') not in ('succeeded', 'failed'):
+        return observed
+    try:
+        children = child_manifest(job['expected_children'])
+    except ValueError:
+        return {'state': 'failed', 'result': {'reason': 'invalid_child_manifest'}}
+    started = producer_started(job, attempt) or _to_float_opt(job.get('started_epoch') or job.get('registered_at'))
+    batch = dict(total=len(children), succeeded=0, failed=[], unverified=[])
+    for child in children:
+        state = _child_state(child, started)
+        if state == 'succeeded':
+            batch['succeeded'] += 1
+        else:
+            batch[state].append(child['run_id'])
+    if running and batch['unverified']:
+        return {'state': 'running'}
+    result = dict(observed.get('result') or {}, batch=batch)
+    if batch['succeeded'] != batch['total']:
+        result.update(status='failed', reason='incomplete_child_batch', wrapper_status=observed['state'])
+        result.pop('state', None)
+        observed = dict(observed, state='failed', metrics=None)
+    return dict(observed, result=result, fingerprint=_ev.digest([observed.get('fingerprint'), batch]))
+
+
 def classify(job, now=None, owners=None):
     now = time.time() if now is None else now
     external = bool(job.get('external_coordinator'))
@@ -2830,6 +2926,9 @@ def classify(job, now=None, owners=None):
             return row
         if observed and any(_alive_identity(int(p), s) for p, s in procs if (p, s) != proc):
             observed = None  # concurrent writers, no reliable attribution yet
+
+    if 'expected_children' in job:
+        observed = _batch_outcome(job, attempt, observed, running)
 
     harvested = False
     if not running:
@@ -3171,7 +3270,8 @@ def publish(rows, directory, jobs=None):
                     'name', 'run_id', 'job_id', 'attempt_id', 'pid', 'pid_start', 'start', 'project_uid', 'run_uid',
                     'attempt_uid', 'arm_id', 'done_format', 'done_files', 'failed_files', 'result_files', 'source',
                     'resume_pid', 'resume_pid_start', 'resume_attempt_id', 'resume_attempt_uid',
-                    'started_epoch', 'resume_started_epoch', 'accept_cached_markers', 'requested_config'))
+                    'started_epoch', 'resume_started_epoch', 'accept_cached_markers', 'requested_config',
+                    'expected_children'))
                 atomic(watch, {k: sources[scope][k] for k in fields if k in sources[scope]})
         return {scope: _latest_terminal(past) for scope, past in groups.items() if past}
 

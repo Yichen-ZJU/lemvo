@@ -39,7 +39,7 @@ Read [runtime-recovery.md](references/runtime-recovery.md) when starting a contr
 
 ## 从研究问题到下一步（Lemvo 4.0）
 
-同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。结果文件和完成标志分开时指定 --result-file，并将退出状态（`done.json`）、小型标量指标摘要与逐样本原始预测分开落盘，避免超大预测 JSON 阻塞结算。确定性多 Seed 复现可用 `job-events.py run-seeds`（零 LLM 漂移），配对样本统计与多 Seed 汇总可用 `research-brief.py --paired-stats / --seed-summary`。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
+同一研究决策下的多组对照可以合批交付。用不同作业 ID、相同的 --batch-id 和 --batch-size 登记。一个脚本代跑多组时，登记时用 `--children children.json` 列出各组回执（见 `references/work-units.md`）。脚本退出只能说明脚本结束，实验完成要看各组产物。结果文件和完成标志分开时指定 --result-file，并将退出状态（`done.json`）、小型标量指标摘要与逐样本原始预测分开落盘，避免超大预测 JSON 阻塞结算。确定性多 Seed 复现可用 `job-events.py run-seeds`（零 LLM 漂移），配对样本统计与多 Seed 汇总可用 `research-brief.py --paired-stats / --seed-summary`。等待交给控制器。对照齐备后，先判断哪些解释仍成立，据此构建方法、补关键对照或推进写作。保留有信息量的负结果及其适用条件。
 
 托管执行时，先用工作单的 RESEARCH BRIEF、BRANCH LINEAGE、当前指令和最新对照决定行动。仅在信息缺失、进度改变或需看原始条件时补读。长任务登记后，若没有独立研究工作，写本轮 work-result.json（status 为 waiting）并结束本轮，控制器负责等待。保留在跑作业和未处理回执。出现真正的竞争解释时，可按工作单提供的入口请一位独立研究者提出区分预测，实验、授权和结果结算仍归当前主控。详见 [执行与交接](references/work-units.md)。
 

@@ -77,6 +77,8 @@ def prompt(source, target):
             parts.append('The outer controller owns waits. Register once with ' + register +
                          '. For comparable arms meant for a single decision, use distinct IDs and the same '
                          '--batch-id UNIQUE_WAVE --batch-size N on each registration (also for sequential arms). '
+                         'For one wrapper with multiple children use --children FILE, a JSON list of '
+                         '{run_id,done_file,failed_file?} with fresh per-child JSON receipts (run_id and status or rc). '
                          'Use --result-file METRICS_JSON for a separate measured result. '
                          'Continue independent work if useful. Once only registered dependencies remain, '
                          'save your handoff in ' + str(Path(os.environ['LEMVO_TURN_DIR']) / 'work-result.json') +
