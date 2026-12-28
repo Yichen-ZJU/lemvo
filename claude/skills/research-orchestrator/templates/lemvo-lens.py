@@ -2,6 +2,7 @@
 """One unified ideation core (Lens Discovery & Lens Evolution). No extra model or scheduler."""
 from pathlib import Path
 import json
+import os
 import re
 import runpy
 import sys
@@ -284,9 +285,9 @@ _BUILD_SHORT = (
     '(producer -> consumer) and predict where a simpler rival behaves differently.'
 )
 _EVOLUTION_EXIT = (
-    'If a core premise broke or a deeper anomaly emerged, re-scout now with lemvo-lens.py (public terms) '
-    'or request a clean-slate Discovery next turn via next_task={"kind":"discovery","objective":"..."} '
-    '(optional public_query).'
+    'If the question changes, refresh stale leads with lemvo-lens.py scout (public terms only) '
+    'or set next_task.public_query to public English terms for the new mechanism. '
+    'For clean-slate Discovery use next_task={"kind":"discovery","objective":"..."}.'
 )
 _FRESH_EYES = (
     'FRESH-EYES REFLECTION (one-shot on current branch evidence; advisory, never a forced pivot): '
@@ -295,7 +296,7 @@ _FRESH_EYES = (
 )
 
 
-def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude_refs=None):
+def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude_refs=None, focus=''):
     """Bound disk reads. Do not send project text to a search endpoint."""
     cards, peers, passages = [], [], []
     if need_lens:
@@ -333,29 +334,66 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
                 content = f.read(262144).decode('utf8', 'replace')
                 saved, hits, _ = _sources(content)
             if need_lens:
-                passages.extend(_passages(content, query))
+                passages.extend(_passages(content, focus or query))
             if need_lens:
                 for c in saved:
                     c['ref'] = path.name + ' ' + c['ref']
                 cards.extend(saved)
             if need_peers:
                 peers.extend(hits)
+    # A current operator outranks a shared word in the opening question.
+    # Apply the same ordering to cards AND peers, keeping their provenance.
     rows, picked_peers = _select(
         cards if need_lens else [],
         peers if need_peers else [],
-        query,
+        focus or query,
         1,
         exclude_refs=exclude_refs,
     )
+    if need_lens and not rows and focus:
+        passages.extend(_reader_passages(d, focus, exclude_refs or ()))
     if need_lens and not rows:
         for _, pid, text, location in sorted(passages, key=lambda row: row[0], reverse=True):
             ref = 'arXiv:' + pid
-            if ref not in (exclude_refs or ()):
+            if ref not in (exclude_refs or ()) and (not focus or _index_terms(text) & _index_terms(focus)):
                 rows = [dict(ref=ref, excerpt=text)]
                 if location:
                     rows[0]['location'] = location
                 break
     return (rows if need_lens else []), (picked_peers if need_peers else [])
+
+
+def _reader_passages(folder, question, excluded):
+    """Reuse the paper reader's saved text, including section reads outside the opening survey."""
+    import lemvo_common as lc
+    if not folder.is_dir() or folder.is_symlink():
+        return
+    ps = lc.load_sibling(__file__, 'paper-search.py', _PAPER_CACHE)
+    terms = ps.passage_terms(question)
+    paths = []
+    for parent in (folder, folder / 'closest'):
+        if parent.is_symlink():
+            continue
+        for path in parent.glob('*.md'):
+            if not path.is_symlink() and path.is_file() and re.search(r'\d{4}\.\d{4,5}', path.name):
+                paths.append(path)
+    # Never search old decisions, generated prose or code as if they were external papers.
+    for path in sorted(paths, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)[:10]:
+        with path.open('rb') as stream:
+            head = stream.readline(512).decode('utf-8-sig', 'replace')
+            m = re.match(r'<!-- paper_id=(\d{4}\.\d{4,5})(?:v\d+)? source=alphaxiv-(full|overview)-md ', head)
+            if (not m or m[1] not in re.findall(r'\d{4}\.\d{4,5}', path.name)
+                    or 'arXiv:' + m[1] in excluded):
+                continue
+            body = stream.read(65536).decode('utf-8', 'replace').partition('> ' + ps.CONSTRUCTIVE_FOOTER)[0]
+        if not ps.passage_overlap(body, terms):
+            continue
+        selection = ps.select_passage(body, question)
+        quote = selection['passage']
+        hits = ps.passage_overlap(quote, terms)
+        if hits:
+            yield ((len(hits), selection['passage_score']), m[1], _short(quote, 300),
+                   _short(m[2] + ' ' + selection['section'], 72))
 
 
 def _survey_lead(root, draft, excluded, common=()):
@@ -502,7 +540,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
                   exclude_refs=None, reflection_prompt=False, discovery_focus=None,
                   discovery_public_query=None, comparison_view=None, analogy='',
                   method_focus='', prediction='', include_method=True, choice_gap=None,
-                  draft_only=False, turn_name=''):
+                  draft_only=False, turn_name='', write_draft=False):
     """Build compact Lens Discovery or Lens Evolution prompt plus actually-shown lead metadata."""
     # Preserve backward compatibility if a caller passes sources_shown only.
     if lens_shown is None:
@@ -651,11 +689,15 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         # Pass the bound turn explicitly too. Never search for a "latest" turn.
         import shlex
         slot = (' --turn-dir ' + shlex.quote('turns/' + turn_name)) if turn_name else ''
-        parts.append('For a new method, form your own operation and prediction from the problem and evidence. '
-                     'Then test that draft against nearby work and authorized experience locally: '
-                     'python3 "%s" challenge --candidate "<change and prediction>"%s. '
-                     'Keep or revise it in this turn. Skip lookup for routine execution.' %
-                     (Path(__file__).resolve().as_posix(), slot))
+        if write_draft and turn_name:
+            lookup = ('Write your change and prediction as plain text to turns/%s/lens-draft.txt '
+                      'with Write for local Lens challenge (no shell). If hooks are off, '
+                      'use lemvo-lens.py challenge --candidate TEXT%s.' % (turn_name, slot))
+        else:
+            lookup = 'python3 "%s" challenge --candidate "<change and prediction>"%s.' % (
+                Path(__file__).resolve().as_posix(), slot)
+        parts.append('For new methods, sketch independently before checking nearby work locally. '
+                     + lookup + ' Keep or revise it this turn. Skip for routine execution.')
     meta = {
         'mode': mode,
         'stage': stage,
@@ -689,6 +731,85 @@ def challenge_frame(goal, query, exclude_refs=()):
     return frame
 
 
+def focus_terms(*cues):
+    """Short PRIVATE index key from a live question, including compound metric names."""
+    import lemvo_common as lc
+    xp = lc.load_sibling(__file__, 'lens-experience.py')
+    skip = _GENERIC_TERMS | xp._COMMON
+    words = []
+    for cue in cues:
+        if not isinstance(cue, str):
+            continue
+        # Ignore file references in deliverable forecasts, including CJK-adjacent paths.
+        text = re.sub(r'(?:[a-z0-9_.-]*[/\\])+[a-z0-9_.-]+|[a-z0-9_-]+\.[a-z]{2,5}(?![a-z])',
+                      ' ', cue[:500].casefold())
+        for term in re.findall(r'[a-z]{3,}', text):
+            if term not in skip and term not in words:
+                words.append(term)
+                if len(words) == 14:
+                    return ' '.join(words)
+    return ' '.join(words)
+
+
+def local_peers(focus):
+    """The local index is the only transport for an inferred/private query."""
+    import lemvo_common as lc
+    if not focus:
+        return []
+    pc = lc.load_sibling(__file__, 'peer-catalog.py', _PAPER_CACHE)
+    return pc.search_peers(focus, limit=3, enrich=0).get('hits') or []
+
+
+def research_references(root, focus, packet=None):
+    """A read-only second opinion. No display receipts, borrowed advice or remote queries."""
+    refs = {}
+    if not focus:
+        return refs
+    packet = packet or {}
+    try:
+        method, title = _method_lead(root, [focus], (), candidate=focus)
+        if method and method.get('mechanism') and method.get('ref'):
+            # Validated notes are already bounded. Keep negations and qualifiers intact.
+            refs['peers'] = {k: method[k] for k in ('ref', 'mechanism', 'scope', 'locator') if method.get(k)}
+            refs['peers']['title'] = _short(title, 140)
+    except _LOOKUP_ERRORS:
+        pass
+    try:
+        cards, peers = _local_sources(root, focus, packet, need_peers='peers' not in refs, focus=focus)
+        if not cards:
+            lead = _survey_lead(root, focus, set())
+            cards = [lead] if lead else []
+        if cards and cards[0].get('ref'):
+            card = cards[0]
+            body = next((k for k in ('mechanism', 'excerpt', 'overview', 'abstract', 'lead') if card.get(k)), None)
+            if body:
+                refs['lens'] = dict(ref=_short(card['ref'], 120), **{body:_short(card[body], 300)})
+                qual = next((k for k in ('fails_when','works_when','scope','location') if card.get(k)), None)
+                if qual:
+                    refs['lens'][qual] = _short(card[qual], 90)
+    except _LOOKUP_ERRORS:
+        peers = []
+    if 'peers' not in refs:
+        try:
+            import lemvo_common as lc
+            if peers and isinstance(peers[0], dict) and peers[0].get('abstract') and peers[0].get('title'):
+                refs['peers'] = dict(title=_short(peers[0]['title'], 140), abstract=_short(peers[0]['abstract'], 180))
+            else:
+                hits = (packet.get('peer_hits') or [] if focus in (packet.get('local_queries') or [])[:1]
+                        else local_peers(focus))
+                pc = lc.load_sibling(__file__, 'lemvo-peers.py', _PAPER_CACHE)
+                note = pc.comparison_passage(root, focus, hits, refs.get('lens', {}).get('ref', ''))
+                if note:
+                    refs['peers'] = note
+        except _LOOKUP_ERRORS:
+            pass
+    if 'peers' in refs and refs['peers'].get('ref') == refs.get('lens', {}).get('ref', ''):
+        # One source, not independent corroboration. Keep a located method note
+        # rather than a second copy of its abstract.
+        refs.pop('lens' if refs['peers'].get('locator') else 'peers')
+    return refs
+
+
 def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None, seen=()):
     """Second read, keyed by a proposed operation. Local files only, no model or router."""
     import lemvo_common as lc
@@ -714,7 +835,10 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
     terms = [draft] + sorted(query['goal'] | query['signals'] | query['operations'])
     if gap:
         terms.extend((gap['axis'], gap['target']))
-    method, title = _method_lead(root, terms, excluded, gap, candidate=draft)
+    focus = frame.get('focus', '')
+    if focus:
+        terms.insert(0, focus)
+    method, title = _method_lead(root, [focus] if focus else terms, excluded, gap, candidate=focus or draft)
     lines, peer_refs, lens_refs = [], [], []
     if method:
         query['neighbor'] = xp._terms(method['mechanism'])
@@ -726,7 +850,13 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
         tip, info = '', {}  # Already present in this turn's verified prompt.
     cards, peers = _local_sources(root, ' '.join(terms), packet or {},
                                   need_lens=not (method and tip), need_peers=not method,
-                                  exclude_refs=excluded)
+                                  exclude_refs=excluded, focus=focus)
+    if (not method and not peers and focus and
+            focus not in ((packet or {}).get('local_queries') or [])[:1]):
+        try:
+            _, peers = _select([], local_peers(focus), focus, 1, exclude_refs=excluded)
+        except _LOOKUP_ERRORS:
+            pass
     if cards:
         label = 'Paper excerpt ' if 'excerpt' in cards[0] else 'Mechanism lead '
         lines.append(label + json.dumps(cards[0], ensure_ascii=False))
@@ -736,7 +866,7 @@ def challenge_packet(root, candidate, frame, engine=None, branch='', packet=None
         lines.append('Peer lead only ' + json.dumps(peers[0], ensure_ascii=False))
         peer_refs.append(peers[0]['title'] if isinstance(peers[0], dict) else peers[0])
     if not (method or cards or tip) and not any(isinstance(p, dict) and p.get('abstract') for p in peers):
-        lead = _survey_lead(root, draft, excluded.union(peer_refs), xp._COMMON)
+        lead = _survey_lead(root, focus or draft, excluded.union(peer_refs), xp._COMMON)
         if lead:
             lines.append('Survey lead only (verify the full method) ' + json.dumps(lead, ensure_ascii=False))
             lens_refs.append(lead['ref'])
@@ -873,9 +1003,15 @@ def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
         if td is not None:
             basis = _basis(td, plan)
             prev = deliveries(td, plan)
+            if any(item.get('candidate_hash') == xp._digest(candidate) for item in prev):
+                _record_lookup(td, plan, 'empty')
+                return ''
             packet = td/'pivot-prefetched-literature.json'
             lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
-            reply, meta = challenge_packet(root, candidate, plan['lens_frame'], engine,
+            frame = dict(plan['lens_frame'])
+            # An explicit new sketch can supersede a previous comparison mid-turn.
+            frame['focus'] = focus_terms(candidate) or frame.get('focus', '')
+            reply, meta = challenge_packet(root, candidate, frame, engine,
                                            plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
         else:
             reply, meta = challenge_packet(root, candidate, {}, engine)
@@ -893,11 +1029,48 @@ def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
     return reply
 
 
+def after_draft(root, event, env):
+    """A local, data-only alternative to embedding an operator in a shell command."""
+    if (event.get('hook_event_name') != 'PostToolUse' or event.get('tool_name') != 'Write'
+            or event.get('agent_id') or event.get('is_error') or not env.get('LEMVO_MANAGED_ROOT')
+            or not env.get('LEMVO_TURN_DIR') or not env.get('LEMVO_TURN_ID')):
+        return {}
+    root = Path(root).resolve()
+    info = event.get('tool_input') or {}
+    dest = root / info.get('file_path', '')
+    if dest.name != 'lens-draft.txt' or Path(env['LEMVO_MANAGED_ROOT']).resolve() != root:
+        return {}
+    td = root / env['LEMVO_TURN_DIR']
+    if (td.name != env['LEMVO_TURN_ID'] or dest.is_symlink() or dest.parent.is_symlink()
+            or dest.resolve() != td.resolve() / 'lens-draft.txt'
+            or not dest.is_file() or dest.stat().st_nlink != 1 or dest.stat().st_size > 8192):
+        return {}
+    ctx = _turn_context(root, td, None)
+    draft = info.get('content')
+    if (not ctx or ctx[2] != 'claude' or not isinstance(draft, str) or not draft.strip()
+            or dest.read_text(encoding='utf-8') != draft.replace('\r\n', '\n')):
+        return {}
+    # Deliver on the successful tool response, never on a denied or failed write.
+    out = []
+    deliver_challenge(root, draft.strip()[:1000], td, out.append)
+    if not out:
+        return {}
+    return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': out[0]}}
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] == '--after-draft':
+        try:
+            event = json.loads(sys.stdin.buffer.read(65536).decode('utf-8'))
+            reply = after_draft(argv[1], event, os.environ)
+            if reply:
+                print(json.dumps(reply))
+        except _LOOKUP_ERRORS:
+            pass  # An unavailable local lead cannot block a successful Write.
+        return 0
     if argv and argv[0] == 'challenge':
         import argparse
-        import os
         parser = argparse.ArgumentParser(description='Challenge an existing draft locally. No HTTP or model call.')
         parser.add_argument('--candidate', required=True, help='operation and prediction, or - for stdin')
         parser.add_argument('--turn-dir', help='the current work unit only, e.g. turns/turn-0001')
@@ -926,7 +1099,6 @@ def main(argv=None):
     if argv and argv[0] == 'borrow':
         # Deliberately separate from scout. Private candidates never reach a search client.
         import argparse
-        import os
         parser = argparse.ArgumentParser(description='Look for a local analogy after forming a candidate.')
         parser.add_argument('--turn-dir', help='current work unit if the host filters the engine tag')
         choice = parser.add_mutually_exclusive_group(required=True)

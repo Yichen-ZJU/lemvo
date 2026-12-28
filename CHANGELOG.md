@@ -1,3 +1,9 @@
+# 4.1.8 - 2026-12-28
+
+- Supervisor compares scoped evidence across reviews and can ask Lens and Peers its own local question while selecting sources. Readings travel with the existing review, budget and handoff.
+- The main researcher keeps Lens. A current public query can replace an old search hint. Private method and prediction cues stay local.
+- Managed Claude projects can return a local Lens challenge after a permitted draft write. No extra Bash permission, research approval or model call is required.
+
 # 4.1.7 - 2026-12-28
 
 - Supervisor keeps the research assignment. Lens Evolution can challenge the mechanism against new evidence in the same handoff, without another model call or a separate review.

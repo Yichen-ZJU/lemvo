@@ -18,6 +18,9 @@ import tempfile
 
 MARKER = ' # lemvo-event-runtime:v1'
 EVENTS = ('PreToolUse', 'Stop', 'SubagentStop')
+# The native wait runtime always exposes EVENTS. The optional Lens post-write
+# reader belongs only to a managed turn, and is removed on a native reinstall.
+_MANAGED_EVENTS = EVENTS + ('PostToolUse',)
 
 
 def utc_now():
@@ -83,7 +86,7 @@ def clean_managed(settings):
         raise ValueError('hooks is not an object; settings preserved.')
     output = dict(settings)
     cleaned = dict(hooks)
-    for event in EVENTS:
+    for event in _MANAGED_EVENTS:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError(event + ' hook groups are not a list; settings preserved.')
@@ -208,10 +211,22 @@ def install_runtime(root, engine, templates, disabled=False, enable=False):
         command = ' '.join(shlex.quote(v) for v in
                            (sys.executable, str(script), 'hook', '--root', str(root))) + MARKER
         hooks = dict(desired.get('hooks', {}))
-        for event in EVENTS:
+        active_events = []
+        for event in _MANAGED_EVENTS:
             group = {'hooks': [{'type': 'command', 'command': command, 'timeout': 30}]}
             if event == 'PreToolUse':
                 group['matcher'] = 'Bash|TaskOutput'
+            if event == 'PostToolUse':
+                # After a permitted Write only. No Bash permission is granted,
+                # no candidate goes into a command, and no project code is loaded.
+                lens = templates / 'lemvo-lens.py'
+                managed = os.environ.get('LEMVO_MANAGED_ROOT')
+                if not managed or Path(managed).resolve() != root or not lens.is_file():
+                    continue
+                group['matcher'] = '^Write$'
+                group['hooks'][0]['command'] = ' '.join(shlex.quote(x) for x in (
+                    sys.executable, '-I', '-B', str(lens.resolve()), '--after-draft', str(root))) + MARKER
+            active_events.append(event)
             hooks[event] = list(hooks.get(event, [])) + [group]
         desired['hooks'] = hooks
         # Compare semantic objects before writing to keep repeated install cheap.
@@ -219,7 +234,7 @@ def install_runtime(root, engine, templates, disabled=False, enable=False):
             atomic_json(settings_path, desired, settings_raw, check_previous=True)
         result.update(active=True, runtime_script=str(script), runtime_version=digest,
                       python_executable=sys.executable,
-                      hook_events=list(EVENTS), managed_hook_count=3)
+                      hook_events=active_events, managed_hook_count=len(active_events))
         return finish('active')
     except (OSError, ValueError) as exc:
         return finish('installation_failed', exc)

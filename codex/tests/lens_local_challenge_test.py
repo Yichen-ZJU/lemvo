@@ -51,6 +51,72 @@ class LocalChallenge(unittest.TestCase):
     def status(self):
         return lens['lookup_status'](self.td, self.plan)
 
+    def test_post_write_without_shell_permissions(self):
+        self.survey()
+        dest = self.td / 'lens-draft.txt'
+        draft = 'Reservoir sampling "long proposal" | $(echo unsafe > ran) ;\n' + 'prediction ' * 45
+        dest.write_bytes(draft.encode())
+        (self.root/'lemvo_common.py').write_text("raise RuntimeError('project code imported')")
+        env = dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root),
+                   LEMVO_MANAGED_ROOT=str(self.root), LEMVO_TURN_DIR=str(self.td), LEMVO_TURN_ID='demo')
+        event = dict(hook_event_name='PostToolUse', tool_name='Write',
+                     tool_input=dict(file_path=str(dest), content=draft))
+        for change in (dict(agent_id='child'), dict(tool_name='Bash'), dict(is_error=True),
+                       dict(tool_input=dict(file_path=str(dest), content='other'))):
+            self.assertFalse(lens['after_draft'](self.root,dict(event,**change),env))
+        self.assertFalse(lens['after_draft'](self.root,event,dict(env,LEMVO_TURN_ID='other')))
+        self.assertFalse(lens['after_draft'](self.root,event,{}))
+        self.assertFalse(self.status())
+        proc = subprocess.run([sys.executable,'-I','-B',str(SCRIPT),'--after-draft',str(self.root)],
+                              env=env,cwd=str(self.root),stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              input=json.dumps(event).encode(),timeout=25)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        reply = json.loads(proc.stdout.decode('utf8'))['hookSpecificOutput']
+        self.assertEqual(reply['hookEventName'],'PostToolUse')
+        self.assertIn(self.pid,reply['additionalContext'])
+        self.assertNotIn('unsafe',str(reply))
+        self.assertFalse((self.root/'ran').exists())
+        self.assertEqual(len(lens['deliveries'](self.td,self.plan)),1)
+        self.assertFalse(lens['after_draft'](self.root,event,env))
+        (self.td/'work-settlement.json').write_text('{}')
+        self.assertFalse(lens['after_draft'](self.root,event,env))
+
+    @unittest.skipIf(os.name=='nt','Claude project hooks are installed on POSIX')
+    def test_managed_installation_preserves_user_permissions(self):
+        configure=runpy.run_path(str(SCRIPT.with_name('configure-event-runtime.py')))['install_runtime']
+        path=self.root/'.claude/settings.local.json'
+        path.parent.mkdir()
+        foreign={'matcher':'Write','hooks':[dict(type='command',command='test -f user-hook')]}
+        settings=dict(permissions=dict(deny=['Bash(*)']),hooks=dict(PostToolUse=[foreign]))
+        path.write_text(json.dumps(settings))
+        with mock.patch.dict(os.environ,LEMVO_MANAGED_ROOT=str(self.root)):
+            for _ in range(2):
+                out=configure(self.root,'claude',SCRIPT.parent)
+                self.assertTrue(out.get('active'),out)
+                data=json.loads(path.read_text())
+                self.assertEqual(data['permissions'],settings['permissions'])
+                groups=data['hooks']['PostToolUse']
+                self.assertEqual(len(groups),2)
+                self.assertEqual(groups[0],foreign)
+                self.assertIn('--after-draft',groups[1]['hooks'][0]['command'])
+            self.survey()
+            draft=self.td/'lens-draft.txt'
+            draft.write_text('Reservoir sampling for delayed arrivals.')
+            event=dict(hook_event_name='PostToolUse',tool_name='Write',
+                       tool_input=dict(file_path=str(draft), content=draft.read_text()))
+            proc=subprocess.run(['/bin/sh','-c',groups[1]['hooks'][0]['command']],
+                                cwd=str(self.lit),input=json.dumps(event).encode(),
+                                env=dict(os.environ, LEMVO_TURN_ID='demo', LEMVO_TURN_DIR=str(self.td),
+                                         HOME=str(self.root)),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=25)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            self.assertIn(self.pid,json.loads(proc.stdout.decode())['hookSpecificOutput']['additionalContext'])
+            with mock.patch.dict(os.environ,LEMVO_MANAGED_ROOT=''):
+                active=configure(self.root,'claude',SCRIPT.parent)
+                self.assertEqual(active['managed_hook_count'],3)
+                self.assertEqual(json.loads(path.read_text())['hooks']['PostToolUse'],[foreign])
+            configure(self.root,'claude',SCRIPT.parent,disabled=True)
+            self.assertEqual(json.loads(path.read_text())['hooks']['PostToolUse'],[foreign])
+
     def test_wrapped_survey_recovery_is_local_and_displayed_once(self):
         self.survey()
         (self.root/'lemvo_common.py').write_text("raise RuntimeError('wrong directory')", encoding='utf8')

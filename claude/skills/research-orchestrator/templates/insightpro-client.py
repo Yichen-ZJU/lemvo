@@ -1059,7 +1059,11 @@ def main(argv=None, brief_formatter=None):
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Emit raw JSON output')
     common.add_argument('--save', default=argparse.SUPPRESS, help='Optional file path to save output atomically')
 
-    parser = argparse.ArgumentParser(description=__doc__, parents=[common])
+    parser = argparse.ArgumentParser(description=__doc__, parents=[common], epilog=(
+        'Local commands (subcommand first, no HTTP): challenge --candidate TEXT [--turn-dir DIR] '
+        'compares a draft with local methods. borrow --candidate TEXT or borrow --ref ID '
+        'looks for an authorized analogy. See challenge --help and borrow --help.'
+        if brief_formatter else None))
     sub = parser.add_subparsers(dest='command')
 
     sub.add_parser('stats', parents=[common])

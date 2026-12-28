@@ -891,9 +891,10 @@ def _settled_method(prior, prediction):
             if isinstance(delta.get(key), str) and delta[key].strip())
     draft = [delta] if isinstance(delta, str) else []
     if isinstance(claims, list):
-        draft.extend(c if isinstance(c, str) else _ev.obj(c).get('claim') for c in claims[-2:])
-    if not any(draft) and prior.get('source_at_settlement'):
-        draft.append(prior.get('summary'))
+        draft.extend(c if isinstance(c, str) else _ev.obj(c).get('claim') for c in claims[-2:]
+                     if not (_ev.obj(c).get('invalid') or _ev.obj(c).get('retracted')))
+    # A file snapshot can be a logger or a repaired writer. A runtime summary
+    # is not a method description, even when the turn produced code.
     body = ' '.join(x.strip() for x in draft if isinstance(x, str) and x.strip())
     return (body[:600] + ' ' + prediction).strip() if body else ''
 
@@ -2386,7 +2387,41 @@ def _is_safe_outbound_query(q_str, pc_mod=None):
     return bool(info['status'] == 'ok' and not info['contaminated'] and info['outbound_query'])
 
 
-def _resolve_automated_queries(fields, strategy, cards, explicit_public_queries=None, pc_mod=None):
+def _public_hint(raw):
+    # Check the whole field before shortening it. Never promote inferred search terms.
+    if isinstance(raw, str) and 0 < len(raw.strip()) <= 240:
+        info = _inspect_public_query(raw, pc_mod=_load_peer_catalog_module())
+        if info.get('status') == 'ok' and not info.get('contaminated'):
+            return info['outbound_query']
+    return ''
+
+
+def _current_lens_cues(last, branch, direction, invalid_ids):
+    """One scope check for the settled sketch and its search terms, not a routing decision."""
+    prior = _ev.obj(last)
+    nxt = _ev.obj(prior.get('next_task'))
+    if (not prior or prior.get('status') not in (None, 'completed', 'partial', 'waiting')
+            or prior.get('engine_rc') not in (0, '0', None) or prior.get('invalid_observation')
+            or prior.get('settled_lens_direction_id', prior.get('lens_direction_id')) != direction):
+        return False, '', ''
+    for row in (prior, nxt):
+        source = row.get('settled_method_branch') or row.get('method_branch') or row.get('branch_id') or row.get('branch')
+        if ((source and str(source).casefold() != str(branch).casefold())
+                or _current_handoff(row, invalid_ids) is not row
+                or _links(row, ('depends_on', 'arm_id')) & invalid_ids):
+            return False, '', ''
+    public = _public_hint(nxt.get('public_query') or prior.get('public_query'))
+    prediction = _lens_prediction(prior, branch, invalid_ids, direction)
+    try:
+        lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
+        local = public or lens.focus_terms(_settled_method(prior, ''), prediction)
+    except (OSError, ImportError, ValueError, AttributeError, TypeError, SyntaxError):
+        local = public
+    return True, public, local
+
+
+def _resolve_automated_queries(fields, strategy, cards, explicit_public_queries=None, pc_mod=None,
+                               local_focus=''):
     """Single source of truth for automated external vs local-only prefetch queries.
 
     Privacy invariant:
@@ -2431,6 +2466,7 @@ def _resolve_automated_queries(fields, strategy, cards, explicit_public_queries=
             if info['clean_query']:
                 _add_local(info['clean_query'])
 
+    _add_local(local_focus)
     # 1. Explicit `public_query` ONLY (direction.public_query -> project.public_query -> card.public_query)
     # Legacy `project.search_keywords` / `search_keywords` are strictly restricted to local offline search.
     for pq in (explicit_public_queries or ()):
@@ -2546,7 +2582,7 @@ def _literature_preview(packet, source_file, limit):
 
 
 def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), explicit_public_queries=None,
-                                  local_only=False):
+                                  local_only=False, local_focus=''):
     """Retrieve local literature notes, local peer catalog hits + InsightPro mechanism/paper cards."""
     out = {'local_notes': [], 'queries': [], 'external_queries': [], 'local_queries': [],
            'entries': [], 'paper_cards': [], 'peer_hits': [], 'peer_catalog_status': 'disabled', 'errors': []}
@@ -2564,6 +2600,7 @@ def _prefetch_ideation_literature(fields, strategy, cards, root=Path('.'), expli
     pc_mod = _load_peer_catalog_module()
     qinfo = _resolve_automated_queries(
         fields, strategy, cards, explicit_public_queries=explicit_public_queries, pc_mod=pc_mod,
+        local_focus=local_focus,
     )
     external_queries = qinfo['external_queries']
     local_queries = qinfo['local_queries']
@@ -4688,17 +4725,14 @@ def _restore_unread_consultation(plan, last):
 
 def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, parts,
                         brief, comparisons, delivery, prior, receipts, history, branch,
-                        prediction, contribution, strategy, literature, tools_dir):
+                        prediction, contribution, strategy, tools_dir):
     """Advisory side of Supervisor. No job actions, wakeups or competing authority."""
     peer = _lc.load_sibling(__file__, 'research-colleague.py', _MOD_CACHE)
     observer = peer.observation(brief, comparisons, prior, receipts, history, branch, prediction)
     if observer:
-        claims = _ev.obj(prior.get('contribution_update')).get('candidate_claims')
-        if isinstance(claims, list) and claims:
-            item = claims[-1]
-            proposal = item if isinstance(item, str) else _ev.obj(item).get('claim')
-            if isinstance(proposal, str):
-                observer['proposed_claim'] = proposal[:260]
+        proposal = peer._hypothesis(_ev.obj(prior.get('contribution_update')))
+        if proposal:
+            observer['proposed_claim'] = proposal
         sample = delivery['rows'] or delivery['ledger'][-8:]
         if any(_ev.controlled_source(r) for r in sample if isinstance(r, dict)
                and not (_ev.invalid(r) or _ev.pending(r) or _ev.run_ids(r) & delivery['invalid_ids'])):
@@ -4715,16 +4749,14 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
         return
     if not peer._resolve_colleague_transport(engine):
         return
-    titles = [str(h.get('title') or '')[:155] for h in ((literature or {}).get('peer_hits') or [])[:4]
-              if isinstance(h, dict) and not plan.get('lens_frame')]
     path = peer.offer(td, task, brief, comparisons, extra={
-        'contribution_state': contribution, 'known_peers': titles, 'observer': observer, 'scope': plan.get('patrol_scope')})
+        'contribution_state': contribution, 'observer': observer, 'scope': plan.get('patrol_scope')})
     if not path:
         return
     plan['colleague_packet'] = str(path)  # legacy CLI and existing usage receipts
     advice = peer.proactive_consult(
         td, task, brief, comparisons, contribution_state=contribution, strategy=strategy,
-        known_peers=titles, packet_path=path, observer=observer, engine=engine, phase=phase,
+        packet_path=path, observer=observer, engine=engine, phase=phase,
         kind=kind, inspection=(prior, receipts) if run_supervisor and observer else None)
     key = str((load(path, {}) or {}).get('key') or '')
     record = Path('.lemvo-colleague') / (key + '.json')
@@ -4756,7 +4788,7 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
 
 
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
-                              discovery_due=False, reviewed=False, display_delivery=None, worker_question=''):
+                              discovery_due=False, reviewed=False, display_delivery=None, worker_question='', review_scope=None):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None
@@ -4996,6 +5028,13 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             packet['direction_frontier'] = _compact_frontier(frontier)
         if worker_question:
             packet['worker_question'] = worker_question
+        if review_scope and peer.research_event(packet):
+            packet['review_scope'] = review_scope
+            current = _ev.obj((commitment or {}).get('contribution_state'))
+            invalid = (display_delivery or {}).get('invalid_ids') or set()
+            hypothesis = peer._hypothesis(current) if not invalid else ''
+            if hypothesis:
+                packet['hypothesis_to_test'] = hypothesis
         atomic(td / 'supervisor-packet.json', packet)
         prompt_txt = (
             'You are the Event-Driven Research Supervisor. You have clean context (no conversational drift).\n'
@@ -5470,6 +5509,9 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
         discovery_due=discovery_due, reviewed=seen_review, display_delivery=delivery, worker_question=worker_question,
+        review_scope=None if stale_by_version else _lc.patrol_scope(Path.cwd(), dict(
+            engine=engine, session_route=route, branch=branch, guidance_version=versions['guidance_version'] or None,
+            lens_direction_id=_ev.obj((strategy or {}).get('direction_frontier')).get('active_direction_id'))),
     )
     supervisor_override_active = False
     single_decision_locked = False
@@ -5836,8 +5878,8 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         and (completed_exps_cnt > 0 or has_directions)
         and not (active_blueprint and not (strategy or {}).get('direction_pivot_suggested')))
     direction_pivot_suggested = bool(deanchored_reflection and strategy.get('direction_pivot_suggested'))
-    supervisor_review = bool(set((supervisor_verdict or {}).get('triggers') or ()).intersection(
-        ('direction_pivot_review', 'observed_trend_review', 'project_evidence_review')))
+    supervisor_review = bool(supervisor_verdict and _lc.load_sibling(
+        __file__, 'research-colleague.py', _MOD_CACHE).research_event(supervisor_verdict))
     macro_review_advisory = bool(macro_review_advisory and can_design and not seen_review
                                  and not direction_pivot_suggested and not explicit_discovery)
     deanchored_mode = bool(explicit_discovery or deanchored_reflection)
@@ -5851,19 +5893,23 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             action, reason = 'fresh', 'deanchored-branch-reflection'
         else:
             action, reason = choose_session(previous, current_sid, engine, phase, branch, p, kind=kind)
+    current_sketch, public_hint, local_focus = False, '', ''
+    if not (stale_by_version or explicit_discovery or fixed_protocol_task or is_user_turn):
+        current_sketch, public_hint, local_focus = _current_lens_cues(
+            last, branch, active_dir_id_now, delivery['invalid_ids'])
     pivot_prefetched_lit = None
     # A live sibling restricts execution, not inspection. A read-only review
     # never calls the destructive direction-pivot path, even without DAG tags.
     parallel_review = research_view['parallel'] and research_view['review']
-    local_lookup = can_design and research_view['available']
+    local_lookup = (can_design and research_view['available']) or assigned_evolution
     if (direction_pivot_suggested or local_lookup) and not explicit_discovery:
         local_only = (not direction_pivot_suggested or
                       os.environ.get('LEMVO_DISABLE_PREFETCH_INSIGHTPRO') != '0')
         pivot_cards = []
         pivot_public_queries = []
         # This is a query the worker formulated after seeing the results.
-        if isinstance(last, dict) and isinstance(last.get('public_query'), str):
-            pivot_public_queries.append(last['public_query'])
+        if public_hint:
+            pivot_public_queries.append(public_hint)
         act_d = (dir_frontier or {}).get('active_direction') if isinstance(dir_frontier, dict) else None
         if isinstance(act_d, dict) and act_d:
             # Prefer explicit public_query so automated outer-loop retrieval never
@@ -5901,7 +5947,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             qinfo_key = _resolve_automated_queries(
                 fields, strategy, pivot_cards,
                 explicit_public_queries=pivot_public_queries or None,
-                pc_mod=pc_for_key,
+                pc_mod=pc_for_key, local_focus=local_focus,
             )
             pref_key = hashlib.sha256(json.dumps({
                 'base_url': str(os.environ.get('INSIGHTPRO_API_BASE_URL') or '').strip(),
@@ -5932,6 +5978,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                 pivot_prefetched_lit = _prefetch_ideation_literature(
                     fields, strategy, pivot_cards, root=Path('.'),
                     explicit_public_queries=pivot_public_queries or None, local_only=local_only,
+                    local_focus=local_focus,
                 )
                 if isinstance(pivot_prefetched_lit, dict):
                     pcache[pref_key] = {'ts': round(now_ep, 3), 'result': pivot_prefetched_lit}
@@ -6437,11 +6484,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                    and kind_low not in ('scale', 'scale_up', 'scale-up', 'expansion')
                    and not research_view.get('outstanding_comparisons'))
     prior_branch = _ev.obj(last).get('settled_method_branch') or _ev.obj(last).get('method_branch')
-    review_prior = (managed and design_turn and not stale_by_version and not explicit_discovery
-                    and (not prior_branch or prior_branch == branch)
-                    and not _ev.obj(last).get('invalid_observation')
-                    and _current_handoff(last, delivery['invalid_ids']) is last
-                    and _ev.obj(last).get('settled_lens_direction_id', _ev.obj(last).get('lens_direction_id')) == active_dir_id_now)
+    review_prior = managed and design_turn and current_sketch
     prediction = ''
     if design_turn and not (stale_by_version or deanchored_mode):
         prediction = _lens_prediction(last, branch, delivery['invalid_ids'], active_dir_id_now)
@@ -6486,11 +6529,13 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                         # Do not change authorization, research scope or public search terms.
                         lens_goal = _resolve_goal_ref('TASK.md')[:700] or lens_goal
                     plan['lens_frame'] = lens.challenge_frame(lens_goal, query, exclude_lead_refs)
+                    if review_prior and local_focus:
+                        plan['lens_frame']['focus'] = local_focus
                     if transfer.get('shown', {}).get('correction'):
                         plan['lens_frame']['correction'] = transfer['shown']['id']
                 design_hint, lens_meta = lens.design_packet(
                     lens_stage, brief, research_view, {}, project_obj or objective,
-                    draft_only=True, turn_name=td.name,
+                    draft_only=True, turn_name=td.name, write_draft=managed and engine == 'claude',
                     exclude_refs=exclude_lead_refs,
                     reflection_prompt=deanchored_reflection,
                     discovery_focus=discovery_focus,
@@ -6513,18 +6558,22 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         parts.insert(1, design_hint)
         # A settled method can already be challenged. Do not prime a new draft or
         # charge a model call for material the previous worker missed.
-        if (review_prior and plan.get('lens_frame')
-                and _ev.obj(_ev.obj(last).get('lens_lookup')).get('status') != 'shown'):
+        if review_prior and plan.get('lens_frame'):
             prior_method = _settled_method(_ev.obj(last), prediction)
-            if prior_method:
+            shown = _ev.obj(_ev.obj(last).get('lens_lookup'))
+            changed_focus = public_hint and shown.get('focus') != public_hint
+            subject = prior_method or (public_hint or prediction if local_focus and not deanchored_mode else '')
+            if subject and (shown.get('status') != 'shown' or changed_focus):
                 try:
                     note, meta = lens.challenge_packet(
-                        Path.cwd(), prior_method, plan['lens_frame'], packet=pivot_prefetched_lit or {})
+                        Path.cwd(), subject, plan['lens_frame'], packet=pivot_prefetched_lit or {})
                     plan['prior_method_lookup'] = 'shown' if note else 'empty'
                     if note:
                         # This is a challenge to the old comparison; the earlier proposal
                         # and next_task are never prefixed to a clean reflection.
-                        parts.insert(2, 'Comparison for the previously recorded method only. ' + note)
+                        heading = ('Comparison for the previously recorded method only. ' if prior_method
+                                   else 'For the open question only, no result implied. ')
+                        parts.insert(2, heading + note)
                         shown_lens_refs_turn.extend(meta['lens_refs'])
                         shown_peer_refs_turn.extend(meta['peer_refs'])
                         plan['lens_frame']['exclude'] = list(dict.fromkeys(
@@ -7343,7 +7392,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
                                 brief, comp_lines, delivery, _ev.obj(last), pending_receipts,
                                 (commitment or {}).get('observation_history') or previous.get('observation_history') or {},
                                 active_dir_id_now or branch, prediction, compact_contrib, strategy,
-                                pivot_prefetched_lit, tools_dir)
+                                tools_dir)
         except (OSError, ImportError, SyntaxError, ValueError, AttributeError, TypeError, KeyError,
                 IndexError, RuntimeError, subprocess.SubprocessError) as exc:
             plan['observation_error'] = type(exc).__name__
@@ -7453,8 +7502,9 @@ def clean_result(obj, td, rc):
         question = obj.get('supervisor_request')
         if isinstance(question, str) and question.strip():
             r['supervisor_request'] = question.strip()[:500]
-    if isinstance(obj.get('public_query'), str) and obj['public_query'].strip():
-        r['public_query'] = obj['public_query'].strip()[:240]
+    current_query = _public_hint(obj.get('public_query'))
+    if current_query:
+        r['public_query'] = current_query
     if rc == 0 and status in ('completed', 'waiting', 'partial') and isinstance(obj.get('handled_events'), list):
         r['handled_events'] = sorted({k for k in obj['handled_events']
                                       if isinstance(k, str) and re.fullmatch('[0-9a-f]{64}', k)})
@@ -7464,6 +7514,9 @@ def clean_result(obj, td, rc):
             'kind', 'objective', 'expected_evidence', 'due_work_turns', 'method_branch',
             'branch', 'branch_id', 'comparison_group', 'depends_on', 'dag_independent',
             'run_id', 'run_uid', 'job_id', 'arm_id') if k in nxt}
+        nested_query = _public_hint(nxt.get('public_query'))
+        if nested_query:
+            r['next_task']['public_query'] = nested_query
         if nxt.get('expected_evidence'):
             # Preserve prediction provenance without changing the next task's routing keys.
             for k in ('method_branch', 'branch', 'branch_id', 'run_id', 'exp_id', 'experiment_id',
@@ -8617,6 +8670,8 @@ def settle(td, rc=0, session_file='.autoloop-session-id'):
                 lookup = lens.lookup_status(td, plan)
                 if lens_displays:
                     lookup = dict(status='shown', reason='display')
+                    if plan['lens_frame'].get('focus'):
+                        lookup['focus'] = plan['lens_frame']['focus']
                 if lookup:
                     result['lens_lookup'] = lookup
             except (ImportError, SyntaxError, AttributeError, OSError, TypeError, KeyError, RuntimeError, ValueError):

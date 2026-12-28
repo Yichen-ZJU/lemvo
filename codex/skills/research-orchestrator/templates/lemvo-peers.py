@@ -108,6 +108,62 @@ def local_methods(root):
             continue
 
 
+def comparison_passage(root, focus, hits, exclude_ref=''):
+    """Ground a possible comparator in its own text, without inferring acceptance from a title."""
+    import lemvo_common as lc
+    ps = lc.load_sibling(__file__, 'paper-search.py')
+    folder = Path(root) / 'literature'
+    survey = folder / 'survey.json'
+    if folder.is_symlink() or not survey.is_file() or survey.is_symlink():
+        return None
+    terms = ps.passage_terms(focus)
+    best, answer = (), None
+    for row in ps.survey_selection(survey, limit=20, query=focus):
+        pid = ps.bare_paper_id(row['paper_id'])
+        if pid in exclude_ref or not row.get('abstract'):
+            continue
+        title = row['title'].strip().casefold()
+        tied = next((hit for hit in hits if isinstance(hit, dict) and title
+                     and str(hit.get('title') or '').strip().casefold() == title
+                     and (not hit.get('arxiv_id') or ps.bare_paper_id(str(hit['arxiv_id'])) == pid)), {})
+        # Rank the paper by topic, then look for an operation inside it.
+        # A benchmark score often repeats more query words than the actual mechanism.
+        abstract = row['abstract']
+        words = ps.passage_overlap(abstract, terms)
+        if not words or not title:
+            continue
+        subject = ps.passage_terms(title)
+        sentences = []
+        # A short window keeps a mechanism and its context together. A topic
+        # word in the previous sentence can license a concrete detail in the next.
+        offsets = [p for p, _ in ps._sentences(abstract)] + [len(abstract)]
+        for start, pos in enumerate(offsets[:-1]):
+            end = start + 1
+            while end + 1 < len(offsets) and offsets[end+1] - pos <= 330:
+                end += 1
+            sentence = abstract[pos:offsets[end]].strip()
+            if len(sentence) > 330:
+                continue
+            tokens = ps.passage_terms(sentence)
+            match = terms & tokens
+            detail = tokens - subject - terms
+            if match and detail:
+                score = (len(match), len(detail), len(tokens & subject))
+                sentences.append((score, sentence))
+        if not sentences:
+            continue
+        strength, quote = max(sentences, key=lambda pair: pair[0])
+        # Prefer a relevant comparator with sourced detail. An exact catalog join
+        # is useful provenance; a survey preprint stays a survey preprint.
+        rank = (len(words | ps.passage_overlap(title, terms)), bool(tied), strength)
+        if rank > best:
+            best = rank
+            answer = {'ref':'arXiv:' + pid, 'survey_abstract':quote}
+            if tied.get('venue'):
+                answer['catalog_title_match'] = str(tied['venue'])[:40]
+    return answer
+
+
 def _peer_status():
     catalog_mod = runpy.run_path(str(Path(__file__).with_name('peer-catalog.py')))
     cat = catalog_mod['list_catalogs']()
