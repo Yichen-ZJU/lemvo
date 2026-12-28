@@ -1422,25 +1422,29 @@ def _live_ledger_id_sets(smod=None, completed_exps=None, strategy=None):
             if len(keys) == 1 and rid not in retracted_ids}, retracted_ids
 
 
+def _declared_contribution(fields):
+    return _first_meaningful(fields or {}, [
+        'project.contribution_type', 'project.deliverable', 'research_plan.contribution_type',
+        'research_plan.deliverable', 'contribution_type']) or ''
+
+
 def _infer_contribution_state(goal, fields=None, prior=None, strategy=None, result=None,
                               existing_artifacts=(), valid_ids=None, retracted_ids=None):
     """Maintain a revisable contribution & research memory inside commitment state (no second ledger)."""
     prev = dict(prior) if isinstance(prior, dict) else {}
     goal_txt = str(goal or '').strip()
-    explicit_raw = ''
-    if isinstance(fields, dict):
-        explicit_raw = str(first(fields, [
-            'project.contribution_type', 'project.deliverable', 'research_plan.contribution_type',
-            'research_plan.deliverable', 'contribution_type',
-        ], '') or '').strip()
     desired = list(prev.get('desired_types') or [])
-    if explicit_raw:
-        for tok in re.split(r'[,;/|\s]+', explicit_raw.lower()):
+    # This is the researcher's working aim. Seed it once, without turning
+    # the original request into a recurring assertion about today's method.
+    if not desired or desired == ['open']:
+        desired = []
+        for tok in re.split(r'[,;/|]+', _declared_contribution(fields).lower()):
+            tok = tok.strip()[:40]
             if tok and tok not in desired:
                 desired.append(tok)
-    for ctype, pat in _CONTRIB_PATTERNS:
-        if pat.search(goal_txt) and ctype not in desired:
-            desired.append(ctype)
+        for ctype, pat in _CONTRIB_PATTERNS:
+            if pat.search(goal_txt) and ctype not in desired:
+                desired.append(ctype)
     if not desired:
         desired = ['open']
 
@@ -2396,7 +2400,7 @@ def _public_hint(raw):
     return ''
 
 
-def _current_lens_cues(last, branch, direction, invalid_ids):
+def _current_lens_cues(last, branch, direction, invalid_ids, question='', measurements=()):
     """One scope check for the settled sketch and its search terms, not a routing decision."""
     prior = _ev.obj(last)
     nxt = _ev.obj(prior.get('next_task'))
@@ -2414,7 +2418,8 @@ def _current_lens_cues(last, branch, direction, invalid_ids):
     prediction = _lens_prediction(prior, branch, invalid_ids, direction)
     try:
         lens = _lc.load_sibling(__file__, 'lemvo-lens.py', _MOD_CACHE)
-        local = public or lens.focus_terms(_settled_method(prior, ''), prediction)
+        local = public or lens.question_focus(question, _settled_method(prior, ''), prediction,
+                                               root=Path.cwd(), measurements=measurements)
     except (OSError, ImportError, ValueError, AttributeError, TypeError, SyntaxError):
         local = public
     return True, public, local
@@ -3414,7 +3419,7 @@ def _blocker_fp_text(smod, txt):
     return hashlib.sha256(s.encode('utf-8')).hexdigest()[:16] if s else ''
 
 
-def _goal_section(body, anchor=''):
+def _goal_section(body, anchor='', overview=False):
     """Read the goal prose, excluding front matter, comments and neighboring sections."""
     body = re.sub(r'\A---[ \t]*\n.*?\n---[ \t]*(?:\n|$)', '', body.lstrip('\ufeff').strip(), count=1, flags=re.S)
     body = re.sub(r'<!--.*?(?:-->|\Z)', '', body, flags=re.S)
@@ -3444,10 +3449,22 @@ def _goal_section(body, anchor=''):
         for start, end in zip(boundaries, boundaries[1:]):
             if any(line.strip() for line in lines[start + 1:end]):
                 break
-    return ' '.join(line.strip() for line in lines[start + 1:end] if line.strip())
+    prose = ' '.join(line.strip() for line in lines[start + 1:end] if line.strip())
+    if overview and not anchor and headings and start == headings[0][0]:
+        # A brief can open with launch instructions and put the research
+        # question in its first subsection. Keep both without ingesting the
+        # remaining protocol, examples or changing goal/version computation.
+        title = lines[start].lstrip(' #').strip()
+        if len(headings) > 1 and headings[1][1] > headings[0][1]:
+            stop = headings[2][0] if len(headings) > 2 else len(lines)
+            lead = '\n'.join(lines[end + 1:stop]).strip().partition('\n\n')[0]
+            if lead:
+                prose = _mandate_excerpt(prose, 135) + ' ' + lead
+        prose = title + ' — ' + prose
+    return prose
 
 
-def _resolve_goal_ref(ref_val, root=None):
+def _resolve_goal_ref(ref_val, root=None, overview=False):
     """Resolve a local goal_ref file/section inside workspace root; return '' if unresolvable."""
     raw = str(ref_val or '').strip()
     if not raw or len(raw) > 240 or '\0' in raw or '\n' in raw:
@@ -3476,7 +3493,7 @@ def _resolve_goal_ref(ref_val, root=None):
             continue
     if target is None:
         return ''
-    return _goal_section(text(target), anchor)
+    return _goal_section(text(target), anchor, overview=overview)
 
 
 def _full_project_goal(fields, root=None):
@@ -3505,6 +3522,54 @@ def _goal_excerpt(goal):
 
 def _read_project_goal(fields, root=None):
     return _goal_excerpt(_full_project_goal(fields, root))
+
+
+def _mandate_excerpt(raw, size):
+    """Bound project-private prose for the reviewer. Never feed this to a search transport."""
+    body = ' '.join(str(raw or '').split())
+    body = re.sub(r'(?i)\b(?:(?:api[_-]?key|password|secret|(?:access[_-]?)?token)\s*[:=]\s*|bearer\s+|sk-)\S+',
+                  '[redacted]', body)
+    body = re.sub(r'(?i)(?:https?://|[a-z]:[\\/]|\\\\|(?<![\w/])(?:\.{1,2}|~)?/)\S+', '[path]', body)
+    return body if len(body) <= size else body[:size * 2 // 3] + ' … ' + body[-(size // 3 - 3):]
+
+
+def _mandate_context(fields, commitment, effective_goal, td):
+    """Separate the initial brief and current user amendments from worker hypotheses.
+
+    Snapshot at dispatch, promote with the existing commitment on settlement.
+    Legacy projects often have a worker summary in YAML and the brief in TASK.md.
+    """
+    mandate = _ev.obj(_ev.obj(commitment).get('original_mandate'))
+    if not mandate:
+        ref = _first_meaningful(fields, ['research_plan.goal_ref']) or ''
+        # Respect the same explicit local goal reference as _full_project_goal.
+        # Never put the referenced path itself in the packet.
+        for source, target in (('goal_ref', ref), ('TASK.md', 'TASK.md'), ('CHARTER.md', 'CHARTER.md'),
+                               ('initial_project_objective', None)):
+            goal = _resolve_goal_ref(target, overview=True) if target is not None else effective_goal
+            if goal:
+                mandate = dict(source=source, objective=_mandate_excerpt(goal, 360))
+                break
+        declared = _mandate_excerpt(_declared_contribution(fields), 120)
+        if declared:
+            mandate['requested_types'] = [t.strip() for t in re.split(r'[,;/|]+', declared) if t.strip()][:6]
+    context = {'original_mandate': mandate} if mandate else {}
+    frozen = _ev.obj(load(Path(td) / 'instructions.json', {}))
+    if 'active' in frozen:
+        entries = _ev.obj(frozen.get('active'))
+    else:
+        entries = _ev.obj(_ev.obj(load('.lemvo-instructions.json', {})).get('entries'))
+    amendments = [row for row in entries.values() if isinstance(row, dict)
+                  and row.get('status', 'active') == 'active' and row.get('persistent', 'active' in frozen)
+                  and row.get('scope') not in ('global', 'constraints', 'authorization', 'safety')]
+    latest = max(amendments, key=lambda row: numeric_epoch(row.get('revision')) or 0, default={})
+    raw = ''
+    if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
+        raw = text(os.environ.get('LEMVO_CURRENT_MESSAGE_PATH') or Path(td) / 'steer-message.md')
+    guidance = _guidance_request(raw or str(latest.get('body') or ''))
+    if guidance:
+        context['current_guidance'] = _mandate_excerpt(guidance, 210)
+    return context
 
 
 def _guidance_version(td, root):
@@ -4788,7 +4853,8 @@ def _supervise_research(td, engine, run_supervisor, phase, kind, task, plan, par
 
 
 def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase, fields, strategy, jobs, pending_receipts, smod, commitment, run_supervisor=False, has_live_job=None,
-                              discovery_due=False, reviewed=False, display_delivery=None, worker_question='', review_scope=None):
+                              discovery_due=False, reviewed=False, display_delivery=None, worker_question='', review_scope=None,
+                              research_context=None):
     """Event-driven clean-context Supervisor with deduplication, guardrail protection, and versioned compliance."""
     if os.environ.get('LEMVO_MESSAGE_KIND') == 'user':
         return None
@@ -5028,11 +5094,15 @@ def _run_supervisor_if_needed(td, engine, objective, branch, branch_kind, phase,
             packet['direction_frontier'] = _compact_frontier(frontier)
         if worker_question:
             packet['worker_question'] = worker_question
-        if review_scope and peer.research_event(packet):
-            packet['review_scope'] = review_scope
+        if peer.research_event(packet):
+            packet.update(research_context or {})
+            if review_scope:
+                packet['review_scope'] = review_scope
             current = _ev.obj((commitment or {}).get('contribution_state'))
+            if review_scope and current.get('desired_types'):
+                packet['contribution_state'] = {'desired_types': current['desired_types']}
             invalid = (display_delivery or {}).get('invalid_ids') or set()
-            hypothesis = peer._hypothesis(current) if not invalid else ''
+            hypothesis = peer._hypothesis(current) if review_scope and not invalid else ''
             if hypothesis:
                 packet['hypothesis_to_test'] = hypothesis
         atomic(td / 'supervisor-packet.json', packet)
@@ -5451,6 +5521,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
 
     commitment = _load_or_init_commitment(fields, strategy, last, raw_jobs, smod)
     versions = _plan_and_guidance_versions(fields, commitment, td, effective_goal=effective_goal)
+    mandate_context = _mandate_context(fields, commitment, effective_goal, td)
+    research_context = dict(mandate_context)
+    if 'total_valid_observations' in full_comp_view:
+        research_context['total_valid_observations'] = full_comp_view['total_valid_observations']
     stale_by_version = _versions_changed(_ev.obj(last), versions, 'next_task_')
 
     active_bp = None
@@ -5509,6 +5583,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         td, engine, objective, branch, kind, phase, fields, strategy, jobs,
         pending_receipts, smod, commitment, run_supervisor=run_pi_arbiter, has_live_job=active_job_running,
         discovery_due=discovery_due, reviewed=seen_review, display_delivery=delivery, worker_question=worker_question,
+        research_context=research_context,
         review_scope=None if stale_by_version else _lc.patrol_scope(Path.cwd(), dict(
             engine=engine, session_route=route, branch=branch, guidance_version=versions['guidance_version'] or None,
             lens_direction_id=_ev.obj((strategy or {}).get('direction_frontier')).get('active_direction_id'))),
@@ -5895,8 +5970,12 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             action, reason = choose_session(previous, current_sid, engine, phase, branch, p, kind=kind)
     current_sketch, public_hint, local_focus = False, '', ''
     if not (stale_by_version or explicit_discovery or fixed_protocol_task or is_user_turn):
+        question = _first_meaningful(fields, ['research_plan.branch_question', 'research_plan.question', 'project.question'])
+        recent_series = _ev.obj(_ev.obj(strategy).get('evidence_brief')).get('series') or []
+        measures = [r['scope'][2] for r in recent_series[-5:] if isinstance(r,dict)
+                    and isinstance(r.get('scope'), list) and len(r['scope']) >= 3]
         current_sketch, public_hint, local_focus = _current_lens_cues(
-            last, branch, active_dir_id_now, delivery['invalid_ids'])
+            last, branch, active_dir_id_now, delivery['invalid_ids'], question or '', measures)
     pivot_prefetched_lit = None
     # A live sibling restricts execution, not inspection. A read-only review
     # never calls the destructive direction-pivot path, even without DAG tags.
@@ -6139,6 +6218,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
             'relevant_skill_paths': rel_skills,
             'previous_result': '.lemvo-last-work-result.json' if last else None,
             'result_path': str(td / 'work-result.json')}
+    task.update(mandate_context)
     if pending_receipts:
         task['delivered_receipts'] = pending_receipts
     cur_gv = str(versions.get('guidance_version') or '')
@@ -6389,6 +6469,10 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
     plan['auto_brief'] = bool(dispatch_brief)
     packet = dict(packet)
     packet.pop('delivered_receipts', None)
+    # Active instructions are already delivered separately to the worker.
+    packet.pop('current_guidance', None)
+    if is_user_turn or fixed_protocol_task or _ev.obj(packet.get('original_mandate')).get('objective') == project_obj:
+        packet.pop('original_mandate', None)
     if lean_handoff or local_lookup or compact or is_paper_or_writing:
         # Detailed commitment and strategy already have their own sections.
         packet.pop('open_commitment', None)
@@ -6561,7 +6645,7 @@ def prepare(td, source, target, engine='codex', session_file='.autoloop-session-
         if review_prior and plan.get('lens_frame'):
             prior_method = _settled_method(_ev.obj(last), prediction)
             shown = _ev.obj(_ev.obj(last).get('lens_lookup'))
-            changed_focus = public_hint and shown.get('focus') != public_hint
+            changed_focus = local_focus and shown.get('focus') != local_focus
             subject = prior_method or (public_hint or prediction if local_focus and not deanchored_mode else '')
             if subject and (shown.get('status') != 'shown' or changed_focus):
                 try:
@@ -8510,6 +8594,9 @@ def _update_commitment_state(td, plan, result, runtime, smod):
             'history_tail': hist_tail[-6:],
             'updated_utc': now(),
         }
+        original = _ev.obj(prev.get('original_mandate')) or _ev.obj(turn_task.get('original_mandate'))
+        if original:
+            doc['original_mandate'] = original
         atomic(COMMITMENT_STATE, doc)
         return doc
 

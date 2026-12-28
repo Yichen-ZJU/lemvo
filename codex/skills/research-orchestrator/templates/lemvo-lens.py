@@ -215,7 +215,10 @@ def _select(cards, peers, query, count, exclude_refs=None, require_match=True):
         sc = _relevance_score(_peer_text(p), terms)
         if require_match and sc <= 0.0:
             continue
-        scored_peers.append((sc, -idx, p))
+        # Rank supported passages before title-only leads without vetoing
+        # relevant titles when the local index has no abstract.
+        supported = require_match and isinstance(p, dict) and bool(p.get('abstract'))
+        scored_peers.append(((supported, sc), -idx, p))
     scored_peers.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
     picked_peers = []
     # Keep both views in the same compact reply when available. A partial
@@ -363,7 +366,7 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
     return (rows if need_lens else []), (picked_peers if need_peers else [])
 
 
-def _reader_passages(folder, question, excluded):
+def _reader_passages(folder, question, excluded, context=None):
     """Reuse the paper reader's saved text, including section reads outside the opening survey."""
     import lemvo_common as lc
     if not folder.is_dir() or folder.is_symlink():
@@ -392,6 +395,8 @@ def _reader_passages(folder, question, excluded):
         quote = selection['passage']
         hits = ps.passage_overlap(quote, terms)
         if hits:
+            if context is not None:
+                context[m[1]] = (hits, body[:1200])
             yield ((len(hits), selection['passage_score']), m[1], _short(quote, 300),
                    _short(m[2] + ' ' + selection['section'], 72))
 
@@ -731,24 +736,91 @@ def challenge_frame(goal, query, exclude_refs=()):
     return frame
 
 
-def focus_terms(*cues):
-    """Short PRIVATE index key from a live question, including compound metric names."""
+def _prose_terms(cue):
+    """Local text only. An identifier or path is not a phrase from a research question."""
+    if not isinstance(cue, str):
+        return []
     import lemvo_common as lc
-    xp = lc.load_sibling(__file__, 'lens-experience.py')
-    skip = _GENERIC_TERMS | xp._COMMON
+    xp = lc.load_sibling(__file__, 'lens-experience.py', _PAPER_CACHE)
+    pc = lc.load_sibling(__file__, 'peer-catalog.py', _PAPER_CACHE)
+    skip = _GENERIC_TERMS | xp._COMMON | pc._STOPWORDS | set(
+        'json jsonl csv tsv yaml reported verified summary rows log logs ledger mean std '
+        'seconds status completed pending turn run seed lemvo lens gpu cli'.split())
+    cue = re.sub(r'\b(?:claude\s+code|claude-kimi|codex\s+cli)\b', ' ', cue[:1200], flags=re.I)
+    text = re.sub(r'(?:[a-z0-9_.-]*[/\\])+[a-z0-9_.-]+|[a-z0-9_-]+\.[a-z]{2,5}(?![a-z])',
+                  ' ', cue.casefold())
+    # ASCII boundaries work even when a field immediately follows CJK prose.
+    text = re.sub(r'[a-z0-9-]*_[a-z0-9_-]+', ' ', text)
+    return [w for w in re.findall(r'[a-z][a-z0-9]{2,}', text) if w not in skip]
+
+
+def focus_terms(*cues):
+    """Short private index key. Never used for automatic outbound retrieval."""
+    return ' '.join(list(dict.fromkeys(w for cue in cues for w in _prose_terms(cue)))[:14])
+
+
+def _measurement_terms(folder, ps, measurements):
+    """Bridge a vocabulary gap locally. Require a metric word in a saved
+    passage and take topic words from its paper in common with survey titles.
+    Never use run names, old query strings or guessed translations."""
     words = []
-    for cue in cues:
-        if not isinstance(cue, str):
-            continue
-        # Ignore file references in deliverable forecasts, including CJK-adjacent paths.
-        text = re.sub(r'(?:[a-z0-9_.-]*[/\\])+[a-z0-9_.-]+|[a-z0-9_-]+\.[a-z]{2,5}(?![a-z])',
-                      ' ', cue[:500].casefold())
-        for term in re.findall(r'[a-z]{3,}', text):
-            if term not in skip and term not in words:
-                words.append(term)
-                if len(words) == 14:
-                    return ' '.join(words)
-    return ' '.join(words)
+    for axis in measurements:
+        if isinstance(axis, str):
+            words.extend(w for w in _prose_terms(axis.replace('_', ' ')) if w.isalpha())
+    if not words:
+        return ''
+    query = ' '.join(list(dict.fromkeys(words))[:14])
+    context = {}
+    best = max(_reader_passages(folder, query, (), context), default=None, key=lambda p: p[0])
+    if not best:
+        return ''
+    hits, head = context[best[1]]
+    anchor = list(dict.fromkeys(w for w in words if ps.passage_terms(w) & hits))
+    vocab = set(_prose_terms(head)) - set(words)
+    titles = ps.survey_selection(folder/'survey.json', limit=20, query=query)
+    counts = {}
+    for row in titles:
+        for word in set(_prose_terms(row['title'])) & vocab:
+            counts[word] = counts.get(word, 0) + 1
+    shared = sorted(counts, key=lambda word: (-counts[word], word))[:3]
+    return ' '.join(anchor + shared) if shared and anchor else ''
+
+
+def question_focus(question, *context, root=None, measurements=()):
+    """Preserve the current question. Supplement it only with coherent local cues.
+
+    A longer log or hypothesis must not drown out the reader's question. For
+    mixed-language briefs an English mechanism in the supporting text can be
+    enough. Never manufacture a topic by replaying the first survey query.
+    """
+    primary = list(dict.fromkeys(_prose_terms(question)))
+    extra = list(dict.fromkeys(w for cue in context for w in _prose_terms(cue) if w not in primary))
+    if root is None or (not extra and (primary or not measurements)):
+        return ' '.join((primary + extra)[:14])
+    folder = Path(root) / 'literature'
+    survey = folder/'survey.json'
+    if folder.is_symlink() or survey.is_symlink() or not survey.is_file():
+        return ' '.join((primary + extra)[:14])
+    import lemvo_common as lc
+    ps = lc.load_sibling(__file__, 'paper-search.py', _PAPER_CACHE)
+    try:
+        rows = ps.survey_selection(survey, limit=20, query=' '.join((primary + extra)[:32]))
+    except _LOOKUP_ERRORS:
+        return ' '.join((primary + extra)[:14])
+    anchors = ps.passage_terms(' '.join(primary))
+    terms = set()
+    for row in rows:
+        words = ps.passage_terms(row['title'] + ' ' + row['abstract'])
+        if not anchors or words & anchors:
+            terms.update(words)
+    support = [w for w in extra if ps.passage_terms(w) & terms]
+    # Unfamiliar research directions are valid even before a survey covers them.
+    if not primary and not support and measurements:
+        try:
+            return _measurement_terms(folder, ps, measurements)
+        except _LOOKUP_ERRORS:
+            return ''
+    return ' '.join((primary + support)[:14])
 
 
 def local_peers(focus):
@@ -1010,7 +1082,7 @@ def deliver_challenge(root, candidate, turn_dir=None, emit=None, engine=None):
             lit = lc.load_json(packet, {}) if not packet.is_symlink() else {}
             frame = dict(plan['lens_frame'])
             # An explicit new sketch can supersede a previous comparison mid-turn.
-            frame['focus'] = focus_terms(candidate) or frame.get('focus', '')
+            frame['focus'] = question_focus(candidate, root=root) or frame.get('focus', '')
             reply, meta = challenge_packet(root, candidate, frame, engine,
                                            plan.get('lens_direction_id') or plan.get('branch'), lit, prev)
         else:

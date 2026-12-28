@@ -33,6 +33,9 @@ TESTS=(
   tests/design_observer_test.py
   tests/lens_local_challenge_test.py
   tests/supervisor_literature_test.py
+  tests/mandate419_test.py
+  tests/lens_focus419_test.py
+  tests/supervisor_global419_test.py
   tests/supervisor_delivery_test.py
   tests/lens_supervisor_test.py
   tests/batch_outcomes_test.py

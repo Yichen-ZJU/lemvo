@@ -138,18 +138,19 @@ def comparison_passage(root, focus, hits, exclude_ref=''):
         # word in the previous sentence can license a concrete detail in the next.
         offsets = [p for p, _ in ps._sentences(abstract)] + [len(abstract)]
         for start, pos in enumerate(offsets[:-1]):
-            end = start + 1
-            while end + 1 < len(offsets) and offsets[end+1] - pos <= 330:
-                end += 1
-            sentence = abstract[pos:offsets[end]].strip()
-            if len(sentence) > 330:
-                continue
-            tokens = ps.passage_terms(sentence)
-            match = terms & tokens
-            detail = tokens - subject - terms
-            if match and detail:
-                score = (len(match), len(detail), len(tokens & subject))
-                sentences.append((score, sentence))
+            for stop in offsets[start+1:start+3]:
+                sentence = abstract[pos:stop].strip()
+                if len(sentence) > 330:
+                    break
+                tokens = ps.passage_terms(sentence)
+                match = terms & tokens
+                detail = tokens - subject - terms
+                if match and detail:
+                    # Compare single sentences as well as pairs. Extra decimal
+                    # scores in a leaderboard are not extra explanatory detail.
+                    numbers = len(re.findall(r'\d+(?:\.\d+)?%?', sentence))
+                    score = (len(match) / (1.0 + numbers), len(tokens & subject), len(detail))
+                    sentences.append((score, sentence))
         if not sentences:
             continue
         strength, quote = max(sentences, key=lambda pair: pair[0])

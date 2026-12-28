@@ -1,3 +1,9 @@
+# 4.1.9 - 2026-12-29
+
+- Supervisor compares the original research goal and current user guidance with the evidence. The researcher's description of the contribution stays separate.
+- Reviews sample earlier settled work and its reported limitations. This gives the reviewer context to distinguish new evidence from repeated analysis of the same observations.
+- Local Lens and Peers lookups prioritize the current research question. The existing review handles retrieval without another model call.
+
 # 4.1.8 - 2026-12-28
 
 - Supervisor compares scoped evidence across reviews and can ask Lens and Peers its own local question while selecting sources. Readings travel with the existing review, budget and handoff.
