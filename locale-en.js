@@ -29,9 +29,9 @@ window.LEMVO_EN = {
       "Peers surfaces closely related papers to help assess the contribution, identify strong baselines and find evidence still missing from the argument."
     ],
     [
-      "Resolve stalls",
-      "Is the research stuck?",
-      "When a job behaves unexpectedly or several rounds yield no new evidence, the Supervisor helps locate the blockage and suggests a way forward. Healthy training can keep running."
+      "Independent review",
+      "Does the experiment explain the result?",
+      "In a separate context, Supervisor checks selected code and results. When evidence conflicts or work stalls, it can flag a rival explanation or suggest a recovery. Orchestrator coordinates the next step."
     ],
     [
       "Run and recover",
@@ -50,12 +50,12 @@ window.LEMVO_EN = {
   "lang": "Language",
   "menu": "Menu",
   "skip": "Skip to content",
-  "title": "Lemvo 4.0 · AI research in two loops",
-  "desc": "Lemvo is an open-source research agent for Claude Code and Codex CLI. It revises methods as evidence comes in and carries lessons you choose to share into new projects.",
-  "eyebrow": "Open-source research agent",
+  "title": "Lemvo 4.1.7 · AI research in two loops",
+  "desc": "Give Claude Code or Codex CLI a research question. Lemvo builds on the literature, tests ideas against controls and brings in an independent Supervisor to spot blind spots. Lessons you choose to share can inform the next project.",
+  "eyebrow": "v4.1.7 · Open-source research agent",
   "line1": "Run experiments.",
   "line2": "Refine the idea.",
-  "sub": "Bring a question to Claude Code or Codex CLI. Lemvo designs a method, writes code and runs comparisons. Each result can change the next step. Lessons you choose to share can shape a new project.",
+  "sub": "Give Claude Code or Codex CLI a research question. Lemvo builds on the literature, tests ideas against controls and brings in an independent Supervisor to spot blind spots. Lessons you choose to share can inform the next project.",
   "start": "Get started",
   "watch": "Explore the studies",
   "figure": [
@@ -368,7 +368,7 @@ window.LEMVO_EN = {
     ],
     [
       "Collect results",
-      "When a job finishes or fails, return its outcome alongside the task that produced it."
+      "Check each job in a batch. Keep completed results and track failures and missing outputs separately."
     ],
     [
       "Pick up the thread",
@@ -382,12 +382,12 @@ window.LEMVO_EN = {
     "Configurations and measurements"
   ],
   "writing": "From experiments to a paper",
-  "writingTitle": "Which experiment backs that claim?",
-  "writingLead": "Lemvo connects the argument to figures and experiment records. A gap in the draft can become the next question to test.",
+  "writingTitle": "Lead with the discovery.",
+  "writingLead": "Paper Story connects your research question to the finding that changes how readers see it. Paper Production builds the argument, figures and manuscript around that evidence.",
   "paper": [
     [
-      "Shape the argument",
-      "Choose a narrative that fits the contribution and order the sections and figures around it."
+      "Choose the decisive comparison",
+      "Consider a competing explanation. Put the experiment that separates the two accounts in the main text and keep supporting analyses in proportion."
     ],
     [
       "Connect claims to evidence",
@@ -562,5 +562,30 @@ window.LEMVO_EN = {
     "note": "Illustration only. Cross-project experience is off by default. Only approved material is eligible when enabled.",
     "guide": "Share experience",
     "more": "See the two loops"
+  },
+  "patrol": {
+    "batchTitle": "Did every job finish when the script exited?",
+    "label": "Independent review · Interactive example",
+    "title": "What if the method wins for the wrong reason?",
+    "lead": "As the researcher works, Supervisor can review key evidence in a separate context. Switch scenarios to see how its advice can change the next step.",
+    "roles": [
+      "Observation",
+      "Supervisor · Independent view",
+      "Orchestrator · Next step"
+    ],
+    "examples": [
+      [
+        "Ambiguous gain",
+        "The new method beat the baseline. It also saw the training data twice.",
+        "Could a second pass alone explain the gain?",
+        "Give the baseline a second pass too. Match the number of updates and compare again."
+      ],
+      [
+        "Incomplete batch",
+        "The batch script exited successfully, but one control has no results.",
+        "The job waited for a GPU until it timed out. Inference never started.",
+        "Keep the completed runs. Confirm the original job exited, then rerun only the missing control on authorized resources."
+      ]
+    ]
   }
 };

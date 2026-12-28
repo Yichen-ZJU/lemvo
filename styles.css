@@ -1,4 +1,4 @@
-/* Lemvo 4.0 · The research engine and an annotated field study */
+/* Lemvo · The research engine and an annotated field study */
 :root{--paper:#f8f7f2;--ink:#122d2b;--body:#405550;--muted:#5b6c67;--rule:#ced4cb;--red:#d4421b;--soft:#efeee7;--green:#13685b;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--serif:Georgia,"Times New Roman",serif;--pad:clamp(28px,6.2vw,112px)}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:82px;color:var(--ink);background:var(--paper)}
@@ -718,4 +718,30 @@ html:lang(zh-CN) .fork h2{font-size:clamp(35px,3.35vw,52px)}
  .map-plot button b{font-size:clamp(11px,3.35vw,15px)}
  .map-plot button span{font-size:clamp(10px,2.8vw,13px)}
  .map-detail{margin-top:16px;padding-top:18px}
+}
+
+/* Independent review, illustrated with two alternative handoffs. */
+#supervisor{scroll-margin-top:94px;border-block:1px solid var(--rule);padding:40px 0;margin:48px 0 34px}
+#supervisor .micro{color:var(--green)}
+#patrol-title{font-size:clamp(25px,3vw,40px);line-height:1.24;letter-spacing:-.035em;text-wrap:balance;margin:14px 0}
+#supervisor>p{max-width:46em}
+.patrol-switch{display:flex;flex-wrap:wrap;gap:8px;margin:24px 0 30px}
+.patrol-switch button{border:1px solid var(--rule);border-radius:24px;padding:10px 18px;color:var(--ink);line-height:1.4;font-size:15px}
+.patrol-switch button:hover{border-color:var(--green)}
+.patrol-switch [aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+#patrol-story{list-style:none;display:grid;grid-template-columns:repeat(3,1fr);padding:0;margin:0}
+#patrol-story li{position:relative;padding-right:clamp(18px,3vw,52px);color:var(--green)}
+#patrol-story li:nth-child(2){color:var(--red)}
+#patrol-story li:last-child{padding-right:0}
+#patrol-story li:not(:last-child)::before{content:"";height:1px;position:absolute;top:17px;left:44px;right:12px;background:var(--rule)}
+.patrol-mark{display:grid;place-items:center;width:35px;height:35px;border:1px solid;border-radius:50%;font:600 13px var(--mono)}
+#patrol-story h4{font-size:18px;line-height:1.4;margin:16px 0 0}
+@media(max-width:760px){
+ #patrol-story{grid-template-columns:1fr}
+ #patrol-story li{padding:4px 0 26px 50px}
+ #patrol-story li:last-child{padding-bottom:0}
+ #patrol-story li:not(:last-child)::before{top:43px;bottom:7px;left:17px;width:1px;height:auto}
+ .patrol-mark{position:absolute;left:0;top:0}
+ #patrol-story h4{margin:0}
+ .patrol-switch button{font-size:14px;padding:10px 14px}
 }

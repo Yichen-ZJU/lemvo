@@ -265,6 +265,15 @@ ${brand}
  <ol class="events">
   ${t.events.map(([title,desc],i)=>`<li>${pulse(i)}<h3>${title}</h3><p>${desc}</p></li>`).join('')}
  </ol>
+ <article id="supervisor" aria-labelledby="patrol-title">
+  <div class="micro">${t.patrol.label}</div>
+  <h3 id="patrol-title">${t.patrol.title}</h3>
+  <p>${t.patrol.lead}</p>
+  <div class="patrol-switch" role="group" aria-labelledby="patrol-title">
+   ${t.patrol.examples.map(([name],i)=>`<button data-patrol="${i}" aria-pressed="${i===0}" aria-controls="patrol-story">${name}</button>`).join('')}
+  </div>
+  <ol id="patrol-story" aria-live="polite" aria-atomic="true"></ol>
+ </article>
  <div class="project-log">
   <h3>${t.memoryTitle}</h3>
   <div>${t.memory.map((desc,i)=>`<p><code>${['research-state.yaml','findings.md','logs/experiments.jsonl'][i]}</code><span>${desc}</span></p>`).join('')}</div>
@@ -281,7 +290,7 @@ ${brand}
   <div>${kicker('06',t.writing)}
    <h2>${t.writingTitle}</h2><p class="body">${t.writingLead}</p>
    <div class="paper-path">${t.paper.map(([head,desc],i)=>`<article><span aria-hidden="true">0${i+1}</span><div><h3>${head}</h3><p>${desc}</p></div></article>`).join('')}</div>
-   <div class="links">${t.paperLinks.map((label,i)=>ext(skill(['paper-narrative','paper-production','pre-submission-reviewer'][i]),label)).join('')}</div>
+   <div class="links">${t.paperLinks.map((label,i)=>ext(skill(['paper-story','paper-production','pre-submission-reviewer'][i]),label)).join('')}</div>
   </div>
  </div>
 </section>
@@ -309,6 +318,15 @@ ${brand}
  ${ext('https://github.com/Yichen-ZJU','Yichen-ZJU')}</div></div></footer>`;
 
 window.LemvoMethodLab(q('#evolution'),t.lab,ref('lens-experience'));
+const patrolButtons=all('[data-patrol]');
+function showPatrol(index){
+ q('#patrol-title').textContent=index===0?t.patrol.title:t.patrol.batchTitle;
+ patrolButtons.forEach((el,i)=>el.setAttribute('aria-pressed',String(i===index)));
+ q('#patrol-story').innerHTML=t.patrol.roles.map((role,i)=>
+  `<li><span class="patrol-mark" aria-hidden="true">0${i+1}</span><h4>${role}</h4><p>${t.patrol.examples[index][i+1]}</p></li>`).join('');
+}
+patrolButtons.forEach((el,i)=>el.onclick=()=>showPatrol(i));
+showPatrol(0);
 // Accessible navigation. Language links keep the current section.
 const menu=q('#menu'), nav=q('#nav'), languagesMenu=q('.languages');
 function openMenu(open){
@@ -334,7 +352,7 @@ function updateLinks(){
 function selectRole(index){
  all('[data-role-index]').forEach((el,i)=>el.setAttribute('aria-pressed',String(index===i)));
  q('.map-plot').dataset.selected=index;
- q('#map-note').innerHTML=`<div class="micro">0${index+1} / 06　 ${roleNames[index]}</div><h4>${roles[index][1]}</h4><p>${roles[index][2]}</p>`;
+ q('#map-note').innerHTML=`<div class="micro">0${index+1} / 06　 ${roleNames[index]}</div><h4>${roles[index][1]}</h4><p>${roles[index][2]}</p>${index===4?`<a class="text-link" href="#supervisor">${t.patrol.label} ${ico("arrow",16)}</a>`:""}`;
  q('#next-role').onclick=()=>selectRole((index+1)%roles.length);
 }
 all('[data-role-index]').forEach((el,i)=>el.onclick=()=>selectRole(i));
