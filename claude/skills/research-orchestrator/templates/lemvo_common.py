@@ -627,16 +627,17 @@ def attached_jobs_for_cli(root, engine_pid):
     return protected
 
 
-def contract_gate_state(root, include_resource=True, check_pause_files=False):
+def contract_gate_state(root, include_resource=True, check_pause_files=False, state_text=None):
     """Inspect WAIT/HARD/DONE/HUMAN status consistently across runtime & owner."""
     root = Path(root)
     state_path = root / 'research-state.yaml'
     statuses = set()
     runtime_wait = {}
-    if state_path.is_file():
+    if state_text is not None or state_path.is_file():
         top = ''
         try:
-            lines = state_path.read_text(encoding='utf-8', errors='replace').splitlines()
+            lines = (state_text if state_text is not None else
+                     state_path.read_text(encoding='utf-8', errors='replace')).splitlines()
         except OSError:
             lines = []
         for raw in lines:
@@ -922,12 +923,12 @@ def patrol_scope(root, plan):
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
-def patrol_ready(root, plan):
+def patrol_ready(root, plan, state_text=None):
     return (plan.get('supervisor_enabled') and plan.get('patrol_scope')
             and os.getenv('LEMVO_SUPERVISOR_MODE', '').strip().lower() != 'off'
             and os.getenv('LEMVO_QUOTA_PROBE') != '1' and not (root/'.lemvo-paused').exists()
             and (root/'.lemvo-mode').read_text().strip() == 'unattended'
-            and contract_gate_state(root, check_pause_files=True)[0] == 'ready'
+            and contract_gate_state(root, check_pause_files=True, state_text=state_text)[0] == 'ready'
             and not has_pending_steer(root) and not budget_exhausted(root)
             and patrol_scope(root, plan) == plan['patrol_scope'])
 

@@ -1,3 +1,8 @@
+# 4.1.12 - 2026-12-29
+
+- Review a new worker-proposed human wait once at successful settlement in unattended open research. The existing Supervisor can park an optional route and hand a feasible alternative to fresh Lens Discovery. A parked request remains unanswered.
+- Honor user holds, required protocols, budgets and pending instructions. Preserve the wait when a review is unavailable, ambiguous or stale. No additional polling or standing agent.
+
 # 4.1.11 - 2026-12-29
 
 - Keep the original research goal, evidence and assets when a particular route needs unavailable resources. A researcher can park that route and reopen the question in Lens Discovery. User instructions, required protocols, permissions and resource limits stay in force.

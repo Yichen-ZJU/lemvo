@@ -11,6 +11,89 @@ class SupervisorDelivery(unittest.TestCase):
     setUp, prepare, settle = h.Continuity.setUp, h.Continuity.prepare, staticmethod(h.Continuity.settle)
     body = 'Measure both explanations on the same inputs. ' * 29 + 'Check the tail.'
 
+    def proposed(self, prior='ready'):
+        self.dispatch = True
+        td, plan, _ = self.prepare('ask')
+        self.assertTrue(plan.get('patrol_scope'))
+        h.put(td/'instructions.json', dict(wait=dict(kind=prior), active={}))
+        h.put(td/'result.json', dict(status='succeeded', next_action='needs_user', engine_rc=0))
+        h.put(td/'work-result.json', dict(status='waiting', summary='Optional study needs a human.',
+                                         next_task=dict(kind='request', objective='Run the study.')))
+        with Path('research-state.yaml').open('a') as f:
+            f.write('campaign_status: WAITING_USER\nruntime_wait:\n  question: Can we recruit subjects?\n')
+        peer = h.w._lc.load_sibling(h.w.__file__, 'research-colleague.py', h.w._MOD_CACHE)
+        fixture = mock.patch.object(peer, 'invoke', return_value=dict(advice=json.dumps(dict(
+            scope='route', action='DISCOVERY', reason='Only the study needs consent.',
+            objective='Test a different prediction on public data.'))))
+        self.addCleanup(fixture.stop)
+        return td, fixture.start()
+
+    def test_one_review_parks_only_worker_route(self):
+        td, paid = self.proposed()
+        h.put(td/'supervisor-reservation.json', dict(key='earlier-review'))
+        h.w.settle(td)
+        h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(h.w.load(td/'wait-review.json')['outcome'], 'parked_route')
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'ready')
+        self.assertEqual(h.w.load(td/'work-result.json')['status'], 'partial')
+        child, plan, _ = self.prepare('reopen')
+        self.assertTrue(plan['explicit_discovery'])
+        self.assertEqual(plan['session_action'], 'fresh')
+        self.assertIn('recruit', h.w.load(child/'work-unit.json')['parked_route']['blocked_on'])
+        self.assertEqual(paid.call_count, 1)
+
+    def test_no_review_of_sticky_wait(self):
+        td, paid = self.proposed(prior='human')
+        h.w.settle(td)
+        paid.assert_not_called()
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+
+    def test_no_clearance_on_protected_or_superseded_wait(self):
+        td, paid = self.proposed()
+        state = Path('research-state.yaml')
+        orig = state.read_text()
+        runtime, plan = [h.w.load(td/f) for f in ('result.json','context-plan.json')]
+        h.put(h.w.LAST_RESULT, dict(turn_id=td.name))
+        for extra in ('status: HOLD', 'root_status: WAITING_USER', 'measurement_state: WAITING_RESOURCE',
+                      '  authority: user_explicit', '  protected: true',
+                      'budget:\n  unit: usd\n  cap_source: user\n  cap_authorized: yes\n  used: 10\n  total_cap: 10',
+                      'research_plan:\n  stage: confirmation'):
+            state.write_text(orig + extra + '\n')
+            h.w._review_proposed_wait(td, plan, runtime, {}, h.w._load_strategy_module())
+            paid.assert_not_called()
+            self.assertEqual(state.read_text(), orig + extra + '\n')
+        state.write_text(orig)
+        def steer(*args, **kw):
+            Path('.lemvo-steer-queue').mkdir()
+            Path('.lemvo-steer-queue/q-user.md').write_text('Do not continue.')
+            return paid.return_value
+        paid.side_effect = steer
+        h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(state.read_text(), orig)
+
+    def test_new_authorization_gate_wins_during_review(self):
+        td, paid = self.proposed()
+        def require_consent(*args, **kw):
+            h.put(h.w.SUPERVISOR_GATE, dict(kind='human', status='pending',
+                                           action='REQUEST_AUTHORIZATION', question_id='consent'))
+            return paid.return_value
+        paid.side_effect = require_consent
+        h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(h.w.load(h.w.SUPERVISOR_GATE)['question_id'], 'consent')
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+        self.assertNotIn('wait_review', h.w.load(h.w.LAST_RESULT))
+
+    def test_wait_review_is_not_permission(self):
+        td, paid = self.proposed()
+        paid.return_value = dict(advice='{"scope":"mission","action":"DISCOVERY","objective":"Go","reason":"yes"}')
+        h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+        self.assertEqual(h.w.load(h.w.LAST_RESULT)['next_task']['kind'], 'request')
+
     def start(self):
         self.dispatch = True
         h.write_ledger(h.row(role='baseline'), h.row('slice', 0.35, purpose='diagnostic', outcome='reversal'))
@@ -299,6 +382,43 @@ class SupervisorDelivery(unittest.TestCase):
 
 @unittest.skipUnless(h.sys.platform.startswith('linux'), 'needs Linux controller')
 class Adapter(unittest.TestCase):
+    def test_controller_review_before_sleep(self):
+        import runtime_liveness_test as live
+        case = live.Liveness()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.state()
+        (case.p/'TASK.md').write_text('Explore better online decisions with existing authorized data.')
+        stub = r'''
+if '--no-session-persistence' in args:
+    data=json.load(sys.stdin)
+    assert 'LEMVO_TURN_DIR' not in os.environ
+    assert data['proposed_wait']=='May we recruit new subjects?'
+    print(json.dumps(dict(result=json.dumps(dict(scope='route', action='DISCOVERY',
+        reason='Only this protocol needs recruitment.', objective='Test a different prediction using public inputs.')))))
+    sys.exit(0)
+if not Path('.test-calls.jsonl').exists():
+    state=Path('research-state.yaml')
+    state.write_text(state.read_text().replace('campaign_status: ACTIVE','campaign_status: WAITING_USER')
+        +'\nruntime_wait:\n  question: May we recruit new subjects?\n')
+    (Path(os.environ['LEMVO_TURN_DIR'])/'work-result.json').write_text(json.dumps(
+        dict(status='waiting',summary='Proposed an optional study.')))
+else:
+    Path('CAMPAIGN-DONE').touch()
+'''
+        case.fake.write_text(live.FAKE.replace('msg=args[', stub+'\nmsg=args['))
+        proc = case.start('--engine','claude','--mode','unattended','--max-turns','2',
+                          HOME=str(case.root), LEMVO_DISABLE_PREFETCH_INSIGHTPRO='1')
+        ended = case.until(lambda: proc.poll() is not None, timeout=40)
+        turns = sorted((case.p/'turns').glob('*/context-plan.json'))
+        diagnostics = [(str(f.name),f.read_text()[:320]) for f in (case.p/'turns').glob('*/wait-*.json')]
+        self.assertTrue(ended and len(turns)==2 and len(case.calls())==2, (diagnostics, len(turns)))
+        self.assertEqual(h.w.load(turns[0].parent/'wait-review.json')['outcome'], 'parked_route')
+        self.assertTrue(h.w.load(turns[1])['explicit_discovery'])
+        self.assertEqual(h.w.load(turns[1])['session_action'], 'fresh')
+        self.assertIn('Unapproved route', case.calls()[1]['message'])
+        self.assertIn('different prediction', case.calls()[1]['message'])
+
     def exercise(self, engine):
         import runtime_dispatch_test as d
         case = d.Dispatch()

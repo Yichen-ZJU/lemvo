@@ -1157,7 +1157,10 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
             # Hold the project lock only while claiming the opportunity, never
             # across a model call. A timeout/crash must not buy a second opinion twice.
             with lc.locked_file(folder / 'decisions.lock'):
-                slot = td / 'supervisor-reservation.json'
+                # A new stop proposal only exists after execution. It cannot have
+                # been adjudicated by a reservation made before the worker ran.
+                slot = td / ('wait-reservation.json' if event_system and
+                             packet['facts'].get('proposed_wait') else 'supervisor-reservation.json')
                 if not guard and slot.exists() and (lc.load_json(slot, {}) or {}).get('key') != key:
                     return None
                 if record.exists():
