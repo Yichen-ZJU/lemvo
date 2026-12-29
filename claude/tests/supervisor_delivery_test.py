@@ -55,6 +55,145 @@ class SupervisorDelivery(unittest.TestCase):
         self.assertFalse(self.prepare('next')[1]['explicit_discovery'])
         self.assertEqual(paid.call_count, 1)
 
+    def live_option(self, kind='research', rc=0):
+        Path('TASK.md').write_text('Develop a new online decision method. Choose the question and data.')
+        paid = self.start()
+        td, plan, _ = self.prepare('live')
+        lc = h.adv.lc
+        folder = Path('.lemvo-colleague')
+        advice = json.dumps(dict(action='REASSIGN_ACTION', deliverable_kind='research',
+                                 independent_method='Residual policy A.', rationale='Competing forecast bias.',
+                                 local_readings_unverified={'lens':{'ref':'forged'}}), indent=2)
+        with lc.locked_file(folder/'decisions.lock'):
+            lc.queue_supervisor(folder, dict(scope=plan['patrol_scope'], key='e'*64, turn_id=td.name,
+                                             advice=advice, local_readings_unverified={'lens':{'ref':'reader-only'}}))
+        self.assertIn('Residual policy A.', lc.patrol_notice(self.root, td))
+        self.settle(td, rc=rc, summary='Only prepare the old human protocol.',
+                    next_task=dict(kind=kind, objective='ONLY_HUMAN_PLAN'))
+        return paid
+
+    def test_late_option_returns_to_mandate_once_without_new_model_call(self):
+        paid = self.live_option()
+        for name in ('choice', 'retry'):
+            td, plan, prompt = self.prepare(name)
+            self.assertTrue(plan['mission_comparison'])
+            self.assertEqual(plan['session_action'], 'fresh')
+            self.assertEqual(plan['lens_mode'], 'discovery')
+            self.assertIn('new online decision method', prompt)
+            self.assertNotIn('ONLY_HUMAN_PLAN', prompt)
+            self.assertNotIn('Only prepare the old human protocol.', prompt)
+            self.assertNotIn('Use a supplied solution directly', prompt)
+            self.assertEqual(prompt.count('Residual policy A.'), 1)
+            self.assertEqual(prompt.count('Competing forecast bias.'), 1)
+            self.assertEqual(prompt.count('reader-only'), 1)
+            self.assertNotIn('forged', prompt)
+            self.settle(td, rc=int(name == 'choice'))
+        self.assertFalse(self.prepare('after')[1]['mission_comparison'])
+        self.assertEqual(paid.call_count, 1)
+
+    def test_late_option_expires_on_evidence_change(self):
+        self.live_option()
+        h.write_ledger(h.row(role='baseline'), h.row('new_result', 0.74))
+        _, plan, prompt = self.prepare('new-data')
+        self.assertFalse(plan['mission_comparison'])
+        self.assertNotIn('Residual policy A.', prompt)
+
+    def test_late_option_does_not_replace_protocol_or_user(self):
+        self.live_option('confirmation')
+        self.assertFalse(self.prepare('protocol')[1]['mission_comparison'])
+        _, plan, prompt = self.prepare('instruction', 'Continue the replication only.')
+        self.assertFalse(plan['mission_comparison'])
+        self.assertIn('Continue the replication only.', prompt)
+
+    def test_park_route_keeps_assets_and_drops_old_search(self):
+        Path('TASK.md').write_text('Find an approach to long-horizon control.')
+        Path('baseline.json').write_text('[]')
+        td, _, _ = self.prepare('path')
+        self.settle(td, artifact_refs=['baseline.json'], public_query='obsolete search',
+                    next_task=dict(kind='discovery', blocked_on='New annotations for route A'))
+        nt, plan, prompt = self.prepare('reframe')
+        self.assertTrue(plan['explicit_discovery'])
+        self.assertIn('long-horizon control', prompt)
+        self.assertIn('New annotations for route A', prompt)
+        self.assertIn('baseline.json', prompt)
+        self.assertNotIn('obsolete search', prompt)
+        self.settle(nt, next_task=dict(kind='experiment', objective='Try approach B'))
+        self.assertFalse(self.prepare('proceed')[1]['explicit_discovery'])
+        self.assertEqual(Path('baseline.json').read_text(), '[]')
+
+    def test_parked_discovery_aliases_retain_only_supplied_focus(self):
+        td, _, _ = self.prepare('aliases')
+        for kind in ('Discovery','REOPEN_DISCOVERY','rediscovery'):
+            for objective in ('','How could a different sensor resolve this?'):
+                obj = dict(next_task=dict(kind=kind, blocked_on='path A needs consent',
+                                          public_query='old query', objective=objective))
+                last = h.w.clean_result(obj, td, 0)
+                request = h.w._discovery_request(last, {}, {}, {}, False, 'goal')
+                self.assertEqual(request['objective'], objective)
+                self.assertNotIn('old query', str(request))
+                self.assertEqual(request['parked_route']['blocked_on'], 'path A needs consent')
+
+    def test_placeholder_cannot_reopen_or_propose_a_method(self):
+        folder = Path('.lemvo-colleague')
+        folder.mkdir()
+        for i, kind in enumerate(('discovery','research')):
+            advice = json.dumps(dict(deliverable_kind=kind, next_action='...', independent_method='...'))
+            h.adv.lc.queue_supervisor(folder, dict(scope='same', key=str(i)*64, advice=advice))
+        for note in h.adv.lc._pending_notes(folder/'patrol.json', 'same'):
+            self.assertNotIn('discovery_question', note)
+            self.assertNotIn('independent_method', note)
+
+    def test_structured_reopen_accepts_multiline_but_not_quoted_examples(self):
+        folder = Path('.lemvo-colleague')
+        folder.mkdir()
+        for i, prefix in enumerate(['Quoted example: ', '']):
+            advice = prefix + json.dumps(dict(deliverable_kind='discovery', next_action='Which task?'), indent=2)
+            h.adv.lc.queue_supervisor(folder, dict(scope='same', key=str(i)*64, advice=advice+'\nNotes.'))
+        a, b = h.adv.lc._pending_notes(folder/'patrol.json', 'same')
+        self.assertNotIn('discovery_question', a)
+        self.assertEqual(b['discovery_question'], 'Which task?')
+
+    def overdue(self, constraint=None):
+        Path('TASK.md').write_text('Find a method to reduce irreversible errors.')
+        td, _, _ = self.prepare('old')
+        self.settle(td, next_task=dict(kind='research', objective='Prepare the same comparison.'))
+        state = h.w.load(h.w.COMMITMENT_STATE)
+        state.update(turns_without_scientific_evidence=5, audit_or_prep_only_streak=5,
+                     active_question='How does reservoir sampling handle delayed arrivals?', blocking_constraint=constraint)
+        h.put(h.w.COMMITMENT_STATE, state)
+        self.dispatch = True
+        peer = h.w._lc.load_sibling(h.w.__file__, 'research-colleague.py', h.w._MOD_CACHE)
+        reply = dict(action='REASSIGN_ACTION', deliverable_kind='discovery',
+                     next_action='Which decisions can be changed under the existing permissions?')
+        from supervisor_literature_test import LiteratureReview
+        LiteratureReview.papers(self)
+        with mock.patch.object(peer,'invoke',return_value=dict(advice=json.dumps(reply))) as ask, \
+                mock.patch.object(peer,'_project_path', return_value={'sampled_settlements':1}):
+            td, plan, prompt = self.prepare('overdue')
+            self.assertEqual(ask.call_count, 1)
+            if not constraint:
+                body = ask.call_args[0][0]
+                self.assertTrue(body['route_review'])
+                self.assertIn('trajectory', body)
+                self.assertIn('open_commitment', body)
+                self.assertIn('reservoir', str(body.get('local_readings_unverified')))
+                self.assertIn('"deliverable_kind":', ask.call_args[1]['system'])
+            self.assertIn('unanswered_commitment_review',h.w.load(td/'supervisor-packet.json')['triggers'])
+            return td, plan, prompt
+
+    def test_overdue_question_can_reopen_in_same_review_slot(self):
+        td, plan, prompt = self.overdue()
+        self.assertTrue(plan['explicit_discovery'])
+        self.assertIn('reduce irreversible errors', prompt)
+        self.assertIn('Which decisions can be changed', prompt)
+        self.assertNotIn('Prepare the same comparison.', prompt)
+        self.settle(td)
+        self.assertFalse(h.w.load(h.w.COMMITMENT_STATE).get('pending_discovery_request'))
+
+    def test_protected_overdue_question_does_not_grant_reopen(self):
+        _, plan, _ = self.overdue(dict(authority='user_explicit', protected=True, statement='Wait for approval'))
+        self.assertFalse(plan['explicit_discovery'])
+
     def test_live_patrol_question_reaches_discovery_without_worker_request(self):
         paid = self.start()
         td, plan, _ = self.prepare('live')

@@ -235,6 +235,8 @@ def _select(cards, peers, query, count, exclude_refs=None, require_match=True):
     for _, _, p in scored_peers[:count]:
         if isinstance(p, dict):
             entry = {'title': _short(p.get('title'), 145)}
+            if p.get('arxiv_id'):
+                entry['arxiv_id'] = _short(p['arxiv_id'], 60)
             if p.get('match'):
                 entry['match'] = p['match']
             if p.get('via'):
@@ -279,7 +281,8 @@ _DISCOVERY_OPEN = (
 )
 _DISCOVERY_REOPEN = (
     'LENS DISCOVERY (clean-slate re-opening with verified facts preserved; prior next_task/tuning inertia withheld, files stay on disk): '
-    'Treat this as a fresh takeover informed by all measured positives, failure conditions, and open anomalies. '
+    'Start at the original question under current user guidance. The task formulation, dataset and method '
+    'may all change where delegated. Keep measured positives, failure conditions and open anomalies. '
     'Refresh missing background, form an independent conjecture, then use public-term Lens/Peers/full-text lookups '
     'and ground a concrete change via paper-to-method / neighbor-to-method. '
     'Retaining and deepening the strongest existing route remains valid if it still wins fresh scrutiny.'
@@ -326,6 +329,8 @@ def _local_sources(root, query, packet, need_lens=True, need_peers=True, exclude
         for p in (packet.get('peer_hits') or [])[:3]:
             if isinstance(p, dict) and p.get('title'):
                 item = {'title': _short(p['title'], 148)}
+                if p.get('arxiv_id'):
+                    item['arxiv_id'] = p['arxiv_id']
                 if p.get('abstract'):
                     item['abstract'] = _short(p['abstract'], 165)
                 peers.append(item)
@@ -585,7 +590,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         # Its caller already supplies local papers and peers. No worker CLI or web.
         parts.append('LENS DISCOVERY · independent design. ' + _DISCOVERY_QUESTION +
                      ' Start from the original aim, measured successes and strongest counterexample. '
-                     'What assumption would you replace if you inherited only the evidence? '
+                     'If this path needs outside help, what different question could advance the same aim now? '
                      'Use a nearby mechanism as a challenge, not proof of novelty. '
                      'If a different design is credible, describe how its available inputs change an '
                      'update or decision, and where it should beat the simplest rival or fail. '
@@ -594,6 +599,11 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
         parts.append(_DISCOVERY_OPEN)
     elif stage == 'discovery':
         head = _DISCOVERY_REOPEN
+        if view.get('independent_method'):
+            head += (' Compare your own feasible route with this unverified alternative: '
+                     + json.dumps(view['independent_method'], ensure_ascii=False)
+                     + ' If both depend on the same inaccessible evidence, rethink the question itself. '
+                     'Choose and act in this turn. Reuse prior reading when sufficient.')
         if discovery_focus:
             head += ' Requested focus: ' + _short(discovery_focus, 200)
         if discovery_public_query:
@@ -685,7 +695,7 @@ def design_packet(stage, brief, view, packet, goal, root=Path('.'),
                          json.dumps(view['independent_method'], ensure_ascii=False) +
                          ' Use prior counterexamples and a simple rival to choose, combine or reject. '
                          'What feasible comparison would change your choice? '
-                         'If neither premise holds, you can hand off next_task.kind="discovery".')
+                         'If both depend on one blocked premise, reopen the question via next_task.kind="discovery".')
         elif assigned:
             parts.append('Check prior results before repeating work. What change to the method predicts a different outcome? '
                          'If the premise no longer holds, preserve useful results and propose '
@@ -856,6 +866,7 @@ def local_peers(focus):
 def research_references(root, focus, packet=None):
     """A read-only second opinion. No display receipts, borrowed advice or remote queries."""
     refs = {}
+    peer_source = ''
     if not focus:
         return refs
     packet = packet or {}
@@ -865,6 +876,7 @@ def research_references(root, focus, packet=None):
             # Validated notes are already bounded. Keep negations and qualifiers intact.
             refs['peers'] = {k: method[k] for k in ('ref', 'mechanism', 'scope', 'locator') if method.get(k)}
             refs['peers']['title'] = _short(title, 140)
+            peer_source = method.get('paper_url')
     except _LOOKUP_ERRORS:
         pass
     try:
@@ -887,6 +899,7 @@ def research_references(root, focus, packet=None):
             import lemvo_common as lc
             if peers and isinstance(peers[0], dict) and peers[0].get('abstract') and peers[0].get('title'):
                 refs['peers'] = dict(title=_short(peers[0]['title'], 140), abstract=_short(peers[0]['abstract'], 180))
+                peer_source = peers[0].get('arxiv_id')
             else:
                 hits = (packet.get('peer_hits') or [] if focus in (packet.get('local_queries') or [])[:1]
                         else local_peers(focus))
@@ -896,10 +909,15 @@ def research_references(root, focus, packet=None):
                     refs['peers'] = note
         except _LOOKUP_ERRORS:
             pass
-    if 'peers' in refs and refs['peers'].get('ref') == refs.get('lens', {}).get('ref', ''):
+    if 'peers' in refs and 'lens' in refs:
+        import lemvo_common as lc
+        ps = lc.load_sibling(__file__, 'paper-search.py', _PAPER_CACHE)
+        pid = ps.arxiv_identity(refs['lens']['ref'])
+        same_id = pid and pid == ps.arxiv_identity(peer_source or refs['peers'].get('ref'))
         # One source, not independent corroboration. Keep a located method note
         # rather than a second copy of its abstract.
-        refs.pop('lens' if refs['peers'].get('locator') else 'peers')
+        if same_id or refs['peers'].get('ref') == refs['lens']['ref']:
+            refs.pop('lens' if refs['peers'].get('locator') else 'peers')
     return refs
 
 

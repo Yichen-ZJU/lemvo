@@ -1,3 +1,9 @@
+# 4.1.11 - 2026-12-29
+
+- Keep the original research goal, evidence and assets when a particular route needs unavailable resources. A researcher can park that route and reopen the question in Lens Discovery. User instructions, required protocols, permissions and resource limits stay in force.
+- Bring trajectory and local reading into Supervisor reviews of blocked routes. Carry a late competing method into the next eligible decision with its rationale and local references. A recommendation to continue leaves the research plan intact.
+- Match complete paper identifiers across Lens and Peers. Preserve explicit batch failures when both status fields report failure.
+
 # 4.1.10 - 2026-12-29
 
 - During a scientific review, Supervisor uses Lens Discovery to propose an alternative. The researcher compares it with the current approach in Lens Evolution and can reject it. The comparison reuses the review call and creates no execution order.

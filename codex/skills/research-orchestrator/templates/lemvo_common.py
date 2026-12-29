@@ -961,6 +961,14 @@ def _pending_notes(path, scope):
             and n.get('key') and n.get('advice') and not n.get('committed')]
 
 
+def supervisor_text(value):
+    if isinstance(value, str) and value.strip().lower() not in (
+            '', 'wait', 'waiting', 'idle', 'none', 'null', 'nil', 'n/a', 'na',
+            'unknown', 'unspecified', '-', '(none)', '...', '…'):
+        return value.strip()
+    return ''
+
+
 def queue_supervisor(folder, note):
     """Called under decisions.lock. Preserve earlier unread advice across an overlapping patrol."""
     path = folder/'patrol.json'
@@ -968,6 +976,20 @@ def queue_supervisor(folder, note):
         return
     notes = _pending_notes(path, note['scope'])
     if not any(n['key'] == note['key'] for n in notes):
+        # Live, manual and pre-dispatch deliveries use one envelope. Only
+        # accept a leading JSON object, never a quote in the body of a review.
+        try:
+            choice, _ = json.JSONDecoder().raw_decode(str(note.get('advice') or '')[:2800].lstrip())
+        except (ValueError, RecursionError):
+            choice = None
+        if isinstance(choice, dict) and choice.get('action') in (None, 'REASSIGN_ACTION'):
+            question = supervisor_text(choice.get('next_action'))
+            method = supervisor_text(choice.get('independent_method'))
+            if choice.get('deliverable_kind') == 'discovery' and question:
+                note = dict(note, discovery_question=question[:400])
+            elif choice.get('deliverable_kind') == 'research' and method:
+                note = dict(note, independent_method=method[:900],
+                            rationale=supervisor_text(choice.get('rationale'))[:360])
         notes.append(note)
         atomic_write(path, dict(notes[0], pending=notes[1:]))
 

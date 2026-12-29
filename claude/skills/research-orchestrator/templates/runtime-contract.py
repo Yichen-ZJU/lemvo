@@ -241,7 +241,9 @@ def context():
                 'Point prep.last_informative_artifact at useful output; do not write last_artifact_sha (runner-owned acknowledgement). '
                 'For files outside the automatic scan, register paths before work with lemvo-run.sh track. '
                 'Do not create filler notes or rewrite state just to satisfy a counter. '
-                'If waiting for a human, set campaign_status: WAITING_USER with runtime_wait.question; do not keep returning empty continue turns.')
+                'If the mandate itself needs a human decision, set campaign_status: WAITING_USER with runtime_wait.question. '
+                'In open research, a dependency of one optional route belongs to that route. Keep it on file and '
+                'pursue an authorized alternative. Never bypass a user instruction, safety condition or budget.')
     latest = load('.lemvo-last-turn.json', {})
     if latest:
         text.append('Previous runtime receipt (not a scientific verdict): '+json.dumps(latest,ensure_ascii=False))

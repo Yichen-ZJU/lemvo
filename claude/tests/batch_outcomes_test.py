@@ -62,6 +62,14 @@ class BatchOutcomes(unittest.TestCase):
         rec = wait.read(paths[0])
         self.assertEqual(rec['result']['batch'], dict(total=3,succeeded=0,failed=['A','B','C'],unverified=[]))
 
+    def test_child_dual_markers_keep_failures_and_reject_ambiguous_success(self):
+        child = self.children[0]
+        for status, state, expected in [('failed','error','failed'), ('succeeded','failed','unverified'),
+                                         ('running','failed','unverified'), ('failed','training','unverified'),
+                                         ('complete','done','succeeded')]:
+            jobs.atomic(child['done_file'], dict(run_id='A', status=status, state=state))
+            self.assertEqual(jobs._child_state(child, self.parent['started_epoch']), expected)
+
     def test_partial_and_corrected_batch_retains_completed_siblings(self):
         self.finish(0)
         self.finish(1, failed=True)

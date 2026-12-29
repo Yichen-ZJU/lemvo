@@ -64,6 +64,16 @@ def bare_paper_id(paper_id):
     return re.sub(r'v\d+$', '', str(paper_id or '').strip(), flags=re.I)
 
 
+def arxiv_identity(ref):
+    """Exact paper identity for local citations, ignoring versions but not ID digits."""
+    token = str(ref or '').strip()
+    url = URL_ID_RE.search(token)
+    if url:
+        token = re.sub(r'\.pdf$', '', url.group(1).rstrip('/'), flags=re.I)
+    match = ARXIV_ID_RE.fullmatch(token)
+    return bare_paper_id(match.group(1)).casefold() if match else ''
+
+
 def _has_proxy_env():
     for key in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
         if os.environ.get(key, '').strip():

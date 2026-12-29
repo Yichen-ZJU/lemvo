@@ -196,6 +196,22 @@ class LiteratureReview(unittest.TestCase):
         self.assertNotIn('local_readings_unverified',changed)
         self.assertIn('local_readings_unverified',assess('coverage',idx,3,'reservoir sampling')[0])
 
+    def test_same_source_not_two_votes_and_id_prefix_is_not_identity(self):
+        self.papers()
+        q = 'delayed reservoir arrivals'
+        h.put(Path('literature/survey.json'), dict(schema='lemvo-survey-v1', focus=[], papers=[
+            dict(paper_id='2401.0101', title='Reservoir competitors',
+                 abstract='Delayed arrivals can invalidate a reservoir without replacement.')]))
+        hit = peers.comparison_passage(self.root,q,[],'arXiv:2401.01011')
+        self.assertEqual(hit['ref'],'arXiv:2401.0101')
+        self.assertIsNone(peers.comparison_passage(self.root,q,[],'arXiv:2401.0101v2'))
+        h.put(Path('literature/peer.json'), dict(
+            title='Delayed reservoir arrivals', url='https://arxiv.org/abs/2401.01011v2',
+            mechanism='A reservoir stores delayed arrivals.', scope='Stream', locator='Sec 2'))
+        refs = lens.research_references(self.root,q)
+        self.assertIn('locator',refs['peers'])
+        self.assertNotIn('lens',refs)
+
     def test_citation_mismatch_and_catalog_title_only_are_not_measurements(self):
         self.papers()
         row=dict(title='Reservoir competitors',venue='V',arxiv_id='2401.09999')

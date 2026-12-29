@@ -81,6 +81,8 @@ def _method_note(path):
     note['kind'] = kind
     key = json.dumps([row['url'], note], sort_keys=True).encode('utf8')
     note['ref'] = 'method:' + hashlib.sha256(key).hexdigest()[:16]
+    if re.match(r'https://(?:www\.)?(?:arxiv|alphaxiv)\.org/', row['url'], re.I):
+        note['paper_url'] = row['url'][:200]
     note['file'] = 'literature/' + path.name[:110]
     return note, row['title'][:155], terms[:512]
 
@@ -117,10 +119,11 @@ def comparison_passage(root, focus, hits, exclude_ref=''):
     if folder.is_symlink() or not survey.is_file() or survey.is_symlink():
         return None
     terms = ps.passage_terms(focus)
+    excluded_id = ps.arxiv_identity(exclude_ref)
     best, answer = (), None
     for row in ps.survey_selection(survey, limit=20, query=focus):
         pid = ps.bare_paper_id(row['paper_id'])
-        if pid in exclude_ref or not row.get('abstract'):
+        if (excluded_id and pid.casefold() == excluded_id) or not row.get('abstract'):
             continue
         title = row['title'].strip().casefold()
         tied = next((hit for hit in hits if isinstance(hit, dict) and title

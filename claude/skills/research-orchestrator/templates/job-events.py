@@ -2656,8 +2656,11 @@ def _child_state(child, started):
                                          is_failed_marker=field == 'failed_file')
         if field == 'failed_file' or _ev.invalid(obj) or _ev.pending(obj):
             state = 'failed' if state == 'failed' else 'unverified'
-        if obj.get('state') and obj.get('status') and str(obj['state']).lower() not in _lc.SUCCEEDED_MARKER_STATES:
-            state = 'unverified'
+        if obj.get('state') and obj.get('status'):
+            other = str(obj['state']).strip().lower().replace('-', '_')
+            if other not in _lc.SUCCEEDED_MARKER_STATES and not (
+                    state == 'failed' and other in _lc.FAILED_MARKER_STATES):
+                state = 'unverified'
         states.append(state)
     return states[0] if len(states) == 1 and states[0] in ('succeeded', 'failed') else 'unverified'
 

@@ -245,6 +245,22 @@ class PaperTurns(unittest.TestCase):
             self.assertNotIn('LENS DISCOVERY', prompt)
             self.assertEqual(ask.call_count, 1)
 
+    def test_continue_research_leaves_plan_and_engineering_window_alone(self):
+        peer = self._proposal('research', 'Compare the two alternatives again.')
+        state = w.load(w.COMMITMENT_STATE)
+        state['project_progress'] = dict(work_since_target=5, ancillary_turns=5)
+        runtime.put(w.COMMITMENT_STATE, state)
+        reply = dict(action='CONTINUE_ENGINEERING', next_action='SHOULD_NOT_ASSIGN', next_check_after_turns=8)
+        with mock.patch.object(peer,'invoke',return_value={'advice':json.dumps(reply)}) as ask:
+            td, plan, prompt = self.prepare('keep')
+            self.assertIn('CONTINUE_ENGINEERING', ask.call_args[1]['system'])
+            self.assertEqual(plan['supervisor_action'], 'CONTINUE_ENGINEERING')
+            self.assertNotIn('SHOULD_NOT_ASSIGN', prompt)
+            self.assertNotIn('ASSIGNED NEXT ACTION', prompt)
+            self.assertFalse(w.load(w.COMMITMENT_STATE).get('active_directive'))
+            self.assertFalse(w.load(w.COMMITMENT_STATE).get('engineering_continuation_until_sci_turns'))
+            self.assertFalse((w.load(w.ACTIVE_BLUEPRINT, {}) or {}).get('supervisor_decision_id'))
+
     def test_project_evidence_review_can_reopen_without_a_paper_proposal(self):
         peer = self._proposal('research', 'Compare the two alternatives again.')
         state = w.load(w.COMMITMENT_STATE)
@@ -289,7 +305,8 @@ class PaperTurns(unittest.TestCase):
         option = 'Learn a residual forecast from the last observation.'
         reply = dict(action='REASSIGN_ACTION', deliverable_kind='research',
                      next_action='Which signal predicts the remaining risk?',
-                     independent_method=option, rationale='The comparator is confounded.')
+                     independent_method=option, rationale='The comparator is confounded.',
+                     local_readings_unverified={'lens':{'ref':'FORGED_CITATION'}})
         with mock.patch.object(peer, 'invoke', return_value={'advice':json.dumps(reply)}) as ask:
             for name in ('initial', 'retry'):
                 td, plan, prompt = self.prepare(name)
@@ -299,6 +316,8 @@ class PaperTurns(unittest.TestCase):
                 self.assertEqual(plan['lens_mode'], 'evolution')
                 self.assertFalse(plan['explicit_discovery'])
                 self.assertEqual(prompt.count(option), 1)
+                self.assertEqual(prompt.count('The comparator is confounded.'), 1)
+                self.assertNotIn('FORGED_CITATION', prompt)
                 self.assertIn('LENS EVOLUTION', prompt)
                 self.assertNotIn('SUPERVISOR_DIRECTIVE', prompt)
                 self.assertNotIn('ASSIGNED NEXT ACTION', prompt)
