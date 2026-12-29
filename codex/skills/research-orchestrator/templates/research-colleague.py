@@ -1100,6 +1100,9 @@ def research_event(packet):
         ('project_evidence_review', 'direction_pivot_review', 'observed_trend_review')))
 
 
+_WAIT_BUSY = object()
+
+
 def dispatch_event(td, engine, packet, system, brief):
     # Operational and research triggers share the lock, CLI, quota and receipt.
     key = _digest(['event', packet['event_fingerprint']])
@@ -1109,6 +1112,8 @@ def dispatch_event(td, engine, packet, system, brief):
                             'evidence_id':brief.get('evidence_id'),
                             'decision_id':brief.get('decision_evidence_id') or brief.get('evidence_id')},
                        engine, event_system=system)
+    if request is _WAIT_BUSY:
+        return None, {'deferred': 'supervisor-busy'}
     if not request:
         return None, {}
     item, cached = request
@@ -1188,6 +1193,8 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 owner = state.get('in_flight') or {}
                 if owner and (owner.get('pid') == os.getpid() or (
                         owner.get('start') and lc.process_start_ticks(owner['pid']) == owner['start'])):
+                    if event_system and packet['facts'].get('proposed_wait'):
+                        return _WAIT_BUSY  # No reservation or spend. The controller still owns this stop.
                     return None
                 # In 4.1.4 a reservation alone marked an observation reviewed.
                 legacy_key = state.get('last_key')

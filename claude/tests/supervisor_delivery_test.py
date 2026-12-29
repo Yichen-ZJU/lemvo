@@ -43,6 +43,127 @@ class SupervisorDelivery(unittest.TestCase):
         self.assertIn('recruit', h.w.load(child/'work-unit.json')['parked_route']['blocked_on'])
         self.assertEqual(paid.call_count, 1)
 
+    def test_exited_producer_rechecked_even_when_cached_live(self):
+        td, paid = self.proposed()
+        job = dict(run_id='done', pid=987654, pid_start='273')
+        h.put(Path('.lemvo-jobs.json'), [job])
+        h.put(Path('.lemvo-jobstates.json'), [dict(job, status='succeeded', producer_alive=True)])
+        with mock.patch.object(h.w._lc, 'pid_alive', return_value=False):
+            h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertFalse(h.w._PENDING_WAIT.exists())
+        self.assertEqual(h.w.load(td/'wait-review.json')['outcome'], 'parked_route')
+
+    def defer(self):
+        td, paid = self.proposed()
+        job = dict(run_id='done', pid=12345, pid_start='151')
+        h.put(Path('.lemvo-jobs.json'), [job])
+        h.put(Path('.lemvo-jobstates.json'), [dict(job, status='succeeded', producer_alive=True)])
+        with mock.patch.object(h.w._lc, 'pid_alive', return_value=True):
+            h.w.settle(td)
+            self.assertFalse(h.w.review_pending_wait())
+        self.assertTrue(h.w._PENDING_WAIT.is_file())
+        paid.assert_not_called()
+        Path('.lemvo-jobs.json').unlink()
+        return td, paid
+
+    def test_reconciled_wait_preserves_siblings_and_recovers_once(self):
+        td, paid = self.defer()
+        h.put(Path('.lemvo-jobs.json'), [dict(run_id='sibling')])
+        for status in ('running','exit_pending'):
+            h.put(Path('.lemvo-jobstates.json'), [dict(run_id='sibling',status=status)])
+            h.w.settle(td)
+            paid.assert_not_called()
+            self.assertTrue(h.w._PENDING_WAIT.exists())
+        Path('.lemvo-jobs.json').unlink()
+        self.assertTrue(h.w.review_pending_wait())
+        self.assertFalse(h.w.review_pending_wait())
+        h.w.settle(td)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'ready')
+
+    def test_deferred_review_stays_on_original_transport(self):
+        td, paid = self.defer()
+        Path('.lemvo-engine').write_text('codex')
+        self.assertFalse(h.w.review_pending_wait())
+        paid.assert_not_called()
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+
+    def test_changed_authority_cancels_deferred_review(self):
+        td, paid = self.defer()
+        Path('CHARTER.md').write_text('Need approval for all future work.')
+        self.assertFalse(h.w.review_pending_wait())
+        self.assertFalse(h.w._PENDING_WAIT.exists())
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+        paid.assert_not_called()
+
+    def test_recovery_is_scoped_and_does_not_repeat(self):
+        td, paid = self.proposed()
+        h.put(td/'receipt-index.json', dict(receipts=[dict(run_id='x',status='succeeded')]))
+        (td/'engine-stdout.jsonl').write_text(json.dumps(dict(type='result', permission_denials=[
+            dict(tool_name='Bash',tool_input=dict(command='python3 /private/foo.py --secret hidden'))])))
+        paid.return_value = dict(advice=json.dumps(dict(scope='execution',action='RECOVER',
+            reason='The output is delivered.', objective='Verify the existing summary.')))
+        self.assertEqual(h.w.settle(td)['next_task']['kind'], 'execution_recovery')
+        facts = paid.call_args[0][0]['execution']
+        self.assertEqual(facts['delivered_count'], 1)
+        self.assertEqual(facts['denied_tool_shapes'], ['Bash python3 foo.py'])
+        self.assertNotIn('hidden', json.dumps(facts))
+        child, plan, prompt = self.prepare('continue')
+        self.assertFalse(plan['explicit_discovery'])
+        self.assertEqual(h.w.load(child/'work-unit.json')['objective_source'], 'supervisor-wait-review')
+        self.assertIn('Verify the existing summary.', prompt)
+        self.assertIn('No permissions changed', prompt)
+        h.put(child/'instructions.json', dict(wait=dict(kind='ready'),active={}))
+        h.put(child/'result.json', dict(status='succeeded', next_action='needs_user', engine_rc=0))
+        h.put(child/'work-result.json', dict(status='waiting',summary='Analyzer actually denied.'))
+        state = Path('research-state.yaml')
+        state.write_text(state.read_text().replace('campaign_status: ACTIVE','campaign_status: WAITING_USER'))
+        h.w.settle(child)
+        self.assertEqual(paid.call_count, 1)
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+
+    def test_recovery_without_evidence_cannot_release(self):
+        td, paid = self.proposed()
+        h.put(td/'receipt-index.json', dict(receipts=[{},dict(run_id='job',status='failed'),
+              dict(run_id='job',trigger='runtime-advisory',status='succeeded')]))
+        paid.return_value = dict(advice=json.dumps(dict(scope='execution',action='RECOVER',
+            reason='Try again.', objective='Retry the tool.')))
+        h.w.settle(td)
+        self.assertEqual(h.w._lc.contract_gate_state('.')[0], 'human')
+        self.assertFalse(h.w.review_pending_wait())
+        self.assertEqual(paid.call_count, 1)
+
+
+    def test_inflight_patrol_does_not_spend_the_stop_ticket(self):
+        td, paid = self.proposed()
+        decisions = Path('.lemvo-colleague/decisions.json')
+        h.put(decisions, dict(in_flight=dict(pid=h.w.os.getpid())))
+        h.w.settle(td)
+        self.assertTrue(h.w._PENDING_WAIT.is_file())
+        self.assertFalse((td/'wait-reservation.json').exists())
+        paid.assert_not_called()
+        h.put(decisions, {})
+        self.assertTrue(h.w.review_pending_wait())
+        self.assertFalse(h.w.review_pending_wait())
+        self.assertEqual(paid.call_count, 1)
+
+    def test_interrupted_ack_stages_without_spending_or_reopening_old_waits(self):
+        td, paid = self.proposed()
+        plan = h.w.load(td/'context-plan.json')
+        h.put(td/'context-plan.json', dict(plan, review_proposed_stop=False))
+        h.w._recover_stop(td)
+        self.assertFalse(h.w._PENDING_WAIT.exists())
+        h.put(td/'context-plan.json', plan)
+        h.w._recover_stop(td)
+        self.assertTrue(h.w._PENDING_WAIT.exists())
+        self.assertTrue(h.w.load(td/'work-settlement.json')['promoted'])
+        paid.assert_not_called()
+        self.assertTrue(h.w.review_pending_wait())
+        h.w._recover_stop(td)
+        self.assertFalse(h.w.review_pending_wait())
+        self.assertEqual(paid.call_count, 1)
+
     def test_no_review_of_sticky_wait(self):
         td, paid = self.proposed(prior='human')
         h.w.settle(td)
@@ -383,6 +504,12 @@ class SupervisorDelivery(unittest.TestCase):
 @unittest.skipUnless(h.sys.platform.startswith('linux'), 'needs Linux controller')
 class Adapter(unittest.TestCase):
     def test_controller_review_before_sleep(self):
+        self.controller_review(False)
+
+    def test_controller_reconciles_then_resumes_pending_review(self):
+        self.controller_review(True)
+
+    def controller_review(self, defer):
         import runtime_liveness_test as live
         case = live.Liveness()
         case.setUp()
@@ -398,6 +525,10 @@ if '--no-session-persistence' in args:
         reason='Only this protocol needs recruitment.', objective='Test a different prediction using public inputs.')))))
     sys.exit(0)
 if not Path('.test-calls.jsonl').exists():
+    if os.getenv('TEST_DEFER') == '1':
+        job = dict(run_id='sibling',name='sibling',done_file='sibling.json')
+        Path('.lemvo-jobs.json').write_text(json.dumps([job]))
+        Path('sibling.json').write_text(json.dumps(dict(run_id='sibling',status='succeeded',rc=0)))
     state=Path('research-state.yaml')
     state.write_text(state.read_text().replace('campaign_status: ACTIVE','campaign_status: WAITING_USER')
         +'\nruntime_wait:\n  question: May we recruit new subjects?\n')
@@ -408,12 +539,15 @@ else:
 '''
         case.fake.write_text(live.FAKE.replace('msg=args[', stub+'\nmsg=args['))
         proc = case.start('--engine','claude','--mode','unattended','--max-turns','2',
-                          HOME=str(case.root), LEMVO_DISABLE_PREFETCH_INSIGHTPRO='1')
+                          HOME=str(case.root), LEMVO_DISABLE_PREFETCH_INSIGHTPRO='1', TEST_DEFER=str(int(defer)))
         ended = case.until(lambda: proc.poll() is not None, timeout=40)
         turns = sorted((case.p/'turns').glob('*/context-plan.json'))
         diagnostics = [(str(f.name),f.read_text()[:320]) for f in (case.p/'turns').glob('*/wait-*.json')]
         self.assertTrue(ended and len(turns)==2 and len(case.calls())==2, (diagnostics, len(turns)))
         self.assertEqual(h.w.load(turns[0].parent/'wait-review.json')['outcome'], 'parked_route')
+        if defer:
+            self.assertEqual(h.w.load(turns[0].parent/'wait-review-state.json')['outcome'], 'deferred')
+            self.assertFalse((case.p/'.lemvo-wait-review.pending.json').exists())
         self.assertTrue(h.w.load(turns[1])['explicit_discovery'])
         self.assertEqual(h.w.load(turns[1])['session_action'], 'fresh')
         self.assertIn('Unapproved route', case.calls()[1]['message'])

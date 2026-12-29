@@ -395,7 +395,10 @@ recover_turns() {
           log "回收失败：$td 已标 needs-review，不在每次启动重试；证据保留"
           continue
         fi;;
-      ack) :;;
+      ack)
+        if [ -s "$td/context-plan.json" ] && [ ! -e "$td/work-settlement.json" ]; then
+          python3 "$HERE/work-unit.py" recover-stop "$td" || { rm -f "$plan"; return 1; }
+        fi;;
       *) continue;;
     esac
     # A failed state write leaves the successful turn pending for another CPU retry.
@@ -941,6 +944,13 @@ while :; do
   if [ "$GATE_KIND" = human ]; then
     ELIGIBLE=$(python3 "$RUNTIME_CONTRACT" has-guidance) || { set_status "BLOCKED|instruction-contract"; exit 4; }
     if [ "$ELIGIBLE" != yes ] && [ "${LEMVO_RESOURCE_WAKE:-}" != user-advance ]; then
+      # Only a new, settled stop proposal can leave a ticket. Re-enter normal gates
+      # after a handoff. No polling of the model on an ordinary human wait.
+      if [ -s .lemvo-wait-review.pending.json ] && [ "$(mode_now)" = unattended ] &&
+         [ "$(python3 "$HERE/work-unit.py" review-pending-wait)" = resumed ]; then
+        log "Supervisor reviewed deferred stop; checking normal dispatch conditions"
+        TURN=$((TURN - 1)); continue
+      fi
       set_status "WAITING_USER|${WAIT_QUESTION_ID}"; sleep "$POLL"; TURN=$((TURN - 1)); continue
     fi
   fi

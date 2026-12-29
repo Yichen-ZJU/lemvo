@@ -1,3 +1,8 @@
+# 4.1.13 - 2026-12-30
+
+- Recheck producer identities before accepting a proposed stop. Preserve a pending Supervisor review across job reconciliation and settlement recovery.
+- Distinguish execution recovery on already delivered work from a research pivot or a genuine approval request. Keep the same permissions and avoid duplicate harvests.
+
 # 4.1.12 - 2026-12-29
 
 - Review a new worker-proposed human wait once at successful settlement in unattended open research. The existing Supervisor can park an optional route and hand a feasible alternative to fresh Lens Discovery. A parked request remains unanswered.
