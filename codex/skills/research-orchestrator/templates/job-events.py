@@ -23,6 +23,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
+_delivery = _lc.load_sibling(__file__, 'job-delivery.py')
 
 
 SENTINEL_KEYS = ('done_file', 'done_path', 'terminal_receipt', 'wait_file')
@@ -776,6 +777,8 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
                 'metrics_pending_parse': True,
             }, 'attributed': False, 'fingerprint': hashlib.sha256(fp_src).hexdigest()}
         return {'state': 'incomplete', 'result': {'unparsed_result': str(p)}}
+    # Check the original object before compaction drops non-measurement fields.
+    candidate = 'delivery_uid' in obj or _delivery.candidate_only(obj)
     needs_compact = (raw_bytes is not None) or (stat.st_size > MAX_COMPACT_JSON_BYTES)
     if not needs_compact:
         for ck in ('metrics', 'summary', 'scores', 'results'):
@@ -826,6 +829,8 @@ def marker(path, job, running, allow_plain_text_sentinel=True, is_failed_marker=
 
     if is_failed_marker and attempt.get('resumed') and running and not _matches_resumed_attempt(obj, attempt):
         return {'state': 'old-marker'}
+    if candidate:
+        return {'state': 'pending_commit'}
 
     if 'expected_children' in job and 'rc' in obj:
         # A process wrapper may use rc instead of exit_code. Neither can
@@ -1218,6 +1223,9 @@ def _normalize_milestone_item(raw_item, default_id, src_dir, root, default_attem
     else:
         return None
 
+    if any('delivery_uid' in item or _delivery.candidate_only(item)
+           for item in (src_dict, res_obj) if isinstance(item, dict)):
+        return None
     if isinstance(job, dict) and not _item_matches_job(src_dict, res_obj, job, attempt or {}):
         return None
 
@@ -1383,7 +1391,7 @@ def extract_milestones(job, attempt, root, all_jobs=None):
 
     def _parse_doc(doc, src_dir, src_mtime=None):
         if isinstance(doc, dict):
-            if not _container_matches_job(doc, job, attempt):
+            if _delivery.candidate_only(doc) or not _container_matches_job(doc, job, attempt):
                 return
             doc_aid = None
             for ak_i in ('attempt_id', 'resume_attempt_id', 'attempt'):
@@ -1946,7 +1954,7 @@ def publish_milestones(jobs, rows, directory, root):
     for job, row in zip(jobs, rows):
         if row.get('already_harvested'):
             continue
-        ms_items = row.get('_extracted_milestones')
+        ms_items = [m for m in row.get('_extracted_milestones') or () if not _delivery.candidate_only(m)]
         if not ms_items:
             continue
         pending_jobs.append((job, row, ms_items))
@@ -2073,37 +2081,38 @@ def publish_milestones(jobs, rows, directory, root):
 def _quick_logged_keys_for_audit(root):
     keys = set()
     root = Path(root)
-    exp_p = root / 'logs' / 'experiments.jsonl'
-    if exp_p.is_file():
+
+    def records():
+        yield from _delivery.committed_rows(root)
         try:
-            for line in exp_p.read_text(encoding='utf-8', errors='replace').splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                for k in ('exp_id', 'id', 'arm', 'run_id', 'name'):
-                    v = rec.get(k)
-                    if v:
-                        keys.add(str(v).strip().lower())
-                for pk in ('result_path', 'result_file', 'done_file'):
-                    pv = rec.get(pk)
-                    if isinstance(pv, str) and pv.strip():
-                        pp = Path(pv.strip())
-                        keys.add(pp.stem.lower())
-                        if pp.parent.name:
-                            keys.add(pp.parent.name.lower())
-                if isinstance(rec.get('artifact_refs'), list):
-                    for ap in rec['artifact_refs']:
-                        if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
-                            app = Path(ap.strip())
-                            keys.add(app.stem.lower())
+            with (root / 'logs' / 'experiments.jsonl').open(encoding='utf-8', errors='replace') as stream:
+                for line in stream:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict) and 'delivery_uid' not in rec and not _delivery.candidate_only(rec):
+                        yield rec
         except OSError:
             pass
+
+    for rec in records():
+        for k in ('exp_id', 'id', 'arm', 'run_id', 'name'):
+            v = rec.get(k)
+            if v:
+                keys.add(str(v).strip().lower())
+        for pk in ('result_path', 'result_file', 'done_file'):
+            pv = rec.get(pk)
+            if isinstance(pv, str) and pv.strip():
+                pp = Path(pv.strip())
+                keys.add(pp.stem.lower())
+                if pp.parent.name:
+                    keys.add(pp.parent.name.lower())
+        if isinstance(rec.get('artifact_refs'), list):
+            for ap in rec['artifact_refs']:
+                if isinstance(ap, str) and ap.strip().lower().endswith('.json'):
+                    app = Path(ap.strip())
+                    keys.add(app.stem.lower())
     return keys
 
 
@@ -2650,6 +2659,8 @@ def _child_state(child, started):
         if 'attempt_id' in child and (doc.get('attempt_id') is None or
                                        str(doc['attempt_id']) != str(child['attempt_id'])):
             return 'unverified'
+        if _delivery.candidate_only(doc):
+            return 'pending_commit'
         coded = 'rc' in doc or 'exit_code' in doc
         obj = dict(doc, exit_code=_batch_code(doc)) if coded else doc
         state = _lc.classify_marker_json(obj, default_succeeded_without_status=coded,
@@ -2677,6 +2688,8 @@ def _batch_outcome(job, attempt, observed, running):
     batch = dict(total=len(children), succeeded=0, failed=[], unverified=[])
     for child in children:
         state = _child_state(child, started)
+        if state == 'pending_commit':
+            return {'state': state}
         if state == 'succeeded':
             batch['succeeded'] += 1
         else:
@@ -2691,7 +2704,15 @@ def _batch_outcome(job, attempt, observed, running):
     return dict(observed, result=result, fingerprint=_ev.digest([observed.get('fingerprint'), batch]))
 
 
-def classify(job, now=None, owners=None):
+def _waiting_delivery(row):
+    """Producer exit is observable, but candidate values and paths are private."""
+    keep = _lc.JOB_BINDING_KEYS + _lc.JOB_ROUTING_KEYS + (
+        'name', 'run_id', 'job_id', 'attempt_id', 'pid', 'pid_start', 'delivery_uid', 'producer_alive')
+    return dict({k: row[k] for k in keep if k in row},
+                status='running' if row.get('producer_alive') else 'pending_commit')
+
+
+def classify(job, now=None, owners=None, root=None):
     now = time.time() if now is None else now
     external = bool(job.get('external_coordinator'))
     attempt = active_attempt(job)
@@ -2729,11 +2750,20 @@ def classify(job, now=None, owners=None):
         if value is not None:
             row[k] = value
     row.update({k: job[k] for k in _lc.JOB_ROUTING_KEYS if job.get(k) is not None})
+    if not attempt.get('resumed'):
+        row.update({k: job[k] for k in _lc.JOB_CONTEXT_KEYS if job.get(k) is not None})
     if attempt.get('resumed') and job.get('pid') is not None:
         row['original_pid'] = job.get('pid')
     if attempt.get('unbound_resume_pid'):
         row['unbound_resume_pid'] = True
     row.update(done_file=done_path, result_file=result_path, external=external, producer_alive=running)
+    if 'delivery_uid' in job:
+        # Read-only: only the owner can turn an immutable batch into a receipt.
+        row['delivery_uid'] = job['delivery_uid']
+        terminal = _delivery.published_terminal(Path(root or '.'), row)
+        return terminal or _waiting_delivery(row)
+    if _delivery.candidate_only(job):
+        return _waiting_delivery(row)
     if len(results) > 1:
         row['result_files'] = results
     if len(sentinel_paths) > 1:
@@ -2751,6 +2781,8 @@ def classify(job, now=None, owners=None):
             fp, job, running,
             allow_plain_text_sentinel=True, is_failed_marker=True, attempt=attempt,
         )
+        if cand and cand['state'] == 'pending_commit':
+            return _waiting_delivery(row)
         if cand and cand['state'] not in ('old-marker', 'incomplete', 'stale', 'unknown', 'non-terminal'):
             cand = dict(cand, state='failed')
             if failed_obs is None or (cand.get('attributed') and not failed_obs.get('attributed')):
@@ -2773,6 +2805,8 @@ def classify(job, now=None, owners=None):
             ))
             for dp in sentinel_paths
         ]
+        if any(obs and obs['state'] == 'pending_commit' for _, obs in evals):
+            return _waiting_delivery(row)
         failed_in_done = next((obs for _, obs in evals if obs and obs.get('state') == 'failed'), None)
         if failed_in_done is not None:
             done_obs = failed_in_done
@@ -2825,6 +2859,8 @@ def classify(job, now=None, owners=None):
             default_succeeded_without_status=default_done_ok,
         )
 
+    if done_obs and done_obs['state'] == 'pending_commit':
+        return _waiting_delivery(row)
     observed = None
     if failed_obs and done_obs and done_obs.get('state') == 'succeeded':
         if done_obs.get('attributed') and not failed_obs.get('attributed'):
@@ -2848,6 +2884,8 @@ def classify(job, now=None, owners=None):
             allow_plain_text_sentinel=False, is_failed_marker=False,
             attempt=attempt, default_succeeded_without_status=True,
         )
+        if res_obs and res_obs.get('state') == 'pending_commit':
+            return _waiting_delivery(row)
         if res_obs and res_obs.get('state') == 'failed':
             observed = dict(res_obs)
             break
@@ -2932,6 +2970,8 @@ def classify(job, now=None, owners=None):
 
     if 'expected_children' in job:
         observed = _batch_outcome(job, attempt, observed, running)
+        if observed and observed['state'] == 'pending_commit':
+            return _waiting_delivery(row)
 
     harvested = False
     if not running:
@@ -3036,6 +3076,8 @@ def terminal_identity(row):
         path = row.get('done_file') or row.get('result_file') or row.get('failed_file')
         run = os.path.normpath(str(path)) if path else row.get('name')
     identity = [str(run), str(job_id), attempt, row.get('arm_id')]
+    if 'delivery_uid' in row:
+        identity.append(row['delivery_uid'])
     if row.get('project_uid'):
         identity.insert(0, row['project_uid'])
     return _ev.digest(identity)
@@ -3066,6 +3108,8 @@ def _scientific_payload(row, status):
 
 def event_key(row):
     """Stable content key, independent of file mtime, display name and path spelling."""
+    if 'delivery_uid' in row:
+        return _ev.digest([terminal_identity(row), row.get('status'), row.get('batch_uid'), row.get('delivery_error')])
     code = row.get('exit_code')
     if row.get('status') == 'succeeded' and code == 0:
         code = None
@@ -3075,7 +3119,7 @@ def event_key(row):
 
 def current_history(records):
     """Fold obsolete versions without deleting history or guessing from a display name."""
-    rows = [r for r in records if isinstance(r, dict)]
+    rows = [r for r in records if isinstance(r, dict) and not _delivery.candidate_only(r)]
     superseded = {r['supersedes_event_key'] for r in rows if isinstance(r.get('supersedes_event_key'), str)}
     def known_attempt(r):
         return bool(r.get('attempt_uid') or (r.get('pid') and r.get('pid_start')))
@@ -3085,8 +3129,15 @@ def current_history(records):
 
 
 def confirmable(row):
-    return (row.get('status') in ('succeeded', 'failed') and not row.get('unverified_exit')
+    return (row.get('status') in ('succeeded', 'failed') and not _delivery.candidate_only(row)
+            and not row.get('unverified_exit')
             and not row.get('already_harvested'))
+
+
+def deliverable(row, directory):
+    """An owner-published reference, never a producer's claim of commitment."""
+    return (not _delivery.candidate_only(row) and
+            ('delivery_uid' not in row or _delivery.verified_terminal(Path(directory).parent, row)))
 
 
 def _awaiting_marker(row, directory, scope):
@@ -3123,7 +3174,7 @@ def _terminal_records(directory, wanted):
                     or not rec.get('event_key')):
                 continue
             key = terminal_identity(rec)
-            if key in wanted:
+            if key in wanted and deliverable(rec, directory):
                 groups.setdefault(key, []).append((p, rec))
     return groups
 
@@ -3178,12 +3229,15 @@ def terminal_keys(rows, directory='.lemvo-receipts'):
     keys = []
     for row in rows:
         prev = _latest_terminal(groups.get(terminal_identity(row), []))[1]
-        keys.append(_versioned_key(row, prev) if confirmable(row) and not _loses_measurement(row, prev)
+        keys.append(_versioned_key(row, prev) if confirmable(row) and deliverable(row, directory)
+                    and not _loses_measurement(row, prev)
                     else None)
     return keys
 
 
 def _publish_terminal(row, directory, past, confirm=False):
+    if not deliverable(row, directory):
+        return 0
     scope = terminal_identity(row)
     # A marker can disappear after its wrapper rotates files. Keep the measured
     # outcome; the subsequent PID exit never invalidates it.
@@ -3212,11 +3266,11 @@ def _publish_terminal(row, directory, past, confirm=False):
         rev = int(prev.get('terminal_revision') or 0) + 1
         key = _versioned_key(row, prev)
         path = directory / ('job-event-' + key + '.json')
-        rec = {k: row[k] for k in _lc.JOB_ROUTING_KEYS + (
-            'name', 'run_id', 'job_id', 'attempt_id', 'project_uid', 'run_uid', 'attempt_uid', 'arm_id',
-            'status', 'pid', 'pid_start', 'done_file', 'done_files', 'result_file', 'result_files', 'failed_file',
-            'exit_code', 'external', 'metrics', 'result', 'unverified_exit', 'first_exit_epoch'
-        ) if k in row}
+        extra = (('delivery_uid', 'batch_uid', 'delivery_error', 'exit_code', 'expected_delivery') if 'delivery_uid' in row else
+                 _lc.JOB_CONTEXT_KEYS + ('done_file', 'done_files', 'result_file', 'result_files', 'failed_file',
+                                         'exit_code', 'external', 'metrics', 'result', 'unverified_exit', 'first_exit_epoch'))
+        rec = {k: row[k] for k in _lc.JOB_ROUTING_KEYS + _lc.JOB_BINDING_KEYS + extra + (
+            'name', 'run_id', 'job_id', 'attempt_id', 'status', 'pid', 'pid_start') if k in row}
         rec.update(schema_version=4, schema='lemvo-job-receipt', event_key=key,
                    trigger='job-terminal', host=socket.gethostname(), terminal_content=content,
                    terminal_revision=rev, ended_epoch=time.time(), consumed=bool(confirm),
@@ -3229,6 +3283,9 @@ def _publish_terminal(row, directory, past, confirm=False):
                 {k: rec.get(k) for k in ('name', 'status', 'run_id', 'job_id', 'pid', 'pid_start',
                                          'attempt_id', 'attempt_uid', 'arm_id', 'project_uid', 'run_uid', 'trigger', 'event_key',
                                          'terminal_revision', 'supersedes_event_key', 'unverified_exit')},
+                **{k: rec[k] for k in ('delivery_uid', 'batch_uid', 'delivery_error') if k in rec},
+                **{k: rec[k] for k in ('expected_delivery', 'result_file', 'result_files')
+                   if k in rec and rec.get('expected_delivery')},
                 event='terminal', ts=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))) + '\n')
         past.append((path, rec))
     # Write the replacement first. A restart also repairs a torn supersession.
@@ -3247,8 +3304,8 @@ def publish(rows, directory, jobs=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     sources = {terminal_identity(r): j for r, j in zip(rows, jobs or [])}
-    rows = [row for row in rows if row['status'] not in ('running', 'exit_pending') and
-            not row.get('already_harvested')]
+    rows = [row for row in rows if row['status'] not in ('running', 'exit_pending', 'pending_commit') and
+            not row.get('already_harvested') and not _delivery.candidate_only(row)]
     if not rows:
         return {}
     with locked(directory / '.events.lock'):
@@ -3269,7 +3326,7 @@ def publish(rows, directory, jobs=None):
                   and not row.get('external') and not watch.exists()
                   and (row.get('status') == 'ended' or row.get('unverified_exit'))
                   and any(row.get(k) for k in ('done_file', 'result_file', 'failed_file'))):
-                fields = (SENTINEL_KEYS + RESULT_KEYS + FAILED_KEYS + _lc.JOB_ROUTING_KEYS + (
+                fields = (SENTINEL_KEYS + RESULT_KEYS + FAILED_KEYS + _lc.JOB_ROUTING_KEYS + _lc.JOB_CONTEXT_KEYS + (
                     'name', 'run_id', 'job_id', 'attempt_id', 'pid', 'pid_start', 'start', 'project_uid', 'run_uid',
                     'attempt_uid', 'arm_id', 'done_format', 'done_files', 'failed_files', 'result_files', 'source',
                     'resume_pid', 'resume_pid_start', 'resume_attempt_id', 'resume_attempt_uid',
@@ -3294,7 +3351,7 @@ def _check_late_markers(directory, rows):
         job = load(watch)
         if not isinstance(job, dict):
             continue
-        row = classify(job)
+        row = classify(job, root=Path(directory).parent)
         if paths(row) & bound:
             # This file now belongs to a different attempt.
             with locked(Path(directory) / '.events.lock'):
@@ -3306,7 +3363,7 @@ def _check_late_markers(directory, rows):
 
 def observe_in_turn(td, job, directory='.lemvo-receipts'):
     """Record availability only. Explicit disposition and successful settlement are separate."""
-    row = classify(job)
+    row = classify(job, root=Path(directory).parent)
     if not confirmable(row):
         return None
     key = terminal_keys([row], directory)[0]
@@ -3318,6 +3375,8 @@ def observe_in_turn(td, job, directory='.lemvo-receipts'):
 
 def record_observed(td, row, key):
     """Bind the delivered version without re-reading a possibly revised marker."""
+    if not confirmable(row):
+        return
     path = Path(td) / 'observed-terminals.json'
     with locked(Path(td) / '.observations.lock'):
         seen = load(path, {})
@@ -3342,10 +3401,12 @@ def confirm_observed(td, directory='.lemvo-receipts'):
     seen = load(td / 'observed-terminals.json', {})
     if not isinstance(seen, dict):
         seen = {}
-    observed = {k: v for k, v in seen.items() if k in keys and isinstance(v, dict) and confirmable(v)}
+    observed = {k: v for k, v in seen.items() if k in keys and isinstance(v, dict)
+                and confirmable(v) and deliverable(v, directory)}
     jobs = load(directory.parent / '.lemvo-jobs.json')
     owners = retry_owners(jobs, directory.parent)
-    current = [classify(job, owners=owners) for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
+    current = [classify(job, owners=owners, root=directory.parent) for job in jobs
+               if isinstance(job, dict)] if isinstance(jobs, list) else []
     count = 0
     with locked(directory / '.events.lock'):
         groups = _terminal_records(directory, {terminal_identity(r) for r in current + list(observed.values())})
@@ -3379,9 +3440,13 @@ def pending(directory, merge_legacy=False, snapshot=None):
     found = False
     for p in Path(directory).glob('*.json'):
         r = load(p)
-        if snapshot is not None and isinstance(r, dict) and (not r.get('consumed', True) or r.get('delivery_batch_id')):
+        if not isinstance(r, dict) or (r.get('consumed', True) and not (snapshot is not None and r.get('delivery_batch_id'))):
+            continue
+        if not deliverable(r, directory):
+            continue
+        if snapshot is not None:
             snapshot.append(r)
-        if isinstance(r, dict) and not r.get('consumed', True):
+        if not r.get('consumed', True):
             if not merge_legacy:
                 return True
             found = True
@@ -3399,6 +3464,67 @@ def pending(directory, merge_legacy=False, snapshot=None):
                             atomic(p, other)
         return pending(directory)
     return found
+
+
+class PairedHandoff:
+    """Trusted backend integration for a new, externally run paired evaluation.
+
+    Construct alongside the original launch, using the approved plan, not a
+    workspace request. The launcher tracks its process, releases its resources,
+    then calls finish. It must not also register a second legacy terminal.
+    This interface starts no process and confers no authority on a result file.
+    """
+    def __init__(self, root, job, *, allow, outputs, expected_ids, exp_id,
+                 eval_contract, split, metric_name, direction='maximize', verifier=None):
+        self.root = Path(root).resolve()
+        self.allow = allow
+        if not allow():
+            raise PermissionError('paired assessment not authorized')
+        self.scope = _delivery._scope(self.root)
+        if (not isinstance(outputs, (tuple, list)) or not 0 < len(outputs) <= 128
+                or not isinstance(expected_ids, (tuple, list))
+                or not all(job.get(k) for k in _delivery._ID + ('input_version',))
+                or len(set(outputs)) != len(outputs) or 'delivery_uid' in job
+                or job.get('resume_attempt_uid')):
+            raise ValueError('expected fresh attempt and distinct outputs')
+        for path in outputs:
+            _delivery._result_path(self.root, path)
+        self.outputs = frozenset(outputs)
+        self.verifier = verifier
+        self.params = dict(scope=self.scope, allow=allow, expected_ids=tuple(expected_ids),
+                           exp_id=exp_id, eval_contract=eval_contract, split=split,
+                           metric_name=metric_name, direction=direction)
+        fields = _delivery._ID + _lc.JOB_ROUTING_KEYS + (
+            'name', 'attempt_id', 'arm_id', 'input_version', 'pid', 'pid_start')
+        self.job = {k: job[k] for k in fields if job.get(k) is not None}
+        self.job.setdefault('name', self.job['job_id'])
+
+    def finish(self, *, exit_code, shards, verification=None):
+        """Enrol one immutable snapshot. A backend can replay this exit callback."""
+        if (not isinstance(shards, dict) or set(shards) != self.outputs
+                or ((verification is None) != (self.verifier is None))
+                or verification is not None and (not isinstance(verification, dict)
+                                                  or verification.get('verifier') != self.verifier)):
+            raise ValueError('paired outputs or verifier differ from the launch')
+        job = dict(self.job, producer_alive=False, exit_code=exit_code)
+        registry = self.root / '.lemvo-jobs.json'
+        with locked(self.root / '.jobs.lock'):
+            jobs = json.loads(_delivery._read(registry)) if os.path.lexists(str(registry)) else []
+            if not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs):
+                raise ValueError('unreadable job registry')
+            previous = [j for j in jobs if _delivery.registration_conflicts(j, job)]
+            if previous:
+                if (len(previous) != 1 or not previous[0].get('delivery_uid')
+                        or not _delivery._matches(previous[0], job)
+                        or previous[0].get('input_version') != job.get('input_version')
+                        or previous[0].get('resume_attempt_uid')):
+                    raise ValueError('cannot replace an existing attempt')
+                job['delivery_uid'] = previous[0]['delivery_uid']
+            uid = _delivery.queue_paired(self.root, job, shards, verification=verification, **self.params)
+            if not previous and not _delivery.published_terminal(self.root, dict(job, delivery_uid=uid)):
+                jobs.append(dict(self.job, delivery_uid=uid, expected_delivery='measurements'))
+                atomic(registry, jobs)
+            return uid
 
 
 def stamp_started(jobs_file):
@@ -3469,7 +3595,7 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
         if rdir.is_dir():
             for rp in rdir.glob('*.json'):
                 rec = load(rp, None)
-                if isinstance(rec, dict):
+                if isinstance(rec, dict) and deliverable(rec, rdir):
                     _record_receipt_identity(rec)
         hist_path = root / '.lemvo-jobs-history.jsonl'
         if hist_path.is_file():
@@ -3479,7 +3605,7 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                     if not line:
                         continue
                     item = json.loads(line)
-                    if isinstance(item, dict):
+                    if isinstance(item, dict) and deliverable(item, rdir):
                         _record_receipt_identity(item)
             except (OSError, ValueError):
                 pass
@@ -3539,7 +3665,7 @@ def sync_runtime_event_jobs(jobs_file, receipts_dir=None):
                     owners = retry_owners(cur, root)
                 reuse = owners.get(slot)
                 if (reuse and (str(pid_i), pstart_s) != reuse[0]
-                        and classify(candidate, owners=owners)['status'] == 'superseded'):
+                        and classify(candidate, owners=owners, root=root)['status'] == 'superseded'):
                     continue
             cur.append(candidate)
             changed = True
@@ -3582,7 +3708,7 @@ def returned_jobs(plan, root):
             continue
         entry = _lc.apply_runtime_job_fields({}, j, 'runtime-events-sync')
         if binding(entry) in removed:
-            row = classify(entry)
+            row = classify(entry, root=root)
             if row.get('status') == 'succeeded':
                 rows.append(row)
     return [k for k in terminal_keys(rows, Path(root)/'.lemvo-receipts') if k]
@@ -3608,6 +3734,8 @@ def coalesce_reason(directory, rows, now, snapshot=None):
         snapshot = [load(p) for p in directory.glob('*.json')]
     cohorts = {}
     for rec in snapshot:
+        if isinstance(rec, dict) and not deliverable(rec, directory):
+            continue
         if isinstance(rec, dict) and isinstance(rec.get('delivery_batch_id'), str) and rec.get('trigger') == 'job-terminal':
             cohorts.setdefault(rec['delivery_batch_id'], []).append(rec)
         if isinstance(rec, dict) and not rec.get('consumed', True):
@@ -3618,7 +3746,7 @@ def coalesce_reason(directory, rows, now, snapshot=None):
         return None
     idle = _ev.obj(load(directory.parent/'.lemvo-idle-state.json'))
     removed = idle.get('removed_while_waiting') if idle.get('armed') is True else []
-    live = [r for r in rows if r.get('status') in ('running', 'exit_pending')]
+    live = [r for r in rows if r.get('status') in ('running', 'exit_pending', 'pending_commit')]
     cap = _delay_seconds('LEMVO_BATCH_MAX_SEC', 7200.)
     gap = _delay_seconds('LEMVO_BATCH_JOIN_SEC', 90.)
     reasons = set()
@@ -3673,7 +3801,7 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
         jobs = []
     root = p.resolve().parent
     owners = retry_owners(jobs, root)
-    rows = [classify(j, owners=owners) for j in jobs]
+    rows = [classify(j, owners=owners, root=root) for j in jobs]
     now_ts = time.time()
     hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
     raw_hist = load(hist_path, {})
@@ -3699,8 +3827,10 @@ def reconcile(jobs_file, states_file, receipts, stamp_started_flag=False):
     atomic(states_file, public_rows)
     publish_milestones(jobs, rows, receipts, root)
     publish_telemetry_advisories(jobs, public_rows, receipts, root)
-    active = [r['name'] or '?' for r in public_rows
-              if r['status'] in ('running', 'exit_pending') or r.get('producer_alive')]
+    active = [r.get('name') or '?' for r in public_rows
+              if r['status'] in ('running', 'exit_pending', 'pending_commit') or r.get('producer_alive')]
+    if not active and _delivery.awaiting_delivery(root):
+        active.append('pending_commit')
     snapshot = []
     queued = pending(receipts, merge_legacy=True, snapshot=snapshot)
     if queued and not any(r.get('status') in ('timed_out', 'ended', 'failed', 'stale', 'unknown') for r in public_rows):
@@ -3727,7 +3857,7 @@ def reconcile_non_terminal_job_list(jobs, states_file, receipts, root=None, writ
         return 0
     root_p = Path(root).resolve() if root is not None else Path(states_file).resolve().parent
     owners = retry_owners(jobs, root_p)
-    rows = [classify(j, owners=owners) for j in jobs]
+    rows = [classify(j, owners=owners, root=root_p) for j in jobs]
     now_ts = time.time()
     hist_path = Path(receipts).parent / '.lemvo-jobs-progress-history.json'
     raw_hist = load(hist_path, {})

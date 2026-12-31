@@ -1,3 +1,16 @@
+# 4.1.15 - 2026-12-31
+
+- Ask the Supervisor which research decision matters most and what result would change it. Keep the main researcher free to test an alternative.
+- In an existing research review, derive small comparison tables from declared outputs and pass the same verified observations through the Supervisor mailbox. Stale evidence drops out without discarding the advice.
+- Keep recent effort, reported coverage and comparable source identities distinct. Weigh another analysis against directly testing an alternative or a simple competing policy.
+- Distinguish reserved reviews, actual calls, cached opinions, deduplication and skipped work in telemetry.
+
+## Included from 4.1.14
+
+- Carry forward verified execution context and distinguish an authorization wait from missing measurements on each job attempt.
+- Publish verified batches once through the existing owner. Preserve the original approval boundary and keep candidate output out of scientific summaries.
+- Add an opt-in paired evaluation handoff for trusted backends. Release the producer before CPU statistics, validate shard coverage and recover publication or delivery without rerunning the job.
+
 # 4.1.13 - 2026-12-30
 
 - Recheck producer identities before accepting a proposed stop. Preserve a pending Supervisor review across job reconciliation and settlement recovery.

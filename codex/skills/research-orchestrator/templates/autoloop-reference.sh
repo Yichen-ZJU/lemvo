@@ -351,6 +351,22 @@ for f in STOP HOLD CAMPAIGN-DONE BLOCKED-USER; do
 done
 
 # ── 0b) 预检（ZCode 联调缺陷 BUG-5/6：config 兼容与 git 身份——失败要响，不静默）──
+CLAUDE_PERMS=()
+if [ "$ENGINE" = claude ]; then
+  if [ "${CLAUDE_SKIP_PERMS:-0}" = 1 ]; then
+    CLAUDE_PERMS=(--dangerously-skip-permissions)
+  elif [ -n "${CLAUDE_PERMS_EXTRA:-}" ]; then
+    # Quote multiword rules, e.g. --allowedTools 'Bash(python3 train.py:*)'.
+    # Every argument (even an empty one) ends in NUL. The final read at EOF
+    # gets an unterminated success marker only if the parser exited cleanly.
+    while IFS= read -r -d '' arg; do
+      CLAUDE_PERMS+=("$arg")
+    done < <(python3 "$RUNTIME_SUPPORT" claude-argv && printf ok)
+    if [ "${arg:-}" != ok ]; then
+      emit_reason "CONFIG_INVALID"; exit 64
+    fi
+  fi
+fi
 if [ "$ENGINE" = "codex" ]; then
   CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
   if [ -f "$CODEX_CFG" ]; then
@@ -627,12 +643,14 @@ run_engine() {
     event_settings+=(--disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}')
   fi
   if [ "$ENGINE" = "claude" ]; then
+    local -a claude_args=(${event_settings[@]+"${event_settings[@]}"} -p "$(cat "$MSG_SOURCE")")
     if [ "$SESSION_ACTION" = resume ] && [ -s "$SID_FILE" ]; then
       SID="$(cat "$SID_FILE")"
-      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 "$CLAUDE_BIN" "${event_settings[@]}" -p "$(cat "$MSG_SOURCE")" --resume "$SID" --output-format stream-json --verbose --include-partial-messages $CLAUDE_PERMS > "$TD/engine-stdout.jsonl" 2> "$TD/engine-stderr.log" &
-    else
-      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 "$CLAUDE_BIN" "${event_settings[@]}" -p "$(cat "$MSG_SOURCE")" --output-format stream-json --verbose --include-partial-messages $CLAUDE_PERMS > "$TD/engine-stdout.jsonl" 2> "$TD/engine-stderr.log" &
+      claude_args+=(--resume "$SID")
     fi
+    CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 "$CLAUDE_BIN" "${claude_args[@]}" \
+      --output-format stream-json --verbose --include-partial-messages ${CLAUDE_PERMS[@]+"${CLAUDE_PERMS[@]}"} \
+      > "$TD/engine-stdout.jsonl" 2> "$TD/engine-stderr.log" &
   else
     if [ "$SESSION_ACTION" = resume ] && [ -s "$SID_FILE" ]; then
       SID="$(cat "$SID_FILE")"
@@ -676,8 +694,6 @@ run_engine() {
   fi
   rm -f .autoloop-engine.pid
 }
-CLAUDE_PERMS="${CLAUDE_PERMS_EXTRA:-}"   # 窄白名单入口（如 --allowedTools ...）；不受信任目录下项目 settings 会被忽略，CLI 级白名单不受影响
-[ "${CLAUDE_SKIP_PERMS:-0}" = "1" ] && CLAUDE_PERMS="--dangerously-skip-permissions"
 CODEX_SANDBOX="${CODEX_SANDBOX:-workspace-write}"   # BUG-2：0.16x exec 默认只读+需审批；显式给可写工作区（campaign 目录=cwd）；不要用 danger-full-access 做全局默认
 run_engine
 

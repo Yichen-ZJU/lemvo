@@ -307,6 +307,16 @@ case "$CMD" in
 esac
 
 # ── C4：作业终态判定（六态；形状错=CORRUPT；result JSON 严格判定）──
+drain_deliveries() {
+  [ -d .lemvo-delivery ] || return 0
+  local item
+  for item in .lemvo-delivery/*.pending; do
+    [ -f "$item" ] || continue
+    turn_inflight && return 0
+    python3 -I -B "$HERE/job-delivery.py" drain || log "Delivery deferred"
+    break
+  done
+}
 jobs_reconcile_once() {  # EVENTS: unconsumed branch terminal, even with live siblings.
   python3 "$JOB_EVENTS" reconcile --stamp-started "$JOBS" .lemvo-jobstates.json "$RECEIPTS"
 }
@@ -702,6 +712,7 @@ if [ "$CMD" = "advance" ]; then
   # 附带P2：指导先入队，再对账——活作业时消息不丢、返回等待
   if [ -n "$MSG" ] && [ -f "$MSG" ]; then enqueue_steer "$MSG" "adv" >/dev/null; MSG=""; fi
   recover_turns || { set_status "WAITING_JOB|recovery-pending"; exit 0; }
+  drain_deliveries
   reconcile_gate || { set_status "WAITING_JOB|advance-reconcile"; exit 0; }
   if turn_inflight; then
     set_status "WAITING_JOB|engine-inflight-advance"
@@ -872,6 +883,7 @@ while :; do
   fi
 
   # C5：每轮先对账（活作业与未消费回执优先，不先调模型）
+  drain_deliveries
   if [ -f .lemvo-wait.json ] && [ -s .lemvo-idle-state.json ] && [ "$(<"$MODE_F")" = unattended ]; then
     ST=$(python3 "$RUNTIME_IDLE" reconcile-wait) || { set_status "BLOCKED|wait-state-error"; exit 4; }
   else

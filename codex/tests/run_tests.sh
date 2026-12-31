@@ -29,6 +29,10 @@ TESTS=(
   tests/v40_candidate_first_test.py
   tests/v40_evolution_test.py
   tests/supervisor_research_test.py
+  tests/supervisor_telemetry_test.py
+  tests/shared_measurements_test.py
+  tests/research_material_test.py
+  tests/research_investment_test.py
   tests/async_patrol_test.py
   tests/design_observer_test.py
   tests/lens_local_challenge_test.py
@@ -37,6 +41,15 @@ TESTS=(
   tests/lens_focus419_test.py
   tests/supervisor_global419_test.py
   tests/supervisor_delivery_test.py
+  tests/claude_argv_test.py
+  tests/job_accounting_test.py
+  tests/job_delivery_test.py
+  tests/batch_delivery_test.py
+  tests/batch_adapter_test.py
+  tests/batch_events_test.py
+  tests/batch_projection_test.py
+  tests/batch_sources_test.py
+  tests/wait_review_detail_test.py
   tests/lens_supervisor_test.py
   tests/batch_outcomes_test.py
   tests/observer_scope_test.py

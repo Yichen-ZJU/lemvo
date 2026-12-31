@@ -149,14 +149,17 @@ class Runtime:
         return out
 
     def event(self, job):
-        if 'expected_children' in job:
-            je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
-            _, row = self._observed_row(je, job)
-            if row['status'] in ('running', 'exit_pending'):
-                return None
+        raw = self._raw_event(job) if 'delivery_uid' not in job else None
+        if raw is None and 'delivery_uid' not in job and 'expected_children' not in job:
+            return None
+        je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
+        entry, row = self._observed_row(je, job)
+        if row['status'] in ('running', 'exit_pending', 'pending_commit'):
+            return None
+        if 'delivery_uid' in entry or 'expected_children' in entry:
             return dict(job_id=job['job_id'], state={'succeeded':'completed', 'failed':'failed'}.get(
                 row['status'], 'producer_exited'), batch=(row.get('result') or {}).get('batch'))
-        return self._raw_event(job)
+        return raw
 
     def _raw_event(self, job):
         failed = [p for p in job.get("failed_files", [])
@@ -417,13 +420,13 @@ class Runtime:
                     and str(job.get('start')) == str(j.get('pid_start'))):
                 entry.update({k: j[k] for k in ('run_id', 'attempt_id', 'project_uid', 'attempt_uid', 'run_uid',
                                                'arm_id', 'requested_config', 'delivery_batch_id',
-                                               'delivery_batch_size', 'expected_children') if j.get(k) is not None})
+                                               'delivery_batch_size', 'expected_children', 'delivery_uid') if j.get(k) is not None})
                 break
-        return entry, je.classify(entry, owners=je.retry_owners(registry, self.root))
+        return entry, je.classify(entry, owners=je.retry_owners(registry, self.root), root=self.root)
 
     def _wait_event(self, job):
         """Map a raw signal to the same durable publication used by both owners."""
-        raw = self._raw_event(job)
+        raw = {'job_id': job['job_id']} if 'delivery_uid' in job else self._raw_event(job)
         if raw is None:
             return None
         je = _lc.load_sibling(__file__, 'job-events.py', _EVENT_HELPERS)
@@ -437,6 +440,9 @@ class Runtime:
         path, rec = pair
         state = ('completed' if rec['status'] == 'succeeded' else
                  'failed' if rec['status'] == 'failed' and je.confirmable(rec) else 'producer_exited')
+        if 'delivery_uid' in rec:
+            raw = dict({k: rec[k] for k in ('delivery_uid', 'batch_uid', 'delivery_error') if k in rec},
+                       job_id=job['job_id'])
         raw.update(state=state, event_key=rec['event_key'], receipt_file=path.name,
                    consumed=bool(rec.get('consumed')))
         batch = je._ev.obj(rec.get('result')).get('batch')
@@ -573,7 +579,8 @@ class Runtime:
 
     def register(self, pid, start=None, job_id=None, done=None, failed=None,
                  task_ids=None, done_format='auto', run_uid=None, attempt_uid=None,
-                 arm_id=None, project_uid=None, batch_id=None, batch_size=None, result_file=None, children=None):
+                 arm_id=None, project_uid=None, batch_id=None, batch_size=None, result_file=None, children=None,
+                 stage=None, expected_delivery=None):
         now = self.identity(pid)
         if not now or now['state'] in ('Z', 'X') or now['uid'] != os.getuid():
             raise ValueError('A live producer owned by the current user is required')
@@ -598,6 +605,19 @@ class Runtime:
                    pid=int(pid), start=now['start'], done_files=paths(done),
                    failed_files=paths(failed), task_ids=task_ids or [], done_format=done_format,
                    registered_at=time.time())
+        if expected_delivery is not None:
+            if expected_delivery not in ('process', 'artifacts', 'measurements'):
+                raise ValueError('Unknown expected delivery')
+            job['expected_delivery'] = expected_delivery
+        if stage is not None and not re.fullmatch(r'[\w.-]{1,48}', stage):
+            raise ValueError('Use a short stage name')
+        try:
+            delivery = _lc.load_sibling(__file__, 'job-delivery.py', _EVENT_HELPERS)
+            context = delivery.producer_context(self.proc_root, now, stage, self.identity)
+            if context:
+                job['producer_context'] = context
+        except (ImportError, OSError, ValueError, TypeError, KeyError):
+            pass  # An older hook bundle or restricted /proc cannot provide this hint.
         if batch_id or batch_size is not None:
             if not batch_id or not batch_id.strip() or not job_id or not str(batch_size).isdigit() or int(batch_size) < 1:
                 raise ValueError('Batch registration requires a batch ID, size and distinct job ID')
@@ -615,7 +635,9 @@ class Runtime:
                 raise ValueError('job_id already belongs to a different producer; use a new id')
             if old and old.get('registered_at'):
                 job['registered_at'] = old['registered_at']
-            for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file', 'expected_children'):
+            if old and old.get('producer_context'):
+                job['producer_context'] = old['producer_context']
+            for key in ('delivery_batch_id', 'delivery_batch_size', 'result_file', 'expected_children', 'expected_delivery'):
                 if old and old.get(key) is not None:
                     if key in job and old[key] != job[key]:
                         raise ValueError('Conflicting ' + key + ' for a registered producer')
@@ -634,8 +656,12 @@ class Runtime:
                              and job['job_id'] in (j.get('job_id'), j.get('run_id'))
                              and str(j.get('pid')) == str(pid)
                              and str(j.get('pid_start') or j.get('start')) == str(job['start']))
-            for key in _lc.JOB_BINDING_KEYS:
+            for key in _lc.JOB_BINDING_KEYS + ('delivery_uid',):
                 prior = next((j[key] for j in bound if j.get(key)), None)
+                if key == 'delivery_uid':
+                    if prior:
+                        job[key] = prior
+                    continue
                 value = supplied[key] or (os.environ.get('LEMVO_' + key.upper()) if scoped else None)
                 if prior and supplied[key] and str(prior) != str(supplied[key]):
                     raise ValueError('Cannot rebind ' + key + ' for the same producer')
@@ -695,6 +721,9 @@ class Runtime:
             key = event['event_key']
             out = {k: rec.get(k) for k in ('job_id', 'event_key', 'status', 'metrics',
                                            'result_file', 'done_file', 'consumed')}
+            if 'delivery_uid' in rec:
+                out = {k: rec[k] for k in ('job_id', 'event_key', 'status', 'delivery_uid', 'batch_uid',
+                                           'delivery_error', 'consumed') if k in rec}
             if event.get('batch'):
                 out['batch'] = event['batch']
             # A confirmed failure is an execution fact too. Stage that exact version
@@ -850,6 +879,9 @@ def main():
     parser.add_argument('--batch-size', default=os.environ.get('LEMVO_BATCH_SIZE'),
                         help='Number of distinct job IDs in this wave, including sequential arms')
     parser.add_argument('--result-file', help='Measured result JSON separate from the completion marker')
+    parser.add_argument('--stage', help='Optional short producer stage for the execution handoff')
+    parser.add_argument('--expected-delivery', choices=('process', 'artifacts', 'measurements'),
+                        help='Optional accounting hint only. Does not run any follow-up command.')
     parser.add_argument('--children', help='Snapshot a JSON array of expected children for one wrapper. '
                         'Each entry: run_id, done_file, optional failed_file and attempt_id. '
                         'Use fresh per-attempt JSON markers with matching IDs and status or rc.')
@@ -867,7 +899,8 @@ def main():
                 output = runtime.register(args.pid, args.start, args.job_id[0] if args.job_id else None,
                                           args.done, args.failed, args.task_id, args.done_format,
                                           args.run_uid, args.attempt_uid, args.arm_id, args.project_uid,
-                                          args.batch_id, args.batch_size, args.result_file, args.children)
+                                          args.batch_id, args.batch_size, args.result_file, args.children,
+                                          args.stage, args.expected_delivery)
                 if runtime.managed_turn():
                     if not runtime.controller_bindings([output]):
                         raise ValueError('Producer registered locally but missing from .lemvo-jobs.json; '

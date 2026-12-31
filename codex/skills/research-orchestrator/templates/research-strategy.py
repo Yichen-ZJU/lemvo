@@ -25,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import uuid
@@ -34,8 +35,9 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as _lc
 _ev = _lc.load_sibling(__file__, 'research-evidence.py')
+_delivery = _lc.load_sibling(__file__, 'job-delivery.py')
 
-VERSION = '4.1.13'
+VERSION = '4.1.15'
 STRATEGY_VERSION_INT = 4
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 1
 STRATEGY_STATE = '.lemvo-strategy-state.json'
@@ -1023,11 +1025,18 @@ def _apply_retractions(rows, corrections):
     return rows
 
 
+def _ledger_source(row):
+    # A dispatch in the legacy ledger may finish in an immutable batch. Keep
+    # the real path for citations, but treat them as one source for matching.
+    src = row.get('_source', '')
+    return 'experiments.jsonl' if str(src).startswith('logs/batches/') else src
+
+
 def _collapse_mirrors(rows):
     """Collapse explicit mirrors only, preserving divergent measurements."""
     jsonl = {}
     for r in rows:
-        if r.get('_source') == 'experiments.jsonl':
+        if _ledger_source(r) == 'experiments.jsonl':
             for alias in _aliases(r):
                 jsonl.setdefault(alias, []).append(r)
     final = []
@@ -1058,7 +1067,7 @@ def _consolidate_records(records):
             corrections.append(rec)
             continue
         aliases = _aliases(rec)
-        src = rec.get('_source', '')
+        src = _ledger_source(rec)
         if _is_lifecycle_pending(rec):
             for alias in aliases:
                 pending.setdefault((src, alias), []).append(len(out))
@@ -1285,6 +1294,9 @@ def _safe_read_small_json_inside(root, rel_or_abs, max_bytes=65536):
         if not cand.is_absolute():
             cand = root_res / cand
         cand_res = cand.resolve()
+        if (root_res / '.lemvo-delivery' in cand_res.parents or
+                root_res / 'logs/batches' in cand_res.parents):
+            return None
         # Python 3.6 compatible containment check (no Path.is_relative_to)
         cand_str = os.path.normcase(str(cand_res))
         root_str = os.path.normcase(str(root_res))
@@ -1294,7 +1306,7 @@ def _safe_read_small_json_inside(root, rel_or_abs, max_bytes=65536):
         if not cand_res.is_file() or st.st_size > max_bytes:
             return None
         obj = json.loads(cand_res.read_text(encoding='utf-8', errors='replace'))
-        return obj if isinstance(obj, dict) else None
+        return obj if isinstance(obj, dict) and legacy_observation(obj) else None
     except (OSError, ValueError, UnicodeError):
         return None
 
@@ -1320,6 +1332,100 @@ def load_job_history(root=Path('.')):
             obj.pop('_source', None)
             ordered.append(obj)
     return ordered
+
+
+def _artifact_delivery(root, job):
+    """Check existence only. Unclear paths and inaccessible files are unknown."""
+    paths = job.get('result_files') or []
+    if not isinstance(paths, list):
+        return None
+    if job.get('result_file'):
+        paths = paths + [job['result_file']]
+    if not paths:
+        return None
+    try:
+        root = root.resolve(strict=True)
+        for value in paths:
+            if not isinstance(value, str) or not value.strip():
+                return None
+            path = root / value
+            relative = path.relative_to(root)
+            if '..' in relative.parts or not relative.parts:
+                return None
+            current = root
+            for part in relative.parts:
+                current = current / part
+                info = current.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                    return None  # Includes Windows reparse points.
+            if not stat.S_ISREG(info.st_mode):
+                return None
+    except FileNotFoundError:
+        return False
+    except (ValueError, RuntimeError, OSError):
+        return None
+    return True
+
+
+def _job_accounting(root, jobs, records, measured):
+    """Reconcile successful attempts, never job and experiment cardinalities.
+
+    Only explicit delivery requirements can establish a gap. A legacy row
+    without its producer's attempt ID can neither clear nor condemn a retry.
+    """
+    by_key = {}
+    keys = ('attempt_uid', 'run_uid', 'run_id', 'job_id')
+    for i, job in enumerate(jobs):
+        for key in keys:
+            if job.get(key):
+                by_key.setdefault((key, str(job[key])), set()).add(i)
+    linked, uncertain = set(), set()
+    if by_key:
+        for rec in records:
+            ref = {k: str(_ev.field(rec, k) or '') for k in keys + ('project_uid', 'arm_id', 'attempt_id')}
+            candidates = set()
+            for key in keys:
+                candidates.update(by_key.get((key, ref[key]), ()))
+            if not any(ref[k] for k in keys):
+                for key in ('run_id', 'job_id'):
+                    candidates.update(by_key.get((key, _exp_identifier(rec)), ()))
+            candidates = {i for i in candidates if not any(
+                v and jobs[i].get(k) and v != str(jobs[i][k]) for k, v in ref.items())}
+            if len(candidates) != 1:
+                uncertain.update(candidates)
+                continue
+            i = next(iter(candidates))
+            job = jobs[i]
+            producer = next((k for k in ('attempt_uid', 'attempt_id', 'run_uid') if job.get(k)), None)
+            if (producer and not ref[producer]) or _is_retracted(rec) or _ev.invalid(rec):
+                uncertain.add(i)
+            elif id(rec) in measured:
+                linked.add(i)
+
+    missing, unknown = [], []
+    for i, job in enumerate(jobs):
+        expected = job.get('expected_delivery')
+        if expected == 'process':
+            continue
+        if expected == 'artifacts':
+            delivered = _artifact_delivery(root, job)
+        elif i in linked:
+            continue
+        elif expected == 'measurements' and i not in uncertain and any(job.get(k) for k in keys):
+            delivered = False
+        else:
+            delivered = None
+        if delivered is not True:
+            uid = next((job[k] for k in keys if job.get(k)), job.get('name'))
+            (missing if delivered is False else unknown).append(str(uid)[:96])
+    return {
+        'job_history_runs': len(jobs),
+        'unlogged_job_runs': len(missing) + len(unknown),  # Compatibility counter, not an instruction.
+        'missing_job_runs': len(missing),
+        'unconfirmed_job_runs': len(unknown),
+        'missing_job_ids': missing[-5:],
+        'unconfirmed_job_ids': unknown[-5:],
+    }
 
 
 def _job_to_telemetry_record(root, job):
@@ -1360,17 +1466,31 @@ def _job_to_telemetry_record(root, job):
     }
 
 
+def committed_observations(root):
+    """Use only the verified bytes. Never reopen a manifest path for parsing."""
+    if not (Path(root) / 'logs/batches').is_dir():
+        return []
+    return _delivery.committed_rows(root)
+
+
+def legacy_observation(row):
+    """Old batch_uid fields are allowed. A managed delivery requires verified bytes."""
+    return 'delivery_uid' not in row and not _delivery.candidate_only(row)
+
+
 def load_experiments(root=Path('.')):
     root = Path(root)
     records = []
     seen_paths = set()
+    base = root.resolve()
 
     def _add_jsonl(p, label):
-        rp = str(p.resolve()) if p.exists() else str(p)
-        if rp in seen_paths:
+        rp = p.resolve() if p.exists() else p
+        if (str(rp) in seen_paths or base / '.lemvo-delivery' in rp.parents
+                or base / 'logs/batches' in rp.parents):
             return
-        seen_paths.add(rp)
-        records.extend(_parse_jsonl_records(p, label))
+        seen_paths.add(str(rp))
+        records.extend(r for r in _parse_jsonl_records(p, label) if legacy_observation(r))
 
     def _add_tsv(p, label):
         rp = str(p.resolve()) if p.exists() else str(p)
@@ -1380,6 +1500,7 @@ def load_experiments(root=Path('.')):
         records.extend(_parse_tsv_records(p, label))
 
     _add_jsonl(root / EXPERIMENTS_LOG, 'experiments.jsonl')
+    records.extend(committed_observations(root))
     _add_tsv(root / RESULTS_TSV, 'results.tsv')
 
     for p in sorted(root.glob('runs/*/logs/experiments.jsonl')):
@@ -2555,6 +2676,8 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                     continue
                 fp = Path(dirpath) / fn
                 try:
+                    if fp.is_symlink():
+                        continue
                     st = fp.stat()
                     if st.st_size < 2 or st.st_size > 16777216:
                         continue
@@ -2562,7 +2685,7 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
                     obj = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
                 except (OSError, ValueError, UnicodeError):
                     continue
-                if not isinstance(obj, dict):
+                if not isinstance(obj, dict) or not legacy_observation(obj):
                     continue
                 f_status = str(obj.get('status') or '').strip().lower()
                 if (
@@ -2648,7 +2771,7 @@ def audit_workspace_execution(root, logged_keys, now_ts=None, logged_entries=Non
             'kind': 'cpu_analysis',
             'remaining_gpu_cost': '0',
             'targets': unharvested[:6],
-            'description': 'Harvest already-finished evaluation JSON(s) on disk into logs/experiments.jsonl before allocating new GPU spend.',
+            'description': 'Check unrecorded local evaluations before allocating new GPU spend. Never recopy a managed batch.',
         })
     if unvalidated_scripts and has_long_active_job:
         executable_options.append({
@@ -4646,6 +4769,7 @@ def analyze(root=Path('.')):
         state = {}
     taxonomies = load_failure_taxonomies(root)
     job_history = load_job_history(root)
+    measured_rows = set()
     charter_inv = _charter_model_inventory(root)
 
     ledger_doc = load_hypothesis_ledger(root)
@@ -4886,6 +5010,8 @@ def analyze(root=Path('.')):
         split = str(rec.get('split') or res_dict.get('split') or 'default')
 
         metric, metric_name, collected_endpoints = _extract_observations(rec, declared_metrics=declared_metrics)
+        if job_history and metric is not None and (completed or (eng_smoke and is_completed(rec))):
+            measured_rows.add(id(rec))
         if metric is None and not diag_smoke and not retracted:
             note = _ev.unassigned_values(rec)
             if note:
@@ -5618,28 +5744,12 @@ def analyze(root=Path('.')):
         and thr > 0
         and streak_since_last_review >= thr
     )
-    job_history_runs = len(job_history)
-    unmatched_jobs = [
-        j for j in job_history
-        if not any(str(j.get(k) or '').strip().lower() in logged_job_keys
-                   for k in (('attempt_uid',) if j.get('attempt_uid') else
-                             ('run_uid',) if j.get('run_uid') else ('run_id', 'job_id', 'name')))
-    ]
-    if completed_experiments == 0:
-        unlogged_job_runs = job_history_runs
-    elif job_history_runs > completed_experiments:
-        unlogged_job_runs = min(len(unmatched_jobs), job_history_runs - completed_experiments)
-    else:
-        unlogged_job_runs = 0
-
-    telemetry_source = 'experiments'
-    backfill_jobs = []
-    if completed_experiments == 0 and job_history_runs > 0:
-        telemetry_source = 'job_history'
-        backfill_jobs = list(job_history)
-    elif completed_experiments > 0 and unlogged_job_runs >= 3 and job_history_runs >= completed_experiments * 2:
-        telemetry_source = 'experiments+job_history'
-        backfill_jobs = list(unmatched_jobs[-unlogged_job_runs:])
+    accounting = _job_accounting(root, job_history, records, measured_rows)
+    # Preserve the historical scale audit only for projects with no ledger.
+    # Never interleave execution telemetry with recorded observations, including
+    # pending or withdrawn rows, or infer a measurement from a declared file.
+    backfill_jobs = [j for j in job_history if not j.get('expected_delivery')] if not records else []
+    telemetry_source = 'job_history' if backfill_jobs else 'experiments'
 
     if backfill_jobs:
         for job in backfill_jobs:
@@ -6023,8 +6133,7 @@ def analyze(root=Path('.')):
         'sandbox_graduation_armed': sandbox_graduation_armed,
         'effective_toy_streak': effective_toy_streak,
         'recent_fidelity_window': recent_fidelity_window[-8:],
-        'job_history_runs': job_history_runs,
-        'unlogged_job_runs': unlogged_job_runs,
+        **accounting,
         'telemetry_source': telemetry_source,
         'distinct_metric_scopes_count': len(metric_scopes_seen),
         'consecutive_diagnostic_runs': consecutive_diagnostic_runs,
@@ -6171,14 +6280,6 @@ def render_ledger_text(snapshot, max_lines=32):
                 g['prediction_id'], g['status'], g['logical_attempts'], g.get('effective_budget', 4), g.get('diagnostic_attempts', 0), sig_txt
             ))
     fid = snapshot.get('fidelity_counts') or {}
-    unlogged_jobs = int(snapshot.get('unlogged_job_runs') or 0)
-    if unlogged_jobs >= 3 or (snapshot.get('completed_experiments', 0) == 0 and int(snapshot.get('job_history_runs') or 0) > 0):
-        lines.append('- UNLOGGED JOB TELEMETRY WARNING: unlogged_jobs=%d total_succeeded_jobs=%d formal_completed=%d (telemetry_source=%s; log completed runs to logs/experiments.jsonl)' % (
-            unlogged_jobs,
-            int(snapshot.get('job_history_runs') or 0),
-            int(snapshot.get('completed_experiments') or 0),
-            snapshot.get('telemetry_source', 'experiments'),
-        ))
     if fid.get('toy_or_micro', 0) > 0 or snapshot.get('sandbox_retention_detected'):
         recent_toy = ', '.join((snapshot.get('toy_reasons_recent') or [])[-3:])
         recent_note = (' | recent=' + recent_toy) if recent_toy else ''

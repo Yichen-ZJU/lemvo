@@ -117,7 +117,7 @@ def job_summary(runs, limit):
             paths += je._collect_paths(job, 'failed_files', je.FAILED_KEYS)
             for name in paths:
                 local(name)
-            row = je.classify(job)
+            row = je.classify(job, root=Path.cwd())
         except (OSError, ValueError, TypeError, RuntimeError):
             summaries.append(dict(pick(job, 'name run_id job_id'), status='unresolved'))
             continue
@@ -435,6 +435,9 @@ def source_table(name):
     if not isinstance(name, str) or not name.lower().endswith('.json'):
         return None
     path = local(name)
+    parents = path.relative_to(Path.cwd()).parents
+    if Path('.lemvo-delivery') in parents or Path('logs/batches') in parents:
+        return None
     if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
         return None
     with path.open('rb') as fp:
@@ -442,7 +445,7 @@ def source_table(name):
     if len(raw) > 4 * 1024 * 1024:
         return None
     obj = json.loads(raw.decode('utf-8-sig'))
-    if not isinstance(obj, dict) or ev.invalid(obj) or ev.pending(obj):
+    if not isinstance(obj, dict) or not strategy.legacy_observation(obj) or ev.invalid(obj) or ev.pending(obj):
         return None
     rows = []
     def visit(part, loc):
@@ -648,6 +651,16 @@ def paired_stats(cand_file, base_file, score_key=None, id_key=None, n_boot=2000,
     """Deterministic 1-to-1 paired sample-level comparison (McNemar + bootstrap CI, zero LLM)."""
     cand_rows = _load_sample_records(cand_file)
     base_rows = _load_sample_records(base_file)
+    return _paired_rows(cand_rows, base_rows, score_key, id_key, n_boot, seed,
+                        pred_key, gt_key, dedupe_identical, cand_id_key, base_id_key,
+                        allow_positional, cand_file, base_file)
+
+
+def _paired_rows(cand_rows, base_rows, score_key, id_key, n_boot=2000, seed=0,
+                 pred_key=None, gt_key=None, dedupe_identical=False,
+                 cand_id_key=None, base_id_key=None, allow_positional=False,
+                 cand_file=None, base_file=None):
+    """Share the same estimator with an owner holding verified in-memory shards."""
     if not cand_rows or not base_rows:
         return {'issue': 'empty_records', 'n_cand': len(cand_rows), 'n_base': len(base_rows)}
 

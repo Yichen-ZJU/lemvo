@@ -173,7 +173,10 @@ def install_runtime(root, engine, templates, disabled=False, enable=False):
         # unrelated cwd and no template directory on PYTHONPATH.
         files = {source.name: payload}
         if b'import lemvo_common' in payload:
-            for name in ('lemvo_common.py', 'job-events.py', 'research-evidence.py'):
+            dependencies = ['lemvo_common.py', 'job-events.py', 'research-evidence.py']
+            if b'job-delivery.py' in payload:
+                dependencies.append('job-delivery.py')
+            for name in dependencies:
                 dep = templates / name
                 if not dep.is_file():
                     return finish('helper_missing', name + ' unavailable; settings were not changed.')

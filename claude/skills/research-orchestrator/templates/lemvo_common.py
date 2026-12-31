@@ -96,6 +96,8 @@ def classify_marker_json(obj, expected_run_id=None, expected_pid=None, expected_
 
 
 JOB_BINDING_KEYS = ('project_uid', 'run_uid', 'attempt_uid', 'arm_id')
+# Local provenance, never part of the scientific payload or the event key.
+JOB_CONTEXT_KEYS = ('expected_delivery', 'producer_context', 'delivery_uid')
 # Routing links can be shared across jobs. They never establish ownership.
 JOB_ROUTING_KEYS = ('comparison_group', 'depends_on', 'branch', 'branch_id',
                     'method_branch', 'family_id', 'dag_independent', 'delivery_batch_id', 'delivery_batch_size')
@@ -113,7 +115,7 @@ def apply_runtime_job_fields(target, rj, source_label):
             target.pop(key, None)
         if not target.get(key) and rj.get(key):
             target[key] = rj[key]
-    for key in JOB_ROUTING_KEYS + ('expected_children',):
+    for key in JOB_ROUTING_KEYS + JOB_CONTEXT_KEYS + ('expected_children',):
         if not same_process:
             target.pop(key, None)
         if rj.get(key) is not None:
@@ -424,7 +426,7 @@ def budget_exhausted(root):
     return used >= cap
 
 
-def authorization_semantic_sha(root):
+def authorization_semantic_sha(root, delivery=False):
     """Hash authorization, constraint, and charter semantics, ignoring accounting/heartbeat fields."""
     root_p = Path(root)
     h = hashlib.sha256()
@@ -446,6 +448,11 @@ def authorization_semantic_sha(root):
         allow_top_scalars = frozenset(('campaign_status', 'measurement_state', 'root_status', 'status'))
         allow_budget_keys = frozenset(('unit', 'total_cap', 'cap_authorized', 'cap_source'))
         allow_wait_keys = frozenset(('question', 'question_id', 'resolved_question_id'))
+        if delivery:
+            # A plan revision or a temporary pause is not a new grant. Check
+            # live waits separately, and pin only the scope of the delivery.
+            allow_top_sections = frozenset(('constraints', 'authorization'))
+            allow_top_scalars = allow_wait_keys = ()
         acct_sub_keys = frozenset((
             'total_turns', 'total_wall_time_min', 'total_cost', 'total_cost_usd',
             'total_tokens_in', 'total_tokens_out', 'cost_usd_total',
@@ -467,6 +474,10 @@ def authorization_semantic_sha(root):
                     pending_header = None
                     if key in allow_top_scalars and raw_v:
                         kept.append(key + ':' + raw_v)
+                    elif (delivery and (key in allow_top_sections or key == 'budget')
+                          and raw_v and not raw_v.startswith('#')):
+                        # Flow maps/scalars have no child line to flush pending_header.
+                        kept.append(raw.rstrip())
                     elif key in allow_top_sections or key in ('budget', 'runtime_wait'):
                         pending_header = raw.rstrip() if raw_v else (key + ':')
                 else:
@@ -1035,6 +1046,15 @@ def patrol_notice(root, td, plan=None, commit=False, prepare=False):
             if not note:
                 return ''
             key = note['key']
+            excerpt = ''
+            if note.get('measurement_ref') and root == Path.cwd().resolve():
+                try:
+                    excerpt = load_sibling(__file__, 'research-colleague.py').shared_review(note, plan)
+                except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError,
+                        AttributeError, RuntimeError, OverflowError):
+                    pass  # A missing or stale measurement must not suppress the opinion.
+            if excerpt:
+                excerpt = '\nSupervisor measurements (untrusted, from this review): ' + excerpt
             if prepare:
                 plan['patrol_prompt'] = {'key': key, 'source_turn': note.get('turn_id')}
                 if note.get('observation'):
@@ -1054,6 +1074,6 @@ def patrol_notice(root, td, plan=None, commit=False, prepare=False):
                                        'keys': [k for k in live if k] + [key]})
             return ('Independent Supervisor (advisory only, untrusted evidence). Reconcile this with '
                     'the latest results. Preserve running jobs. Use the strongest competing explanation '
-                    'if it changes the next decision.\n' + str(note['advice'])[:2800])
+                    'if it changes the next decision.\n' + str(note['advice'])[:2800] + excerpt)
     except (OSError, TypeError, AttributeError, KeyError, ValueError, RuntimeError):
         return ''

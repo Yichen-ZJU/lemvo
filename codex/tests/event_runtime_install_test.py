@@ -93,13 +93,13 @@ class EventInstall(unittest.TestCase):
                             for c in self.commands()))
 
     def test_real_hook_staged_with_its_dependencies_outside_source_tree(self):
-        for name in ('event-wait.py', 'lemvo_common.py', 'job-events.py', 'research-evidence.py'):
+        for name in ('event-wait.py', 'lemvo_common.py', 'job-events.py', 'research-evidence.py', 'job-delivery.py'):
             (self.templates / name).write_bytes((INSTALLER.parent / name).read_bytes())
         first = self.install()
         self.assertTrue(first['active'], first)
         staged = Path(first['runtime_script'])
         probe = ("import runpy,sys; ctx=runpy.run_path(sys.argv[1]); "
-                 "ctx['_lc'].load_sibling(sys.argv[1], 'job-events.py')")
+                 "ctx['_lc'].load_sibling(sys.argv[1], 'job-events.py'); ctx['_lc'].load_sibling(sys.argv[1], 'job-delivery.py')")
         subprocess.run([sys.executable, '-I', '-c', probe, str(staged)],
                        cwd=str(self.base), timeout=10, check=True)
         common = self.templates / 'lemvo_common.py'

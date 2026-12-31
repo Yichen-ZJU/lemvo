@@ -170,6 +170,8 @@ def _wait_intent(message):
 
 def terminal(job):
     """A terminal observation, NEVER a scientific-success determination."""
+    if 'delivery_uid' in job:
+        return None  # The legacy marker path cannot authenticate managed deliveries.
     marks = []
     producer_started = _lc.proc_start_epoch(job.get('start'))
     exp_run = job.get('run_id') or job.get('job_id')
@@ -266,6 +268,7 @@ class Owner:
         self.child = None
         self.cli = None
         self._active_registered_job = False
+        self._pending_commit = False
         self.partial = b''
         self.tools = {}
         self.useful = False
@@ -409,7 +412,8 @@ class Owner:
                 if not isinstance(item, dict):
                     continue
                 has_registered = True
-                for k in keys:
+                managed = 'delivery_uid' in item
+                for k in keys + (('done_file', 'failed_file', 'result_file') if managed else ()):
                     val = item.get(k)
                     if isinstance(val, str) and val.strip():
                         p = Path(val.strip())
@@ -418,7 +422,7 @@ class Owner:
                             tel_paths.add(str(rp.resolve()))
                         except OSError:
                             tel_paths.add(str(rp))
-                for lk in list_keys:
+                for lk in list_keys + (('done_files', 'failed_files', 'result_files') if managed else ()):
                     vals = item.get(lk)
                     if isinstance(vals, (list, tuple)):
                         for val in vals:
@@ -470,7 +474,7 @@ class Owner:
             out['result_file'] = nj['result_files'][0]
         return out
 
-    def pending_lemvo_receipts(self):
+    def pending_lemvo_receipts(self, events=()):
         je = self._load_job_events()
         jobs_file = self.root / '.lemvo-jobs.json'
         lemvo_raw = []
@@ -522,13 +526,19 @@ class Owner:
         if not rdir.is_dir():
             return []
         consumed_keys = set(str(k) for k in (self.state.get('consumed_receipt_keys') or []) if k)
+        terminal_files = {e.get('receipt_file') for e in events}
         out = []
         for rp in sorted(rdir.glob('*.json')):
             rec = read(rp, None)
             if not isinstance(rec, dict) or rec.get('consumed', True):
                 continue
             trig = rec.get('trigger')
-            if trig not in ('job-milestone', 'runtime-advisory'):
+            # The owner may have recovered a committed batch after both job
+            # registries rotated. Do not enqueue it again as a second event.
+            managed = trig == 'job-terminal' and 'delivery_uid' in rec
+            if (trig not in ('job-milestone', 'runtime-advisory') and not managed
+                    or rp.name in terminal_files or rp.is_symlink()
+                    or (managed and je is None) or (je and not je.deliverable(rec, rdir))):
                 continue
             ev_key = str(rec.get('event_key') or rp.name)
             if ev_key in consumed_keys:
@@ -682,7 +692,7 @@ class Owner:
                 raw_rid = str(j.get('run_id') or '').strip()
                 binding = {k: j[k] for k in ('project_uid', 'run_uid', 'attempt_uid', 'attempt_id', 'arm_id',
                                              'requested_config', 'auto_job_id') if j.get(k) is not None}
-                binding.update({k: j[k] for k in _lc.JOB_ROUTING_KEYS if j.get(k) is not None})
+                binding.update({k: j[k] for k in _lc.JOB_ROUTING_KEYS + _lc.JOB_CONTEXT_KEYS if j.get(k) is not None})
                 if raw_jid and raw_rid and raw_jid != raw_rid:
                     binding.update(source_job_id=raw_jid, run_id=raw_rid)
                 if str(x['pid']) == str(j.get('resume_pid')):
@@ -739,11 +749,14 @@ class Owner:
             for entry in entries:
                 entry.setdefault('source', 'event-wait')
             owners = je.retry_owners(entries, self.root)
-            rows = [je.classify(entry, owners=owners) for entry in entries]
+            rows = [je.classify(entry, owners=owners, root=self.root) for entry in entries]
             rdir = self.root / '.lemvo-receipts'
             versions = je.publish(rows, rdir, entries)
             self._active_registered_job = any(
-                r.get('producer_alive') or r['status'] in ('running', 'exit_pending') for r in rows)
+                r.get('producer_alive') or r['status'] in ('running', 'exit_pending', 'pending_commit') for r in rows)
+            self._pending_commit = (any(r.get('status') == 'pending_commit' for r in rows)
+                                    or je._delivery.awaiting_delivery(self.root))
+            self._active_registered_job |= self._pending_commit
             out = []
             for job, row in zip(jobs, rows):
                 pair = versions.pop(je.terminal_identity(row), None)
@@ -766,6 +779,7 @@ class Owner:
                 event = dict(job_id=job['job_id'], observation=kind, signature=key,
                              producer=dict(pid=row.get('pid'), start=row.get('pid_start')),
                              receipt_file=path.name, status=rec['status'])
+                event.update({k: rec[k] for k in ('delivery_uid', 'batch_uid', 'delivery_error') if k in rec})
                 if rec.get('supersedes_event_key'):
                     event['supersedes'] = rec['supersedes_event_key']
                 out.append(event)
@@ -844,7 +858,7 @@ class Owner:
 
         def _base_summary(rp, rec, ev_key):
             item = {k: rec.get(k) for k in (
-                'trigger', 'status', 'advisory_kind', 'name', 'run_id',
+                'trigger', 'status', 'advisory_kind', 'name', 'run_id', 'delivery_uid', 'batch_uid', 'delivery_error',
                 'producer_alive', 'milestone_count', 'has_retraction',
                 'unstarted_remaining', 'job_telemetry', 'alternatives',
             ) if rec.get(k) is not None}
@@ -1438,6 +1452,17 @@ class Owner:
                 return
             self._run_owned()
 
+    def _drain_delivery(self):
+        """Commit only at a free owner boundary. Guidance gets the first turn."""
+        if self.cli or self.state.get('pending_delivery') or not (self.root / '.lemvo-delivery').is_dir():
+            return
+        def allowed():
+            return not (self.dispatch_blocked() or _has_eligible_guidance(self.root) or _advances(self.root))
+        if allowed():
+            je = self._load_job_events()
+            if je is not None:
+                je._delivery.drain(self.root, allow=allowed, native=True)
+
     def _run_owned(self):
         with (self.runtime / 'native_owner.lock').open('a+') as lock:
             try:
@@ -1457,6 +1482,8 @@ class Owner:
                 self.status('waiting_event', cli=None)
             while not self.stopped():
                 jobs = self.jobs()
+                if not self.cli:
+                    self._drain_delivery()
                 if self.cli:
                     self.consume_stream()
                     if alive(self.cli) or (self.child is not None and self.child.poll() is None):
@@ -1468,6 +1495,7 @@ class Owner:
                         time.sleep(min(self.poll, wd_cfg['POLL_SEC']) if wd_cfg.get('POLL_SEC') else self.poll)
                         continue
                     if self.settle_exit():
+                        self._drain_delivery()
                         last = str(self.last_result.get('result', ''))
                         changed = self.science_fingerprint() != self.fingerprint_before
                         wait_intent = _wait_intent(last)
@@ -1477,7 +1505,7 @@ class Owner:
                             or self.pending_lemvo_receipts()
                             or _has_eligible_guidance(self.root) or _advances(self.root)
                         )
-                        if (self.useful or changed) and not wait_intent and not event_pending:
+                        if (self.useful or changed) and not wait_intent and not event_pending and not self._pending_commit:
                             self.state['handoff_repair_used'] = False
                             self.spawn('native_work_handoff')
                             continue
@@ -1526,7 +1554,7 @@ class Owner:
                     self.spawn(delivery['reason'], delivery.get('events'), delivery.get('wake'), receipts=retry_receipts)
                     continue
                 events = self.pending_terminals(jobs)
-                lemvo_recs = self.pending_lemvo_receipts()
+                lemvo_recs = self.pending_lemvo_receipts(events)
                 guided_input = _has_eligible_guidance(self.root) or _advances(self.root)
                 if events or wake or lemvo_recs or guided_input:
                     self.state['handoff_repair_used'] = False
@@ -1535,7 +1563,7 @@ class Owner:
                         spawn_reason = 'user_guidance'
                     elif wake:
                         spawn_reason = 'explicit_operational_wake'
-                    elif events:
+                    elif events or any(rec.get('trigger') == 'job-terminal' for _, rec in lemvo_recs):
                         spawn_reason = 'registered_producer_terminal'
                     elif any(rec.get('trigger') == 'job-milestone' for _, rec in lemvo_recs):
                         spawn_reason = 'lemvo_job_milestone'

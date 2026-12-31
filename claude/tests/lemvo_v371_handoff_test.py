@@ -320,7 +320,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(unit['objective_source'], 'open-evidence-handoff')
         self.assertIn('比较两种缓存淘汰算法', unit['objective'])
         self.assertEqual(unit['previously_suggested_next_task']['suggestion'], '旧实现建议')
-        self.assertEqual(prompt.count('First harvest'), 1)
+        self.assertEqual(prompt.count('These events are already delivered.'), 1)
         self.assertEqual(prompt.count('PARALLEL DAG HANDOFF RULE'), 1)
         self.assertNotIn('Parallel work:', prompt)
         packet = json.loads(prompt.splitlines()[1])

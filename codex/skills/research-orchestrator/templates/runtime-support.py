@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Small deterministic runtime operations shared by both CLI adapters (stdlib)."""
 import hashlib
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -33,6 +35,17 @@ def epoch():
         return Path('.lemvo-session-epoch').read_text().strip() or 'legacy'
     except OSError:
         return 'legacy'
+
+
+def claude_argv():
+    """Parse operator-supplied CLI options once, without running a shell."""
+    try:
+        args = shlex.split(os.environ.get('CLAUDE_PERMS_EXTRA', ''))
+    except ValueError:
+        # Do not print the configuration or launch with a partial permission list.
+        print('Invalid CLAUDE_PERMS_EXTRA quoting or escape.', file=sys.stderr)
+        raise SystemExit(64)
+    sys.stdout.buffer.write(b''.join(os.fsencode(arg) + b'\0' for arg in args))
 
 
 def event(kind, **fields):
@@ -1412,10 +1425,13 @@ def doctor(controller, invoked=''):
             'research-strategy.py','research-evidence.py','research-brief.py','research-colleague.py')
     # Report optional helpers and their drift without invalidating legacy installs.
     experience_modules = ('experience-store.py', 'lens-experience.py')
-    bundle = required + experience_modules
+    review_modules = ('research-material.py', 'research-investment.py')
+    bundle = required + experience_modules + ('job-delivery.py',) + review_modules
     report['bundle']={name:hashlib.sha256((current.parent/name).read_bytes()).hexdigest()
         if (current.parent/name).is_file() else None for name in bundle}
     report['complete_bundle']=all(report['bundle'][name] for name in required)
+    report['job_delivery_installed'] = bool(report['bundle']['job-delivery.py'])
+    report['research_material_installed'] = all(report['bundle'][n] for n in review_modules)
     peer_cat_dir = None
     for env_k in ('LEMVO_PEER_CATALOG_DIR', 'P_ACCEPT_PRESETS_DIR'):
         ev = str(os.environ.get(env_k) or '').strip()
@@ -1656,12 +1672,81 @@ def receipts_wake_kind(directory='.lemvo-receipts'):
     return 'job-terminal'
 
 
+@lru_cache(maxsize=1)
+def _receipt_modules():
+    return (_lc.load_sibling(__file__, 'job-delivery.py'),
+            _lc.load_sibling(__file__, 'research-evidence.py'))
+
+
+def receipt_for_dispatch(row, root=None):
+    """Project a receipt for both the raw controller message and the work unit.
+
+    A managed terminal references a batch. Only the ledger supplies measurements.
+    Keep independent, legacy milestones intact even when another arm is pending.
+    """
+    helper, evidence = _receipt_modules()
+    r = dict(row)
+    r.pop('delivery_state', None)  # derived here, never accepted from the producer
+    candidate = helper.candidate_only(r)
+    managed = candidate or any(
+        field in part for part in (r, evidence.obj(r.get('result')), evidence.obj(r.get('metrics')))
+        for field in ('delivery_uid', 'ledger_committed'))
+    if managed:
+        verified = (not candidate and root is not None and r.get('delivery_uid')
+                    and helper.process_binding_complete(r) and helper.verified_terminal(Path(root), row))
+        if verified and r.get('status') == 'succeeded' and r.get('batch_uid'):
+            state = 'committed'
+        elif verified and r.get('status') == 'failed':
+            state = 'failed'
+        else:
+            state = 'pending_commit' if candidate else 'unverified'
+            if r.get('status') in ('succeeded', 'completed', 'milestone'):
+                r['status'] = state
+            r.pop('batch_uid', None)
+            r.pop('delivery_error', None)
+        r['delivery_state'] = state
+    if managed or r.get('unverified_exit') or evidence.pending(r) or evidence.invalid(r):
+        # Retain IDs for ACK, withdrawal and resuming a partially failed batch.
+        out = {k: r[k] for k in (
+            'trigger', 'status', 'name', 'event_key', 'exit_code', 'done_file', 'result_file',
+            'pid', 'pid_start', 'project_uid', 'run_id', 'run_uid', 'job_id', 'attempt_id', 'attempt_uid',
+            'delivery_batch_id', 'delivery_batch_size', 'arm_id', 'branch', 'branch_id', 'method_branch',
+            'family_id', 'comparison_group', 'depends_on', 'dag_independent', 'has_retraction',
+            'milestone_id', 'fingerprint', 'attempt', 'revision', 'result_path',
+            'retracted', 'retracts', 'unverified_exit', 'delivery_uid', 'delivery_state',
+            'delivery_error', 'batch_uid') if k in r}
+        result = evidence.obj(r.get('result'))
+        batch = evidence.obj(result.get('batch') if result.get('reason') == 'incomplete_child_batch'
+                             else r.get('child_outcome'))
+        if batch and not managed:
+            out['child_outcome'] = {k: batch[k] for k in ('total', 'succeeded', 'failed', 'unverified') if k in batch}
+        if managed and state in ('pending_commit', 'unverified'):
+            out['ledger_committed'] = False
+        if not managed and r.get('status') in ('succeeded', 'completed'):
+            out['status'] = 'pending' if evidence.pending(r) else 'invalid'
+        return out
+    for key in ('result', 'milestones', 'metrics'):
+        value = r.get(key)
+        if isinstance(value, list):
+            r[key] = [receipt_for_dispatch(item) if isinstance(item, dict) else item for item in value]
+        elif isinstance(value, dict) and isinstance(value.get('result'), list):
+            r[key] = receipt_for_dispatch(value)
+    return r
+
+
 def receipts_format(out_file, receipt_paths):
     lines = ['以下后台作业已出结果（回执，未消费）：']
     for rp in receipt_paths:
         r = load(rp, None)
         if not isinstance(r, dict):
             raise ValueError('Unreadable receipt in dispatch batch: %s' % rp)
+        r = receipt_for_dispatch(r, Path.cwd())
+        if r.get('delivery_state'):
+            notice = ('已核验入账，勿重复写入 logs/experiments.jsonl。'
+                      if r['delivery_state'] == 'committed' else '没有已核验的测量值。')
+            lines.append('- run_id=%s status=%s delivery=%s %s' % (
+                r.get('run_id'), r.get('status'), r['delivery_state'], notice))
+            continue
         trig = str(r.get('trigger') or '')
         if trig == 'job-milestone' or r.get('status') == 'milestone':
             milestones = r.get('milestones') or []
@@ -1681,6 +1766,9 @@ def receipts_format(out_file, receipt_paths):
                 if details:
                     encoded = json.dumps(details, ensure_ascii=False, separators=(',', ':'))
                     line += ' ' + encoded if len(encoded) <= detail_limit else ' read=milestones[%d]' % i
+                elif m.get('retracted') or m.get('status') == 'retracted':
+                    # Preserve the audit location even when projection removes all scores.
+                    line += ' withdrawal-only read=milestones[%d]' % i
                 lines.append(line)
             if r.get('unstarted_remaining'):
                 remaining = json.dumps(r['unstarted_remaining'], ensure_ascii=False)
@@ -1995,6 +2083,7 @@ def resource_wait_poll(default_poll='15'):
 if __name__ == '__main__':
     cmd = sys.argv[1]
     if cmd == 'bootstrap': bootstrap()
+    elif cmd == 'claude-argv': claude_argv()
     elif cmd == 'supervise': raise SystemExit(supervise(sys.argv[2], sys.argv[3:]))
     elif cmd == 'prompt': prompt(*sys.argv[2:4])
     elif cmd == 'wait-check': wait_check(sys.argv[2])

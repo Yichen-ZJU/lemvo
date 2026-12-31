@@ -17,6 +17,8 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lemvo_common as lc
+_delivery = lc.load_sibling(__file__, 'job-delivery.py')
+_projection_cache = {}
 
 REVIEW_INTERVAL = 3 * 3600
 
@@ -50,6 +52,10 @@ def _read_local(path, limit, measurements=False):
     p = Path.cwd() / path
     try:
         rel = p.relative_to(Path.cwd())
+        # Staged files are private. Committed batches enter through the
+        # consolidated ledger (including revisions), never raw artifact refs.
+        if Path('.lemvo-delivery') in rel.parents or Path('logs/batches') in rel.parents:
+            return {}
         if ('..' in rel.parts or p.suffix not in (('.json', '.jsonl') if measurements else ('.json',)) or p.resolve() != p or not p.is_file()
                 or p.stat().st_nlink != 1 or p.stat().st_size > limit):
             return {}
@@ -154,16 +160,46 @@ def _source_contrasts(source):
     return clues
 
 
+def _completed_receipt(row):
+    return (isinstance(row, dict) and row.get('status') in ('completed', 'succeeded')
+            and not _delivery.candidate_only(row))
+
+
+def _legacy_results(receipts):
+    return [r.get('result_file') for r in receipts[:16]
+            if _completed_receipt(r) and 'delivery_uid' not in r]
+
+
+def _reviewable(doc):
+    try:
+        return lc.load_sibling(__file__, 'research-material.py', _projection_cache).reviewable(doc)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _settlement_cutoffs(prior, receipts, live_refs=()):
+    tid = prior.get('turn_id')
+    if not isinstance(tid, str) or not re.fullmatch(r't\d{8}T\d{6}Z-[\w-]+',tid):
+        return {}
+    stamp = _read_local(Path('turns')/tid/'work-settlement.json',65536)
+    if stamp.get('turn_id') != tid or not stamp.get('recorded_utc'):
+        return {}
+    module = lc.load_sibling(__file__, 'research-investment.py', _projection_cache)
+    cutoff = module._utc(stamp.get('recorded_utc'))
+    live = _legacy_results(receipts)
+    return {ref:cutoff or 0 for ref in (prior.get('artifact_refs') or [])[:32]
+            if isinstance(ref,str) and ref not in live and ref not in live_refs}
+
+
 def observe_local(prior, receipts=()):
     """Return counts and call locations. Never execute code or forward source or samples."""
     refs = list(prior.get('artifact_refs') or ())[:32]
-    refs.extend(r.get('result_file') for r in receipts[:16] if isinstance(r, dict)
-                and r.get('status') in ('completed', 'succeeded'))
+    refs.extend(_legacy_results(receipts))
     evidence = {}
     candidates = dict.fromkeys(x for x in refs if isinstance(x, str) and x.endswith('.json') and len(x) < 512)
     for ref in candidates:
         doc = _read_local(ref, 256 * 1024)
-        if doc.get('retracted') or doc.get('status') in ('failed', 'running', 'retracted'):
+        if not _reviewable(doc):
             continue
         rows = _paired_summary(doc.get('contrast_pairs'))
         if rows:
@@ -231,10 +267,17 @@ the claim or method? Local readings are leads only. Do not invent objections.
 At most 320 words in the project's language."""
 
 
-def _measurements(prior, receipts):
+class _Readings(dict):
+    """References stay local, outside the observation key and model packet."""
+    def __init__(self):
+        super().__init__()
+        self.origins = {}
+
+
+def _measurements(prior, receipts, origins=None, live_refs=()):
     """Project numeric observations only. Do not forward logs or per-sample text."""
-    refs = [r.get('result_file') for r in receipts[:16] if isinstance(r, dict)
-            and r.get('status') in ('completed', 'succeeded')]
+    cutoffs = _settlement_cutoffs(prior, receipts, live_refs)
+    refs = _legacy_results(receipts)
     refs.extend(list(prior.get('artifact_refs') or ())[:32])
     result = {}
     for name in dict.fromkeys(x for x in refs if isinstance(x, str) and len(x) < 512):
@@ -244,8 +287,14 @@ def _measurements(prior, receipts):
         if (not p.parts or any(s.startswith('.') for s in p.parts)
                 or re.search('secret|credential|password|token|private_key', name, re.I)):
             continue
+        if name in cutoffs:
+            try:
+                if p.stat().st_mtime >= cutoffs[name]+1:
+                    continue
+            except (OSError, ValueError):
+                continue
         doc = _read_local(name, 512 * 1024, measurements=True)
-        if not doc or doc.get('status') in ('failed','running','retracted') or doc.get('retracted'):
+        if not _reviewable(doc):
             continue
         vals = {}
         def collect(obj, prefix='', depth=0):
@@ -255,7 +304,7 @@ def _measurements(prior, receipts):
                 if not re.fullmatch(r'[\w./ %+-]{1,60}', k) or re.search(
                         r'(?i)passw|secret|token|credential|^id$|user_id|sample_id|api_key', k):
                     continue
-                if isinstance(v, dict) and depth < 2:
+                if isinstance(v, dict) and depth < 2 and _reviewable(v):
                     collect(v, prefix+k+'.', depth+1)
                 elif type(v) in (int, float) and -1e15 < v < 1e15:
                     vals[prefix+k] = v
@@ -265,10 +314,12 @@ def _measurements(prior, receipts):
             if label in result:
                 label = _digest(name)[:10] + '/' + label
             result[label] = vals
+            if origins is not None and not p.is_absolute():
+                origins[label] = (name, _digest(doc))
     return result
 
 
-def _reading_room(prior, receipts, files=None):
+def _reading_room(prior, receipts, files=None, live_refs=()):
     sources, index = {}, {}
     for name, record in sorted((files or _verified_sources(prior)).items()):
         src = record['source']
@@ -283,12 +334,225 @@ def _reading_room(prior, receipts, files=None):
                 outline.append('%s %s' % (i, match.group(1)[:55]))
         index[key] = [Path(name).name[:100], len(lines), ', '.join(outline)[:880]]
         sources[key] = lines
-    results = {}
-    for name, doc in _measurements(prior, receipts).items():
+    results, origins = _Readings(), {}
+    results.inputs = (prior, receipts, live_refs)
+    for name, doc in _measurements(prior, receipts, origins, live_refs).items():
         key = 'R%d' % (len(results)+1)
         results[key] = doc
+        if name in origins:
+            results.origins[key] = origins[name]
         index[key] = [name[:100], list(doc)[:6]]
     return index, sources, results
+
+
+def _investment(td):
+    try:
+        return lc.load_sibling(__file__, 'research-investment.py', _projection_cache).investment(td, reader=_read_local)
+    except (OSError, ImportError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, OverflowError):
+        return {}
+
+
+def _snapshot_policy():
+    """Read the exclusion list once. A change of permissions affects only code-derived clues."""
+    path = Path('.lemvo-snapshot-exclude')
+    try:
+        if os.getenv('LEMVO_KEEP_TURN_SOURCE') == '0' or path.is_symlink():
+            return None
+        if not path.exists():
+            return []
+        if not path.is_file() or path.stat().st_size > 65536:
+            return None
+        with path.open('rb') as f:
+            raw = f.read(65537)
+        if len(raw) <= 65536:
+            return [x.strip().rstrip('/') for x in raw.decode('utf8').splitlines()
+                    if x.strip() and not x.lstrip().startswith('#')]
+    except (OSError, UnicodeError):
+        return None
+
+
+def _previous_source_signals(prior, hashes, proof=None):
+    # Retained code can explain an output only when content, branch and scope agree.
+    # Report static contrasts alone. Never retrieve today's working copy or add a selection call.
+    import fnmatch
+    tid = prior.get('turn_id')
+    if not re.fullmatch(r't\d{8}T\d{6}Z-[\w-]+', str(tid)):
+        return
+    root = Path('turns')
+    patterns = _snapshot_policy()
+    if root.is_symlink() or not root.is_dir() or patterns is None:
+        return
+    paths = sorted((p for p in root.iterdir() if p.name[:17] < tid[:17] and
+                    re.fullmatch(r't\d{8}T\d{6}Z-[\w-]+',p.name)),reverse=True)
+    for path in paths[:12]:
+        meta = _read_local(path/'work-settlement.json',65536)
+        if not (meta.get('successful') is True and meta.get('promoted') is True and meta.get('turn_id')==path.name):
+            continue
+        row = _read_local(path/'work-result.json',512*1024)
+        if (row.get('turn_id')!=path.name or not _reviewable(row) or row.get('invalid_observation')
+                or row.get('status') not in ('completed','partial','waiting')
+                or any(prior.get(k)!=row.get(k) for k in ('patrol_scope','settled_method_branch','settled_lens_direction_id'))):
+            continue
+        files = _verified_sources(row)
+        for name,item in files.items():
+            if (item['sha256'] not in hashes or not name.endswith('.py')
+                    or any(fnmatch.fnmatch(name,pat) or fnmatch.fnmatch(name,pat+'/*') for pat in patterns)):
+                continue
+            clues = _source_contrasts(item['source'])
+            if clues:
+                if proof is not None:
+                    proof.update(turn=path.name, stamp=_digest([patterns,meta,row,files]))
+                return {'matched_reported_code_digest':True, 'shared_cohort_changed_projection_lines':clues}
+
+
+def _source_current(proof):
+    """Never scan for a substitute source on delivery."""
+    if not isinstance(proof,dict) or not re.fullmatch(r't\d{8}T\d{6}Z-[\w-]+',str(proof.get('turn'))):
+        return False
+    patterns = _snapshot_policy()
+    if patterns is None:
+        return False
+    td = Path('turns')/proof['turn']
+    meta = _read_local(td/'work-settlement.json',65536)
+    row = _read_local(td/'work-result.json',512*1024)
+    return (row.get('turn_id') == td.name and
+            _digest([patterns,meta,row,_verified_sources(row)]) == proof.get('stamp'))
+
+
+def _shared_material(room):
+    """This is reached after reservation, outside activity detection and quota accounting."""
+    data = room[2]
+    if not hasattr(data, 'inputs'):
+        return
+    prior, receipts, live_refs = data.inputs
+    refs = list(prior.get('artifact_refs') or [])[:32] + _legacy_results(receipts)
+    if not refs or prior.get('invalid_observation'):
+        return
+    try:
+        module = lc.load_sibling(__file__, 'research-material.py', _projection_cache)
+        data.source_proof = {}
+        data.view, data.proof = module.project(refs, module.reviewable, prior.get('metrics'),
+                                             lambda hashes:_previous_source_signals(prior,hashes,data.source_proof),
+                                             _settlement_cutoffs(prior, receipts, live_refs))
+    except (ImportError, OSError, TypeError, KeyError, ValueError, AttributeError, IndexError, RuntimeError, OverflowError):
+        data.view = {}
+
+
+def _review_reference(room, response, scope, decision, grant):
+    """Bind only whole numeric pages actually read. No model-selected paths or new review."""
+    refs = {}
+    results = room[2]
+    view = getattr(results,'view',{})
+    if (view and scope and grant and response.get('view_sha') == _digest(view)):
+        return dict(view=view, proof=results.proof, source_proof=results.source_proof,
+                    scope=scope, decision=decision, grant=grant)
+    for key, receipt in (response.get('delivered') or {}).items():
+        source = getattr(results, 'origins', {}).get(key)
+        if source and receipt[1:] == _read_signature(_compact_read(results[key])):
+            refs[key] = list(source)
+    if refs and scope and grant:
+        return dict(refs=refs, scope=scope, decision=decision, grant=grant)
+
+
+def _compact_read(values):
+    """Share repeated measured columns just once, without inferring labels or outcomes."""
+    rows = {}
+    for field, value in values.items():
+        row, sep, col = field.rpartition('.')
+        if not sep or not row or not col:
+            return values
+        rows.setdefault(row, {})[col] = value
+    columns = list(next(iter(rows.values())))
+    if len(rows) < 2 or any(set(row) != set(columns) for row in rows.values()):
+        return values
+    table = dict(columns=columns, rows={k:[r[c] for c in columns] for k,r in rows.items()})
+    return table if len(_display(table)) < len(_display(values)) else values
+
+
+def _display(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _read_signature(value):
+    return [len(value), _digest(value)[:16]]
+
+
+def _checked_view(ref, fingerprint):
+    """Validate the exact original view before removing any expired code annotation."""
+    module = lc.load_sibling(__file__, 'research-material.py', _projection_cache)
+    if (_digest(ref['view']) != fingerprint or module.size(ref['view'])>2050
+            or not module.current(ref['proof'])):
+        return ''
+    view = ref['view']
+    if 'source_at_settlement' in view and not _source_current(ref.get('source_proof')):
+        view = {k:v for k,v in view.items() if k != 'source_at_settlement'}
+    return module.packed(view) if view else ''
+
+
+def event_measurements(handoff):
+    try:
+        if handoff.get('grant') and handoff['grant'] == lc.authorization_semantic_sha(Path.cwd(), delivery=True):
+            return _checked_view(handoff, handoff['fingerprint'])
+    except (OSError, ValueError, TypeError, ImportError, KeyError, RuntimeError):
+        pass
+    return ''
+
+
+def shared_review(note, plan):
+    """Recheck the local receipt at pickup. Losing an excerpt must never lose advice."""
+    key = note.get('key')
+    if not re.fullmatch('[a-f0-9]{64}', str(key)):
+        return ''
+    record = _read_local(Path('.lemvo-colleague')/(key+'.json'), 512*1024)
+    ref = record.get('measurement_ref') or {}
+    decision = ref.get('decision')
+    live = record.get('origin') == 'async' and note.get('turn_id') == plan.get('turn_id')
+    if (not ref or _digest(ref) != note.get('measurement_ref')
+            or record.get('turn_id') != note.get('turn_id') or record.get('committed')
+            or ref.get('scope') != plan.get('patrol_scope') or ref.get('scope') != note.get('scope')
+            or decision != note.get('decision') or (not live and decision != plan.get('patrol_evidence'))
+            or ref.get('grant') != lc.authorization_semantic_sha(Path.cwd(), delivery=True)):
+        return ''
+    response = record.get('response') or {}
+    if response.get('advice', '')[:2800] != note.get('advice'):
+        return ''
+    if ref.get('view'):
+        return _checked_view(ref, response.get('view_sha'))
+    shown = {}
+    for k, (name, version) in list(ref['refs'].items())[:8]:
+        if not re.fullmatch(r'R[1-8]', k):
+            return ''
+        origins = {}
+        data = _measurements({'artifact_refs':[name]}, (), origins)
+        if not data or (name, version) not in origins.values():
+            return ''
+        row = next(iter(data.values()))
+        table = _compact_read(row)
+        if response['delivered'][k][1:] != _read_signature(table):
+            return ''
+        # Equal measurements can belong to different experimental arms.
+        shown[k] = table
+    if not shown:
+        return ''
+    text = _display(shown)
+    if len(text.encode('utf8')) <= 2050:
+        return text
+    # Shrink matching schemas together. Never clip to the first experimental arm.
+    common = list(next(iter(shown.values())))
+    if any(set(common)!=set(page) or 'columns' in page for page in shown.values()):
+        return ''
+    groups = {}
+    for field in common:
+        groups.setdefault(field.rpartition('.')[0],[]).append(field)
+    kept = []
+    result = ''
+    for keys in sorted(groups.values(),key=len,reverse=True):
+        cols = kept + keys
+        attempt = _display(dict(partial_columns=[len(cols),len(common)],
+                                columns=cols,rows={k:[row[c] for c in cols] for k,row in shown.items()}))
+        if len(attempt.encode('utf8'))<=2050:
+            kept, result = cols, attempt
+    return result
 
 
 def _pages(wanted, room):
@@ -332,7 +596,7 @@ def _review_allowed(engine, transport, revision):
             and Path('.lemvo-mode').read_text(encoding='utf-8').strip() == 'unattended')
 
 
-def _supervisor_read(packet, room, transport, engine, guard=None, review=None):
+def _supervisor_read(packet, room, transport, engine, guard=None, review=None, send=None):
     """One consultation, at most one bounded follow-up. No worker diagnosis."""
     index, sources, results = room
     base = {k:packet[k] for k in ('goal','original_mandate','current_guidance',
@@ -350,7 +614,7 @@ def _supervisor_read(packet, room, transport, engine, guard=None, review=None):
         if guard and not guard():
             return ''
         trace['calls'] += 1
-        reply = invoke(data, transport=transport, system=_SUPERVISOR_SYSTEM)
+        reply = (send or invoke)(data, transport=transport, system=_SUPERVISOR_SYSTEM)
         if isinstance(reply, dict):
             for k, v in (reply.get('usage') or {}).items():
                 if isinstance(v, int):
@@ -372,7 +636,12 @@ def _supervisor_read(packet, room, transport, engine, guard=None, review=None):
     else:
         wanted = list(results)
     pages = _pages(wanted, room)
-    if not pages and not (review and lookup.strip()):
+    view = getattr(results,'view',{})
+    if view:
+        base['shared_measurements'] = view
+        trace['view_sha'] = _digest(view)
+        # Keep already selected evidence, even when a new view is available.
+    if not pages and not view and not (review and lookup.strip()):
         return dict(trace, error='no_readable_selection')
     if not _review_allowed(engine, transport, revision):
         return dict(trace, error='no_longer_eligible')
@@ -389,11 +658,12 @@ def _supervisor_read(packet, room, transport, engine, guard=None, review=None):
             else:
                 spans[-1][1] = n
         trace['reads'].extend('%s:%d-%d' % (key,a,b) for a,b in spans)
-    trace['delivered'] = {k: [index[k][0], len(v), _digest(v)[:16]] for k,v in pages.items()}
+    pages = {k: _compact_read(v) if k in results else v for k,v in pages.items()}
+    trace['delivered'] = {k: [index[k][0]] + _read_signature(v) for k,v in pages.items()}
     base['index'] = {k:index[k][0] for k in pages}
     if review:
         base = review(base, lookup)
-    if not pages and not base.get('local_readings_unverified'):
+    if not pages and not view and not base.get('local_readings_unverified'):
         return dict(trace, error='no_readable_selection')
     assessment = ask_once(dict(base, task=_REVIEW, selected_excerpts=pages))
     if not assessment:
@@ -411,8 +681,7 @@ def observation(brief, comparisons, prior, receipts, history, branch, prediction
     measured = brief.get('decision_evidence_id') or brief.get('evidence_id')
     # Use settled facts or receipt IDs, never text containing the dispatch directory.
     results = sorted(set(str(r.get('event_key') or r.get('run_id') or r.get('job_id') or '')
-                         for r in receipts if isinstance(r, dict)
-                         and r.get('status') in ('completed','succeeded')) - {''}) if comparisons else []
+                         for r in receipts if _completed_receipt(r)) - {''}) if comparisons else []
     question = prior.get('supervisor_request')
     question = question.strip()[:500] if isinstance(question, str) else ''
     if not (measured or results or local.get('reported_pairs') or question):
@@ -1009,11 +1278,15 @@ def _review_material(td, facts, scope, previous, trace, trigger=''):
                      or direction.get('public_query') or facts.get('goal') or topic)
         literature = True
     history = _project_path(td, overview=overview)
+    investment = _investment(td)
 
     def review(base, lookup=''):
         view = dict(base)
         # A set of earlier titles is neither a paper read nor the current question.
         view.pop('known_peers', None)
+        if investment:
+            view['research_investment'] = investment
+            trace['investment_sha'] = _digest(investment)
         if history:
             view['trajectory'] = history
             trace['trajectory'] = dict(sampled=history['sampled_settlements'],
@@ -1059,7 +1332,7 @@ def _review_material(td, facts, scope, previous, trace, trigger=''):
             view = {k: view[k] for k in (
                 'original_mandate','current_guidance','charter_excerpt','research_constraints',
                 'active_blocking_constraint','trajectory','observed_evidence','total_valid_observations',
-                'since_previous_review','local_readings_unverified') if k in view}
+                'research_investment','since_previous_review','local_readings_unverified') if k in view}
             earlier = facts.get('active_blueprint')
             if isinstance(earlier, dict) and earlier.get('status') == 'executed':
                 # An old comparison can live only in a completed action's summary.
@@ -1103,7 +1376,7 @@ def research_event(packet):
 _WAIT_BUSY = object()
 
 
-def dispatch_event(td, engine, packet, system, brief):
+def dispatch_event(td, engine, packet, system, brief, handoff=None):
     # Operational and research triggers share the lock, CLI, quota and receipt.
     key = _digest(['event', packet['event_fingerprint']])
     body = dict(packet)
@@ -1111,7 +1384,7 @@ def dispatch_event(td, engine, packet, system, brief):
     request = _consult(td, {'key':key, 'facts':body, 'scope':scope,
                             'evidence_id':brief.get('evidence_id'),
                             'decision_id':brief.get('decision_evidence_id') or brief.get('evidence_id')},
-                       engine, event_system=system)
+                       engine, event_system=system, handoff=handoff)
     if request is _WAIT_BUSY:
         return None, {'deferred': 'supervisor-busy'}
     if not request:
@@ -1138,7 +1411,7 @@ def dispatch_event(td, engine, packet, system, brief):
 
 
 def _consult(td, packet, parent_engine, question=None, context=None, inspection=None, event_system=None,
-             patrol_ticket=None, snapshot=None):
+             patrol_ticket=None, snapshot=None, audit=None, handoff=None):
     """All triggers share one reservation, quota lease and usage receipt."""
     guard = (lambda: _live_turn(td, patrol_ticket['scope'])) if patrol_ticket else None
     transport = _resolve_colleague_transport(parent_engine)
@@ -1170,6 +1443,8 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                     return None
                 if record.exists():
                     prev = lc.load_json(record, {}) or {}
+                    if audit is not None:
+                        audit.update(status='deduplicated', source_turn=prev.get('turn_id'))
                     if (auto and prev.get('trigger') == 'design_observation'
                             and not context.get('observer')):
                         return None
@@ -1244,6 +1519,13 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                     lc.atomic_write(slot, {'key':key, 'trigger':trigger, 'transport':transport})
                 lc.atomic_write(record, item)
                 lc.atomic_write(decision_path, state)
+            # Count transport attempts here, including an unavailable reply.
+            # A reservation alone, a cache hit or a guard refusal spends none.
+            item['calls'] = 0
+            def send(*args, **kwargs):
+                item['calls'] += 1
+                return invoke(*args, **kwargs)
+
             payload = dict(packet['facts'], question=item['question'])
             review, checkpoint = None, {}
             try:
@@ -1258,18 +1540,38 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                 if event_system:
                     if enabled():
                         body = review(packet['facts']) if review else packet['facts']
-                        resp = invoke(body, transport=transport, system=event_system)
+                        if (review and handoff is not None and packet.get('scope') and parent_engine == transport):
+                            # Same-turn, synchronous research verdict. The model cannot supply a file reference.
+                            prior = _read_local('.lemvo-last-work-result.json', 512*1024)
+                            if prior.get('patrol_scope') == packet['scope'] and _reviewable(prior):
+                                data = _Readings()
+                                data.inputs = (prior, (), ())
+                                _shared_material((None, None, data))
+                                if getattr(data, 'view', None):
+                                    body['shared_measurements'] = data.view
+                                    trace['view_sha'] = _digest(data.view)
+                                    handoff.update(scope=packet['scope'], view=data.view, proof=data.proof,
+                                                   source_proof=data.source_proof,
+                                                   fingerprint=trace['view_sha'],
+                                                   grant=lc.authorization_semantic_sha(root, delivery=True))
+                        resp = send(body, transport=transport, system=event_system)
                 elif ((inspection or snapshot) and trigger == 'design_observation'
                         and parent_engine == transport and _resolve_colleague_transport(parent_engine) == transport):
                     room = snapshot or _reading_room(*inspection)
-                    if room[1] or room[2]:
-                        resp = _supervisor_read(payload, room, transport, parent_engine, guard, review)
+                    grant = lc.authorization_semantic_sha(root, delivery=True)
+                    _shared_material(room)
+                    if room[1] or room[2] or getattr(room[2],'view',None):
+                        resp = _supervisor_read(payload, room, transport, parent_engine, guard, review, send)
+                        if resp.get('advice'):
+                            ref = _review_reference(room, resp, packet.get('scope'), decision, grant)
+                            if ref:
+                                item['measurement_ref'] = ref
                 if (not event_system and resp is None and (not guard or guard())
                         and not (root / '.lemvo-paused').exists()
                         and _resolve_colleague_transport(parent_engine) == transport):
                     if review:
                         payload = review(payload)
-                    resp = invoke(payload) if transport == 'claude' else invoke(payload, transport=transport)
+                    resp = send(payload) if transport == 'claude' else send(payload, transport=transport)
             except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
                 resp = None
         finally:
@@ -1308,6 +1610,8 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
                     if not guard and context.get('observer'):
                         note['observation'] = {k: context['observer'].get(k) for k in ('key', 'time', 'alert')}
                     note['decision'] = decision
+                    if item.get('measurement_ref'):
+                        note['measurement_ref'] = _digest(item['measurement_ref'])
                     refs = (item.get('research_read') or {}).get('references')
                     if refs:
                         note['local_readings_unverified'] = refs
@@ -1326,8 +1630,11 @@ def _consult(td, packet, parent_engine, question=None, context=None, inspection=
 
 
 def proactive_consult(td, task, brief, comparisons, contribution_state=None, strategy=None,
-                      known_peers=None, engine='claude', phase='', kind='', packet_path=None, observer=None, inspection=None):
+                      known_peers=None, engine='claude', phase='', kind='', packet_path=None, observer=None,
+                      inspection=None, audit=None):
     """Ask once for new evidence, with no extra task or approval round."""
+    review = audit if audit is not None else {}
+    review.update(role='supervisor', mode='consultation', status='skipped', calls=0, cached=False)
     if not _resolve_colleague_transport(engine) or not enabled(strategy):
         return None
     td = Path(td)
@@ -1335,26 +1642,35 @@ def proactive_consult(td, task, brief, comparisons, contribution_state=None, str
         'contribution_state': contribution_state or {}, 'known_peers': known_peers or [], 'observer': observer})
     if not path:
         return None
-    request = _consult(td, lc.load_json(path, {}), engine, inspection=inspection,
+    request = _consult(td, lc.load_json(path, {}), engine, inspection=inspection, audit=review,
                        context=dict(brief=brief, contribution_state=contribution_state,
                                     strategy=strategy, phase=phase, kind=kind, observer=observer))
     if not request:
         return None
     item, cached = request
-    resp = item.get('response')
-    if item.get('trigger') == 'design_observation':
-        review = {'role':'supervisor', 'mode':'research', 'cached':cached, 'status':
-                  'answered' if (resp or {}).get('advice') else 'unavailable'}
-        review.update({k:v for k,v in (resp or {}).items()
-                       if k in ('calls','reads','delivered','error','usage')})
-        if cached:
-            review.pop('usage',None)
-        lc.atomic_write(td/'supervisor-research.json', review)
-    if not isinstance(resp, dict) or not resp.get('advice'):
-        return None
-    out = dict(resp, trigger=item['trigger'], cached=cached, evidence_id=item.get('evidence_id'))
+    resp = item.get('response') if isinstance(item.get('response'), dict) else {}
+    trace = {k:v for k,v in resp.items() if k in ('reads','delivered','view_sha','error')}
+    answered = bool(resp.get('advice'))
     if cached:
-        out.pop('usage', None)
+        trace['calls'] = item.get('calls', resp.get('calls'))
+        review.update(source_review=trace, cached=answered,
+                      status='cached' if answered else 'deduplicated')
+    else:
+        review.update(trace, calls=item['calls'],
+                      status='answered' if answered else ('unavailable' if item['calls'] else 'skipped'))
+        if 'usage' in resp:
+            review['usage'] = resp['usage']
+    if item.get('trigger') == 'design_observation':
+        review['mode'] = 'research'
+        lc.atomic_write(td/'supervisor-research.json', review)
+    if not answered:
+        return None
+    out = dict(resp, trigger=item['trigger'], cached=cached, evidence_id=item.get('evidence_id'),
+               calls=review['calls'])
+    if cached:
+        for k in ('usage','reads','delivered','view_sha','error'):
+            out.pop(k, None)
+        out.update(source_turn=item.get('turn_id'), source_review=trace)
     lc.atomic_write(td / 'colleague-advice.json', out)
     return out
 
@@ -1380,6 +1696,10 @@ class PatrolClock:
                 values.append((st.st_size, st.st_mtime_ns))
             except OSError:
                 values.append(None)
+        if Path('logs/batches').is_dir():
+            batches = _delivery.batch_stamp(Path.cwd())
+            if batches:
+                values.append(batches)
         return values
 
     def tick(self, now, size, active=True):
@@ -1588,8 +1908,9 @@ def patrol(td):
         if len(sources) >= 12:
             break
         sources.setdefault(name, record)
-    refs = list(result.get('artifact_refs') or []) + list(prior.get('artifact_refs') or [])
-    room = _reading_room(dict(prior, artifact_refs=refs), (), sources)
+    live_refs = list(result.get('artifact_refs') or []) if _reviewable(result) else []
+    refs = live_refs + list(prior.get('artifact_refs') or [])
+    room = _reading_room(dict(prior, artifact_refs=refs), (), sources, live_refs=live_refs)
     material = _digest([sorted(_digest(v) for v in group.values()) for group in room[1:]])
     if not activity and not (fresh and brief.get('series')) and not (
             room[0] and previous.get('scope') == scope and previous.get('material') != material):
@@ -1609,8 +1930,8 @@ def patrol(td):
         return
     item = request[0]
     resp = item.get('response') or {}
-    audit = dict(ticket, activity=activity, **{k:v for k,v in resp.items()
-                 if k in ('usage','calls','reads','error')})
+    audit = dict(ticket, activity=activity, calls=item['calls'], **{k:v for k,v in resp.items()
+                 if k in ('usage','reads','error')})
     folder = Path('.lemvo-colleague')
     if item.get('queued'):
         audit['queued'] = True
@@ -1657,7 +1978,8 @@ def ask(question):
     if (plan.get('engine') and plan['engine'] != parent_engine):
         return None
     if (not plan.get('colleague_packet') or Path(plan['colleague_packet']).resolve() != path
-            or plan.get('supervisor_invoked') or (td/'supervisor-packet.json').exists()):
+            or plan.get('supervisor_invoked') or plan.get('supervisor_reserved')
+            or (td/'supervisor-packet.json').exists()):
         return None
     request = _consult(td, lc.load_json(path, {}), parent_engine, question=question.strip()[:500])
     return request[0].get('response') if request else None

@@ -96,7 +96,13 @@ def _space(space=None):
 
 def _stamp(project):
     root = project['root']
-    files = [root / 'logs/experiments.jsonl']
+    legacy = root / 'logs/experiments.jsonl'
+    files = [legacy] if legacy.exists() or legacy.is_symlink() else []
+    batches = ()
+    if (root / 'logs/batches').is_dir():
+        batches = lc.load_sibling(__file__, 'job-delivery.py', _CACHE).batch_stamp(root)
+    if not files and not batches:
+        raise ValueError('source file unavailable')
     if project.get('annotations'):
         files.append(_external(project['annotations']))
     stamps = []
@@ -105,6 +111,8 @@ def _stamp(project):
             raise ValueError('source file unavailable')
         stat = path.stat()
         stamps.append((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
+    if batches:
+        stamps.append(batches)
     return _hash([stamps, project['family'], project.get('allow_embedded') is True])
 
 
@@ -315,10 +323,19 @@ def _entry(project, note, index, ev):
 
 def _compile(project, strategy):
     before = _stamp(project)
-    raw = (project['root'] / 'logs/experiments.jsonl').read_text(encoding='utf8')
-    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    rows = []
+    source = project['root'] / 'logs/experiments.jsonl'
+    if source.exists():
+        if source.resolve() != source or not source.is_file():
+            raise ValueError('source file unavailable')
+        with source.open('r', encoding='utf8') as fh:
+            rows.extend(json.loads(line) for line in fh if line.strip())
     if any(not isinstance(r, dict) for r in rows):
         raise ValueError('invalid source ledger')
+    # Use the same lifecycle, revision and withdrawal resolution as the
+    # research view, but never import TSV, nested runs or Arbor as approvals.
+    rows = [dict(row, _source='experiments.jsonl') for row in rows if strategy.legacy_observation(row)]
+    rows.extend(strategy.committed_observations(project['root']))
     project_ids = {r.get('project_uid') for r in rows if r.get('project_uid')}
     if len(project_ids | ({project['uid']} if project['uid'] else set())) > 1:
         raise ValueError('mixed source identities')
